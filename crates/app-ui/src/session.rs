@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, MutexGuard};
 
 use audio_engine::{
-    AudioError, DeckState, MixInput, MixSound, PlayerStatus, StemFiles, probe, render_mix,
+    AudioError, DeckState, MixInput, MixSound, PlayerStatus, StemFiles, StemPlay, probe, render_mix,
 };
 use core_model::{
     AnalysisState, Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo,
@@ -512,6 +512,9 @@ impl Session {
             Some(MixInput {
                 file: song.audio_file.clone(),
                 tempo_map: song.tempo_map.clone()?,
+                stems: Some(StemPlay::of(song))
+                    .filter(|play| !play.is_neutral())
+                    .and_then(|play| Some((self.stems_of(song)?, play))),
             })
         };
         let inputs = parts.iter().map(input).collect::<Option<_>>()?;

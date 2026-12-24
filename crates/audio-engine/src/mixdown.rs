@@ -10,8 +10,9 @@ use std::sync::Arc;
 
 use core_model::{Mix, PartGain, TempoMap};
 
-use crate::decode::{AudioError, Frame, Source};
+use crate::decode::{AudioError, Frame};
 use crate::sinc::Sinc;
+use crate::stems::{LayerSource, Layers, Mixer, Sound, StemFiles, StemPlay};
 
 /// Sample rate of rendered mixes, the one of nearly all music.
 const RATE: u32 = 44_100;
@@ -24,6 +25,8 @@ const BLOCK: usize = 64;
 pub struct MixInput {
     pub file: PathBuf,
     pub tempo_map: TempoMap,
+    /// Only if the stems are to sound different from the original.
+    pub stems: Option<(StemFiles, StemPlay)>,
 }
 
 /// Everything that is needed to hear a mix.
@@ -163,7 +166,7 @@ impl MixReader {
             let input = &inputs[part];
             let beat = from - starts[part] + mix.parts[part].from_beat;
             let position = input.tempo_map.time_at(beat) * f64::from(RATE);
-            self.voices.push(Voice::open(part, &input.file, position)?);
+            self.voices.push(Voice::open(part, input, position)?);
         }
         self.voices.retain(|voice| ends[voice.part] > from);
         let mut out = [[0.0; 2]; BLOCK];
@@ -189,7 +192,10 @@ impl MixReader {
 /// A song while it is heard in the mix. Reads the file bit by bit.
 struct Voice {
     part: usize,
-    source: Source,
+    source: LayerSource,
+    /// How the stems are mixed, if the song has any.
+    stems: Option<(StemPlay, Mixer)>,
+    chunk: Vec<Layers>,
     more: bool,
     samples: Vec<Frame>,
     /// Frame of the song at the start of `samples`.
@@ -198,13 +204,21 @@ struct Voice {
 }
 
 impl Voice {
-    fn open(part: usize, file: &Path, position: f64) -> Result<Self, AudioError> {
+    fn open(part: usize, input: &MixInput, position: f64) -> Result<Self, AudioError> {
         // Some sound before, for the filters to settle.
         let first = (position.floor() as i64 - 4096).max(0);
-        let source = Source::open(file, RATE, first as f64 / f64::from(RATE))?;
+        let sound = Sound::Song {
+            file: input.file.clone(),
+            stems: input.stems.as_ref().map(|(files, _)| files.clone()),
+        };
+        let source = LayerSource::open(&sound, RATE, first as f64 / f64::from(RATE))?;
+        let stems = input.stems.as_ref().filter(|_| source.has_stems());
+        let stems = stems.map(|(_, play)| (play.clone(), Mixer::new(play, RATE, first as u64)));
         Ok(Self {
             part,
             source,
+            stems,
+            chunk: Vec::new(),
             more: true,
             samples: Vec::new(),
             first,
@@ -222,7 +236,16 @@ impl Voice {
     ) -> Result<(), AudioError> {
         let needed = to.0.ceil() as i64 + Sinc::TAPS as i64 - self.first;
         while self.more && (self.samples.len() as i64) < needed {
-            self.more = self.source.read(&mut self.samples)?;
+            self.chunk.clear();
+            self.more = self.source.read(&mut self.chunk)?;
+            let start = self.first as u64 + self.samples.len() as u64;
+            let layers = (start..).zip(self.chunk.drain(..));
+            match &mut self.stems {
+                Some((play, mixer)) => self
+                    .samples
+                    .extend(layers.map(|(frame, layers)| mixer.run(play, frame, layers))),
+                None => self.samples.extend(layers.map(|(_, layers)| layers[0])),
+            }
         }
         for (i, out) in out.iter_mut().enumerate() {
             let share = i as f64 / BLOCK as f64;
@@ -397,10 +420,12 @@ fn failed(error: std::io::Error) -> AudioError {
 
 #[cfg(test)]
 mod tests {
-    use core_model::Song;
+    use core_model::{CurvePoint, Song, Stem, StemCurve, StemMix, StemParam};
     use std::f64::consts::TAU;
 
     use super::*;
+    use crate::decode::Source;
+    use crate::stems::StemWriter;
 
     const LENGTH_S: f64 = 40.0;
 
@@ -422,7 +447,12 @@ mod tests {
         let tempo_map = TempoMap::constant(bpm, 0.2).unwrap();
         let mut song = Song::new(name, &file, LENGTH_S);
         song.tempo_map = Some(tempo_map.clone());
-        (song, MixInput { file, tempo_map })
+        let input = MixInput {
+            file,
+            tempo_map,
+            stems: None,
+        };
+        (song, input)
     }
 
     fn render(songs: &[&(Song, MixInput)], bars: u32, dir: &Path) -> (Mix, TempoMap, Vec<Frame>) {
@@ -482,6 +512,44 @@ mod tests {
             let after = first + 1000..first + 15_000;
             assert!(!frames[after].iter().any(loud), "beat {beat}");
         }
+    }
+
+    #[test]
+    fn stems_of_the_songs_are_mixed_as_in_the_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut a = song(dir.path(), "a.wav", 120.0, 0.6);
+        // The drums are the whole song, and fade out from beat 20 to 24.
+        let mut frames = Vec::new();
+        let mut source = Source::open(&a.1.file, RATE, 0.0).unwrap();
+        while source.read(&mut frames).unwrap() {}
+        let silence = vec![Frame::default(); frames.len()];
+        let files = StemFiles::in_folder(dir.path().join("stems"));
+        let mut writer = StemWriter::create(&files, RATE).unwrap();
+        writer.write([&frames, &silence, &silence]).unwrap();
+        writer.finish().unwrap();
+        let points = [(20.0, 1.0), (24.0, 0.0)];
+        let curve = StemCurve {
+            stem: Stem::Drums,
+            param: StemParam::Volume,
+            points: points
+                .map(|(beat, value)| CurvePoint { beat, value })
+                .to_vec(),
+        };
+        let play = StemPlay::new(StemMix::default(), &[curve], Some(&a.1.tempo_map));
+        a.1.stems = Some((files, play));
+        let b = song(dir.path(), "b.wav", 120.0, 0.6);
+        let (_, map, mixed) = render(&[&a, &b], 4, dir.path());
+        let loudest = |from: f64, to: f64| {
+            // The pick-up of the first song is in bar 1 of the mix.
+            let frame = |beat: f64| (map.time_at(beat) * f64::from(RATE)) as usize;
+            let part = mixed[frame(from)..frame(to)].iter();
+            part.fold(0.0f32, |max, f| max.max(f[0].abs()))
+        };
+        assert!(loudest(8.0, 23.5) > 0.5);
+        assert!((0.2..0.4).contains(&loudest(25.5, 26.5)));
+        assert!(loudest(28.1, 50.0) < 0.001);
+        // The second song has kept its sound.
+        assert!(loudest(90.0, 100.0) > 0.5);
     }
 
     #[test]
