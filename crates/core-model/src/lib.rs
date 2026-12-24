@@ -12,6 +12,7 @@ mod ids;
 mod interface;
 mod project;
 mod song;
+mod stroke;
 mod tempo;
 
 pub use control::{MidiBinding, ShowAction};
@@ -25,6 +26,7 @@ pub use interface::{
 };
 pub use project::{Command, History, Project};
 pub use song::{AnalysisState, Song, StemState};
+pub use stroke::StrokeSmoothing;
 pub use tempo::{BarPosition, MeterChange, TempoMap, WarpMarker};
 
 /// Why a value was rejected by the model.
