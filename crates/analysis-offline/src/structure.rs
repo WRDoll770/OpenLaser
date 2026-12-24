@@ -1,0 +1,356 @@
+//! How a song is built: where it has got going, where it begins to run out, and
+//! its key. From that follows how two songs are best played into each other.
+
+use core_model::TempoMap;
+use realfft::RealFftPlanner;
+
+use crate::RATE;
+
+/// Samples per value of a [`Profile`].
+const STEP: usize = RATE as usize / 20;
+/// Bass is what lies below.
+const BASS_HZ: f32 = 150.0;
+const WINDOW: usize = 8192;
+/// Parts of songs nearly always last a multiple of this.
+const PHRASE: u32 = 4;
+
+/// What has to be known about the sound of a song. Independent of the tempo map,
+/// which may still be corrected.
+#[derive(Debug, Clone, Default)]
+pub struct Profile {
+    /// Power of the bass and of everything above it over time.
+    power: Vec<[f32; 2]>,
+    pub key: Option<Key>,
+}
+
+/// Musical key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Key {
+    /// Semitones above C.
+    pub tonic: u8,
+    pub minor: bool,
+}
+
+/// Lengths in bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Structure {
+    pub bars: u32,
+    /// Until everything plays for the first time.
+    pub intro: u32,
+    /// After everything has played for the last time.
+    pub outro: u32,
+}
+
+/// Where one song goes over into the next, in bars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Transition {
+    /// How many bars of the first song are played.
+    pub to: u32,
+    /// How many bars of the second song are left out.
+    pub from: u32,
+    pub overlap: u32,
+}
+
+impl Profile {
+    /// `samples`: the whole song in mono at [`RATE`].
+    pub fn new(samples: &[f32]) -> Self {
+        // Two simple low-passes in a row.
+        let share = 1.0 - (-std::f32::consts::TAU * BASS_HZ / RATE as f32).exp();
+        let (mut first, mut bass) = (0.0f32, 0.0f32);
+        let power = samples.chunks(STEP).map(|chunk| {
+            let mut sum = [0.0f32; 2];
+            for sample in chunk {
+                first += share * (sample - first);
+                bass += share * (first - bass);
+                sum[0] += bass * bass;
+                sum[1] += (sample - bass).powi(2);
+            }
+            sum.map(|s| s / chunk.len() as f32)
+        });
+        Self {
+            power: power.collect(),
+            key: key(samples),
+        }
+    }
+
+    /// Average loudness of the bass and of the rest, and then of both what is there
+    /// between the beats too. Drums alone leave nothing there.
+    fn loudness(&self, from_s: f64, to_s: f64) -> [f32; 4] {
+        let index = |s: f64| (s.max(0.0) * f64::from(RATE) / STEP as f64).round() as usize;
+        let to = index(to_s).min(self.power.len());
+        let part = &self.power[index(from_s).min(to)..to];
+        let of = |band: usize| {
+            let mut all: Vec<_> = part.iter().map(|p| p[band]).collect();
+            all.sort_by(f32::total_cmp);
+            let mean = all.iter().sum::<f32>() / all.len().max(1) as f32;
+            let lasting = all.get(all.len() * 3 / 10).copied().unwrap_or(0.0);
+            (mean.sqrt(), lasting.sqrt())
+        };
+        let (bass, rest) = (of(0), of(1));
+        [bass.0, rest.0, bass.1, rest.1]
+    }
+
+    /// `bars`: number of whole bars from the first bar line on.
+    pub fn structure(&self, map: &TempoMap, bars: u32) -> Structure {
+        let meter = map.meters()[0];
+        let line = |bar: u32| map.time_at(meter.beat + f64::from(bar) * meter.beats_per_bar());
+        let loudness: Vec<_> = (0..bars)
+            .map(|bar| self.loudness(line(bar), line(bar + 1)))
+            .collect();
+        // As loud as in the loud parts, but not as in single loud bars.
+        let usual = [0, 1, 2, 3].map(|i| {
+            let mut all: Vec<_> = loudness.iter().map(|l| l[i]).collect();
+            all.sort_by(f32::total_cmp);
+            all.get(all.len() * 4 / 5).copied().unwrap_or(0.0)
+        });
+        let full: Vec<bool> = loudness
+            .iter()
+            .map(|l| {
+                [0, 1].into_iter().all(|band| {
+                    // Some music consists of drums only.
+                    let lasts = usual[band + 2] > 0.1 * usual[band];
+                    l[band] >= 0.6 * usual[band] && (!lasts || l[band + 2] >= 0.5 * usual[band + 2])
+                })
+            })
+            .collect();
+        // Single bars are fills.
+        let lasting = |i: &usize| full[*i..].iter().take(4).all(|f| *f);
+        let ends = full.len().saturating_sub(3);
+        let first = (0..ends).find(lasting);
+        let last = (0..ends).rfind(lasting).map(|i| i + 4);
+        let on_phrase = |bar: usize| {
+            let near = (bar as u32 + PHRASE / 2) / PHRASE * PHRASE;
+            if near.abs_diff(bar as u32) <= 1 {
+                near.min(bars)
+            } else {
+                bar as u32
+            }
+        };
+        Structure {
+            bars,
+            intro: first.map_or(0, on_phrase),
+            outro: bars - last.map_or(bars, on_phrase),
+        }
+    }
+}
+
+impl Transition {
+    /// The second song has got going exactly when the first one is over.
+    /// `in_key`: both can be heard together for long.
+    pub fn between(first: &Structure, second: &Structure, in_key: bool) -> Self {
+        let longest = if in_key { 32 } else { 8 };
+        let wanted = match (first.outro, second.intro) {
+            (0..PHRASE, 0..PHRASE) => PHRASE,
+            // One of them is thin enough to lie under the other for a while.
+            (0..PHRASE, thin) | (thin, 0..PHRASE) => thin.min(16),
+            (outro, intro) => outro.min(intro),
+        };
+        // Neither song may be playing into the next transition as well.
+        let most = (first.bars / 3).min(second.bars / 3).min(longest);
+        let overlap = [32, 16, 8, 4, 2, 1]
+            .into_iter()
+            .find(|bars| *bars <= wanted.min(most))
+            .unwrap_or(0);
+        let to = if first.outro >= overlap {
+            first.bars - first.outro + overlap
+        } else {
+            first.bars
+        };
+        Self {
+            to,
+            from: second.intro.saturating_sub(overlap),
+            overlap,
+        }
+    }
+}
+
+impl Key {
+    /// Place on the circle of fifths, as DJs write it: 8A is A minor, 8B C major.
+    pub fn camelot(self) -> (u8, char) {
+        let major = if self.minor {
+            (self.tonic + 3) % 12
+        } else {
+            self.tonic
+        };
+        let number = (major * 7 + 7) % 12 + 1;
+        (number, if self.minor { 'A' } else { 'B' })
+    }
+
+    /// Whether both sound good together: the same or neighbours on the circle.
+    pub fn fits(self, other: Self) -> bool {
+        let ((a, mode), (b, other_mode)) = (self.camelot(), other.camelot());
+        let apart = a.abs_diff(b).min(12 - a.abs_diff(b));
+        apart == 0 || (apart == 1 && mode == other_mode)
+    }
+}
+
+/// `None` without anything that has a pitch.
+fn key(samples: &[f32]) -> Option<Key> {
+    let fft = RealFftPlanner::<f32>::new().plan_fft_forward(WINDOW);
+    let mut input = fft.make_input_vec();
+    let mut output = fft.make_output_vec();
+    let mut scratch = fft.make_scratch_vec();
+    let hz = |bin: usize| bin as f32 * RATE as f32 / WINDOW as f32;
+    // Below that a bin is wider than a semitone.
+    let bins = (1..WINDOW / 2).filter(|bin| (100.0..2000.0).contains(&hz(*bin)));
+    let bins: Vec<_> = bins
+        .map(|bin| {
+            let semitone = 12.0 * (hz(bin) / 261.626).log2();
+            (bin, semitone.round().rem_euclid(12.0) as usize % 12)
+        })
+        .collect();
+    let mut chroma = [0.0f32; 12];
+    for part in samples.as_chunks::<WINDOW>().0 {
+        for (i, (x, sample)) in input.iter_mut().zip(part).enumerate() {
+            let turn = std::f32::consts::TAU * i as f32 / WINDOW as f32;
+            *x = sample * (0.5 - 0.5 * turn.cos());
+        }
+        // Lengths always match, so this cannot fail.
+        let _ = fft.process_with_scratch(&mut input, &mut output, &mut scratch);
+        let mut here = [0.0f32; 12];
+        for (bin, note) in &bins {
+            let level = |bin: usize| output[bin].norm();
+            let value = level(*bin);
+            // Tones are peaks, drums are not.
+            if value > level(bin - 1) && value >= level(bin + 1) {
+                let around = level(bin - 2) + level(bin + 2);
+                here[*note] += (value - around).max(0.0);
+            }
+        }
+        // Loud passages do not decide alone.
+        let sum: f32 = here.iter().sum();
+        if sum > 1.0 {
+            for (all, here) in chroma.iter_mut().zip(here) {
+                *all += here / sum.sqrt();
+            }
+        }
+    }
+    best_key(&chroma)
+}
+
+/// How well the notes fit each key, after Krumhansl and Kessler.
+fn best_key(chroma: &[f32; 12]) -> Option<Key> {
+    const MAJOR: [f32; 12] = [
+        6.35, 2.23, 3.48, 2.33, 4.38, 4.09, 2.52, 5.19, 2.39, 3.66, 2.29, 2.88,
+    ];
+    const MINOR: [f32; 12] = [
+        6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 2.69, 3.34, 3.17,
+    ];
+    let centred = |values: &[f32; 12]| {
+        let mean = values.iter().sum::<f32>() / 12.0;
+        let values = values.map(|v| v - mean);
+        let length = values.iter().map(|v| v * v).sum::<f32>().sqrt();
+        (length > 1e-6).then(|| values.map(|v| v / length))
+    };
+    let notes = centred(chroma)?;
+    let keys = [(false, MAJOR), (true, MINOR)];
+    let all = keys.iter().flat_map(|(minor, profile)| {
+        let profile = centred(profile).unwrap_or_default();
+        (0..12u8).map(move |tonic| {
+            let at = |i: usize| notes[(i + usize::from(tonic)) % 12];
+            let fit: f32 = (0..12).map(|i| profile[i] * at(i)).sum();
+            let minor = *minor;
+            (Key { tonic, minor }, fit)
+        })
+    });
+    let best = all.max_by(|a, b| a.1.total_cmp(&b.1))?;
+    (best.1 > 0.5).then_some(best.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 120 bpm, 2 s per bar. Each part: bars, loudness of kick and chords.
+    fn song(parts: &[(usize, f32, f32)], chords: &[[f32; 3]]) -> Vec<f32> {
+        let mut samples = Vec::new();
+        let mut bar = 0;
+        for (bars, kick, chord) in parts {
+            for _ in 0..*bars {
+                let notes = chords[bar % chords.len()];
+                for i in 0..RATE as usize * 2 {
+                    let t = i as f32 / RATE as f32;
+                    let into = t % 0.5;
+                    let wave = |hz: f32, t: f32| (std::f32::consts::TAU * hz * t).sin();
+                    let tones: f32 = notes.iter().map(|hz| wave(*hz, t)).sum();
+                    samples
+                        .push(kick * wave(50.0, into) * (-8.0 * into).exp() + chord * tones / 3.0);
+                }
+                bar += 1;
+            }
+        }
+        samples
+    }
+
+    const A_MINOR: [f32; 3] = [220.0, 261.63, 329.63];
+    const F: [f32; 3] = [174.61, 220.0, 261.63];
+    const G: [f32; 3] = [196.0, 246.94, 293.66];
+    const C: [f32; 3] = [261.63, 329.63, 392.0];
+    const E: [f32; 3] = [164.81, 207.65, 246.94];
+
+    #[test]
+    fn intro_and_outro_are_found() {
+        let parts = [
+            (16, 0.8, 0.05),
+            (17, 0.8, 0.4),
+            // A break in the middle is neither.
+            (8, 0.0, 0.4),
+            (15, 0.8, 0.4),
+            (8, 0.8, 0.02),
+        ];
+        let profile = Profile::new(&song(&parts, &[A_MINOR]));
+        let map = TempoMap::constant(120.0, 0.0).unwrap();
+        let found = profile.structure(&map, 64);
+        let expected = Structure {
+            bars: 64,
+            intro: 16,
+            outro: 8,
+        };
+        assert_eq!(found, expected);
+        // Drums as loud as everything together are an intro as well.
+        let loud = [(8, 1.0, 0.0), (24, 0.8, 0.3)];
+        let found = Profile::new(&song(&loud, &[A_MINOR])).structure(&map, 32);
+        assert_eq!((found.intro, found.outro), (8, 0));
+        // The same all the time, and nothing at all.
+        for level in [0.4, 0.0] {
+            let same = Profile::new(&song(&[(12, level, level)], &[C]));
+            let found = same.structure(&map, 12);
+            assert_eq!((found.intro, found.outro), (0, 0));
+        }
+    }
+
+    #[test]
+    fn second_song_gets_going_when_the_first_is_over() {
+        let song = |bars, intro, outro| Structure { bars, intro, outro };
+        let between = |a, b, in_key| {
+            let t = Transition::between(&a, &b, in_key);
+            (t.to, t.from, t.overlap)
+        };
+        let (long, short) = (song(128, 32, 32), song(96, 16, 8));
+        assert_eq!(between(long, long, true), (128, 0, 32));
+        assert_eq!(between(long, short, true), (112, 0, 16));
+        assert_eq!(between(short, long, true), (96, 24, 8));
+        assert_eq!(between(long, long, false), (104, 24, 8), "short if off key");
+        let hard = song(80, 0, 0);
+        assert_eq!(between(hard, hard, true), (80, 0, 4));
+        assert_eq!(between(long, hard, true), (112, 0, 16));
+        assert_eq!(between(hard, long, true), (80, 16, 16));
+        assert_eq!(between(song(1, 0, 0), hard, true), (1, 0, 0));
+    }
+
+    #[test]
+    fn key_is_recognised() {
+        let key = |chords: &[[f32; 3]]| Profile::new(&song(&[(8, 0.5, 0.4)], chords)).key;
+        let a_minor = key(&[A_MINOR, F, E, A_MINOR]).unwrap();
+        assert_eq!(a_minor.camelot(), (8, 'A'));
+        let c_major = key(&[C, F, G, C]).unwrap();
+        assert_eq!(c_major.camelot(), (8, 'B'));
+        assert!(a_minor.fits(c_major));
+        let up = |tonic| Key { tonic, minor: true };
+        assert_eq!(up(4).camelot(), (9, 'A'));
+        assert!(a_minor.fits(up(4)) && !a_minor.fits(up(10)));
+        // 12 and 1 are neighbours.
+        assert!(up(1).fits(up(8)));
+        assert_eq!(key(&[[0.0; 3]]), None);
+    }
+}

@@ -1,5 +1,6 @@
 //! Window for playing several songs into each other.
 
+use analysis_offline::Transition;
 use audio_engine::{DeckState, PlayerStatus};
 use core_model::{Command, Mix, MixPart, ModelError, ShowAction, Song, SongId, TempoMap};
 use eframe::egui::{
@@ -13,6 +14,8 @@ use crate::ui::App;
 
 /// In bars.
 const DEFAULT_OVERLAP: f64 = 8.0;
+const AUTO_HINT: &str = "Sucht nach Aufbau und Tonart der Songs, wo der neue Song einsetzt und der \
+                         alte aufhört. Danach lässt sich alles von Hand ändern.";
 /// Width of the settings beside a track.
 const HEAD: f32 = 226.0;
 
@@ -26,6 +29,8 @@ pub struct MixWindow {
     pub(crate) held: Option<Held>,
     pub(crate) window: Window,
     pub(crate) snap: Snap,
+    /// All transitions are to be chosen anew.
+    join_all: bool,
     /// Where the playback is or will begin, in seconds.
     pub(crate) cursor_s: f64,
     /// The mouse has chosen another position.
@@ -51,6 +56,7 @@ impl Default for MixWindow {
             held: None,
             window: Window::default(),
             snap: Snap::default(),
+            join_all: false,
             cursor_s: 0.0,
             jump: None,
             preview: SongId::new(),
@@ -283,6 +289,8 @@ impl Row {
 }
 
 enum Edit {
+    /// Finds a good transition from the song before.
+    Join(usize),
     Up(usize),
     Remove(usize),
 }
@@ -314,6 +322,34 @@ impl MixWindow {
     }
 }
 
+/// Chooses the transitions into some of the songs by how the songs are built. What
+/// does not fit to the cuts made by hand stays as it is.
+fn join(rows: &mut Vec<Row>, songs: impl Iterator<Item = usize>, lanes: &[Lane]) {
+    let maps: Vec<_> = lanes.iter().map(|l| (l.map, l.duration_s)).collect();
+    for i in songs {
+        let structure = |lane: &Lane| {
+            let bars = whole_bars(lane.duration_s, lane.map) / bar(lane.map);
+            lane.loudness.profile.structure(lane.map, bars as u32)
+        };
+        let (first, second) = (&lanes[i - 1], &lanes[i]);
+        let in_key = in_key(first, second).unwrap_or(true);
+        let found = Transition::between(&structure(first), &structure(second), in_key);
+        let mut changed = rows.clone();
+        changed[i - 1].to = f64::from(found.to) * bar(first.map);
+        changed[i].from = f64::from(found.from) * bar(second.map);
+        changed[i].overlap = f64::from(found.overlap) * bar(second.map);
+        if fits(&changed, &maps) {
+            *rows = changed;
+        }
+    }
+}
+
+/// `None` if one of them has no key.
+fn in_key(first: &Lane, second: &Lane) -> Option<bool> {
+    let (first, second) = (first.loudness.profile.key?, second.loudness.profile.key?);
+    Some(first.fits(second))
+}
+
 /// At most half of a length, in groups of four beats if there are enough.
 fn half(beats: f64) -> f64 {
     let half = (beats / 2.0).floor();
@@ -321,15 +357,29 @@ fn half(beats: f64) -> f64 {
 }
 
 /// Name, stretch and transition of a song.
-fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lane: &Lane, snap: Snap) -> Option<Edit> {
+fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lanes: &[Lane], snap: Snap) -> Option<Edit> {
     let mut edit = None;
+    let lane = &lanes[i];
+    let before = i.checked_sub(1).map(|i| &lanes[i]);
     let bar = bar(lane.map);
     ui.spacing_mut().item_spacing.y = 3.0;
     ui.horizontal(|ui| {
         let bpm = lane.map.bpm_at(lane.duration_s / 2.0);
         ui.weak(format!("{bpm:.0} bpm"));
+        if let Some(key) = lane.loudness.profile.key {
+            let (number, mode) = key.camelot();
+            let text = format!("{number}{mode}");
+            match before.and_then(|before| in_key(before, lane)) {
+                Some(false) => ui
+                    .colored_label(ui.visuals().warn_fg_color, text)
+                    .on_hover_text("Tonart, passt nicht gut zum Song davor"),
+                Some(true) => ui.weak(text).on_hover_text("Tonart, passt zum Song davor"),
+                None => ui.weak(text).on_hover_text("Tonart"),
+            };
+        }
         if ui
-            .add_enabled(i > 0, Button::new("Nach oben").small())
+            .add_enabled(i > 0, Button::new("Hoch").small())
+            .on_hover_text("Mit dem Song davor tauschen")
             .clicked()
         {
             edit = Some(Edit::Up(i));
@@ -367,6 +417,11 @@ fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lane: &Lane, snap: Snap) -> 
                 row.overlap = snap.nearest(bars * bar, bar);
             }
             field.on_hover_text("So lange läuft er zusammen mit dem Song davor");
+            let known = before.is_some_and(|b| b.loudness.is_known()) && lane.loudness.is_known();
+            let auto = ui.add_enabled(known, Button::new("Auto").small());
+            if auto.on_hover_text(AUTO_HINT).clicked() {
+                edit = Some(Edit::Join(i));
+            }
         });
     }
     ui.horizontal(|ui| {
@@ -534,6 +589,15 @@ impl App {
         };
         self.tracks(ui, &plan);
         self.follow_edits(ui, &plan);
+        let rows = &self.mixes.rows;
+        let known = |row: &Row| {
+            let loudness = self.session.loudness(row.song);
+            loudness.is_some_and(|l| l.is_known())
+        };
+        let ready = rows.len() > 1 && rows.iter().all(known);
+        let auto = Button::new("Alle Übergänge automatisch");
+        let auto = ui.add_enabled(ready, auto).on_hover_text(AUTO_HINT);
+        self.mixes.join_all = auto.clicked();
         ui.weak(
             "Song ziehen: Übergang länger oder kürzer. Am Rand ziehen: Anfang oder Ende \
              zuschneiden. Strg oder Cmd mit Mausrad: zoomen.",
@@ -654,12 +718,11 @@ impl App {
             let size = Vec2::new(ui.available_width(), height);
             let (all, _) = ui.allocate_exact_size(size, Sense::hover());
             let (heads, area) = all.split_left_right_at_x(all.left() + HEAD);
-            for (i, lane) in lanes.iter().enumerate() {
+            for (i, row) in self.mixes.rows.iter_mut().enumerate() {
                 let head = lane_rect(heads, i).shrink2(Vec2::new(4.0, 2.0));
                 let builder = UiBuilder::new().id_salt(i).max_rect(head);
                 ui.scope_builder(builder, |ui| {
-                    let row = &mut self.mixes.rows[i];
-                    edit = edit.take().or(track_head(ui, i, row, lane, snap));
+                    edit = edit.take().or(track_head(ui, i, row, &lanes, snap));
                 });
             }
             self.mixes.lanes(ui, area, plan, &lanes);
@@ -669,11 +732,15 @@ impl App {
             self.mixes.rows.clone_from(&before);
         }
         match edit {
+            Some(Edit::Join(i)) => join(&mut self.mixes.rows, std::iter::once(i), &lanes),
             Some(Edit::Up(i)) => self.mixes.rows.swap(i, i - 1),
             Some(Edit::Remove(i)) => drop(self.mixes.rows.remove(i)),
             None => {}
         }
-        if edit.is_some() {
+        if std::mem::take(&mut self.mixes.join_all) {
+            join(&mut self.mixes.rows, 1..lanes.len(), &lanes);
+        }
+        if matches!(edit, Some(Edit::Up(_) | Edit::Remove(_))) {
             self.mixes.shorten_transitions();
         }
         // What the mouse does is remembered as one step when it lets go.
@@ -801,6 +868,43 @@ mod tests {
         let mut beside = held(1, Part::Middle);
         (beside.origin, beside.before[1].overlap) = (168.25, 31.75);
         assert_eq!(moved(&beside, 0.1, Snap::Beat, &maps)[1].overlap, 32.0);
+    }
+
+    #[test]
+    fn transitions_follow_the_structure_of_the_songs() {
+        use analysis_offline::RATE;
+
+        use crate::analysis::Loudness;
+
+        // 48 bars of 1 s, everything plays from bar 16 to 40.
+        let map = TempoMap::constant(240.0, 0.0).unwrap();
+        let samples = (0..RATE * 48).map(|i| {
+            let time_s = i as f32 / RATE as f32;
+            let wave = |hz: f32| (std::f32::consts::TAU * hz * time_s).sin();
+            let full = (16.0..40.0).contains(&time_s);
+            0.4 * wave(50.0) + if full { 0.4 } else { 0.02 } * wave(440.0)
+        });
+        let loudness = std::sync::Arc::new(Loudness::new(&samples.collect::<Vec<_>>(), None));
+        let lanes = [0, 1, 2].map(|_| Lane {
+            title: "",
+            map: &map,
+            duration_s: 48.0,
+            loudness: loudness.clone(),
+        });
+        let row = Row {
+            song: SongId::new(),
+            from: 0.0,
+            to: 192.0,
+            overlap: 0.0,
+            volume: 100,
+        };
+        let mut rows = vec![row; 3];
+        join(&mut rows, 1..3, &lanes);
+        // The end of each song lies under the second half of the next intro.
+        assert_eq!((rows[0].from, rows[0].to), (0.0, 192.0));
+        for row in &rows[1..] {
+            assert_eq!((row.from, row.to, row.overlap), (32.0, 192.0, 32.0));
+        }
     }
 
     #[test]
