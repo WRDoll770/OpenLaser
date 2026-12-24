@@ -10,6 +10,7 @@ mod effects;
 mod geometry;
 mod ids;
 mod interface;
+mod mix;
 mod project;
 mod song;
 mod stroke;
@@ -17,7 +18,7 @@ mod tempo;
 mod transport;
 
 pub use control::{MidiBinding, ShowAction};
-pub use cue::{LaserCue, Targets};
+pub use cue::{CueOrigin, LaserCue, Targets};
 pub use effects::{Effects, Lfo, Param, ResolvedEffects, Strobe, Waveform};
 pub use geometry::{Color, Geometry, Point, Shape, VectorPath};
 pub use ids::{CueId, InterfaceId, ShapeId, SongId};
@@ -25,6 +26,7 @@ pub use interface::{
     DriverSettings, GeometricCorrection, InterfaceConfig, MAX_SYNC_OFFSET_MS, SafetyConfig,
     SafetyZone, ScannerProfile,
 };
+pub use mix::{Mix, MixPart, PartGain};
 pub use project::{Command, History, Project};
 pub use song::{AnalysisState, Song, StemState};
 pub use stroke::StrokeSmoothing;

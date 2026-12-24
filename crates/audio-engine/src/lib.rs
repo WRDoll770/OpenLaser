@@ -13,10 +13,12 @@
 
 mod clock;
 mod decode;
+mod mixdown;
 mod output;
 mod player;
 mod renderer;
 mod track;
 
 pub use decode::{AudioError, AudioInfo, probe, read_mono};
+pub use mixdown::{MixInput, render_mix};
 pub use player::{AudioPlayer, DeckState, ManualOutput, PlayerEvent, PlayerStatus, PreloadState};

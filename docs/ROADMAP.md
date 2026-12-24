@@ -29,8 +29,8 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 
 - [ ] Stem-Separation offline über ONNX, Multi-Threading abschaltbar
 - [ ] Stem-Spuren mit Mute, Solo, Lautstärke, Filter und Automation
-- [ ] Mixes als neue Songs, auf Wunsch vorgerendert
-- [ ] Cue-Vererbung vom Song in ausgewählte Mixes
+- [x] Mixes als neue Songs, vorgerendert
+- [x] Cue-Vererbung vom Song in ausgewählte Mixes
 - [ ] Backup der ganzen Library
 
 ## Phase 4: Übergänge, Timecode und MCP

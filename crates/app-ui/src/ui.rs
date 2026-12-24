@@ -13,6 +13,7 @@ use crate::cues::CueEditor;
 use crate::drawing::Drawing;
 use crate::file_dialog::FileDialog;
 use crate::midi::MidiWindow;
+use crate::mixes::MixWindow;
 use crate::preview;
 use crate::session::Session;
 use crate::timeline::Timeline;
@@ -33,6 +34,7 @@ pub struct App {
     pub(crate) midi: MidiWindow,
     pub(crate) timeline: Timeline,
     pub(crate) cues: CueEditor,
+    pub(crate) mixes: MixWindow,
 }
 
 impl App {
@@ -49,6 +51,7 @@ impl App {
             midi: MidiWindow::default(),
             timeline: Timeline::default(),
             cues: CueEditor::default(),
+            mixes: MixWindow::default(),
         }
     }
 
@@ -83,6 +86,7 @@ impl App {
         }
         egui::CentralPanel::default().show(ui, |ui| self.previews(ui));
         self.midi_window(ui, top.response.rect.bottom());
+        self.mix_window(ui, top.response.rect.bottom());
 
         // An edit ends when mouse and keyboard let go of the control.
         let ctx = ui.ctx();

@@ -5,6 +5,7 @@ mod cues;
 mod drawing;
 mod file_dialog;
 mod midi;
+mod mixes;
 mod player;
 mod preview;
 mod session;

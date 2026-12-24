@@ -27,6 +27,8 @@ pub enum AudioError {
     Unsupported(String),
     #[error("Die Datei enthält keinen Ton.")]
     NoAudio,
+    #[error("Fehler beim Schreiben: {0}")]
+    Write(String),
     #[error("Fehler beim Lesen: {0}")]
     Read(String),
 }

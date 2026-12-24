@@ -151,6 +151,7 @@ impl App {
         let selected = cues.into_iter().find(|c| Some(c.id) == self.cues.selected);
         ui.horizontal(|ui| {
             ui.set_min_height(22.0);
+            self.pass_on_cues(ui, song.id);
             let Some(cue) = selected else {
                 ui.weak("Laser: Formen aus der Liste in die Timeline ziehen. Klick auf einen Cue wählt ihn aus.");
                 return;
