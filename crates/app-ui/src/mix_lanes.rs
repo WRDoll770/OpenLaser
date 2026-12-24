@@ -164,6 +164,8 @@ impl MixWindow {
                 from_x: at.x,
                 from_beat: plan.map.beat_at(view.time(at.x)),
                 map: plan.map.clone(),
+                origin: plan.starts[row] - plan.mix.parts[row].from_beat
+                    + lanes[row].map.meters()[0].beat,
                 before: self.rows.clone(),
             });
             // Otherwise everything would shrink and grow under the mouse.
@@ -174,14 +176,12 @@ impl MixWindow {
                 // Measured with the tempo from before, which does not change while
                 // the song moves.
                 let beats = held.map.beat_at(view.time(at.x)) - held.from_beat;
-                let bars = (beats / bar_length(lanes[held.row].map)).round() as i64;
-                let bars = if (at.x - held.from_x).abs() < 3.0 {
-                    0
-                } else {
-                    bars
-                };
                 let maps: Vec<_> = lanes.iter().map(|l| (l.map, l.duration_s)).collect();
-                self.rows = moved(&held.before, held.row, held.part, bars, &maps);
+                self.rows = if (at.x - held.from_x).abs() < 3.0 {
+                    held.before.clone()
+                } else {
+                    moved(held, beats, self.snap, &maps)
+                };
             }
             if !response.dragged()
                 && let Some(held) = self.held.take()
@@ -214,10 +214,6 @@ impl MixWindow {
             }
         }
     }
-}
-
-pub fn bar_length(map: &TempoMap) -> f64 {
-    map.meters()[0].beats_per_bar()
 }
 
 pub fn lane_rect(area: Rect, part: usize) -> Rect {
