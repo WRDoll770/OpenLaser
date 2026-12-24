@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 
 use crate::drawing::Drawing;
+use crate::midi::MidiWindow;
 use crate::player::FileDialog;
 use crate::preview;
 use crate::session::Session;
@@ -25,6 +26,7 @@ pub struct App {
     pub(crate) volume: f32,
     selected: Option<InterfaceId>,
     drawing: Option<Drawing>,
+    pub(crate) midi: MidiWindow,
 }
 
 impl App {
@@ -37,6 +39,7 @@ impl App {
             volume: 1.0,
             selected,
             drawing: None,
+            midi: MidiWindow::default(),
         }
     }
 
@@ -44,7 +47,7 @@ impl App {
         self.session.poll();
         self.take_files(ui);
         self.keyboard(ui);
-        Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        let top = Panel::top("top").show(ui, |ui| self.top_bar(ui));
         if let Some(problem) = self.session.save_problem() {
             let text = format!("Änderungen werden nicht gespeichert. {problem}");
             Panel::top("unsaved").show(ui, |ui| {
@@ -69,6 +72,7 @@ impl App {
                 .show(ui, |ui| self.draw_panel(ui));
         }
         egui::CentralPanel::default().show(ui, |ui| self.previews(ui));
+        self.midi_window(ui, top.response.rect.bottom());
 
         // An edit ends when mouse and keyboard let go of the control.
         let ctx = ui.ctx();
@@ -166,6 +170,7 @@ impl App {
             if ui.button("Wiederholen").clicked() {
                 self.session.redo();
             }
+            self.midi_button(ui);
             if let Some(error) = self.session.error.clone() {
                 ui.separator();
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -351,14 +356,14 @@ impl App {
         };
         let stats = self.session.control().rig.engine.stats(id);
         let connected = stats.is_some_and(|s| s.connected);
-        let notice = if stats.is_none() {
-            Some("Treiber nicht gestartet")
+        let state = if stats.is_none() {
+            preview::State::Unavailable("Treiber nicht gestartet")
         } else if !connected {
-            Some("Keine Verbindung")
+            preview::State::Unavailable("Keine Verbindung")
         } else if !self.session.control().rig.engine.is_armed() {
-            Some("Blackout")
+            preview::State::Blackout
         } else {
-            None
+            preview::State::Live
         };
         ui.vertical(|ui| {
             ui.set_width(side);
@@ -378,7 +383,7 @@ impl App {
                 points,
                 &config.safety.zones,
                 selected,
-                notice,
+                state,
             );
             drop(control);
             if response.clicked() {
@@ -661,8 +666,10 @@ pub(crate) mod tests {
         ids.iter()
             .map(|id| {
                 let mut control = session.control();
+                // Without this the preview would show what is not really there.
+                let armed = control.rig.engine.is_armed();
                 let points = control.rig.engine.preview(*id);
-                points.iter().any(|p| p.color.is_lit())
+                armed && points.iter().any(|p| p.color.is_lit())
             })
             .collect()
     }
