@@ -1,0 +1,58 @@
+name: Mac-App
+
+# Puts a fresh app under https://github.com/WRDoll770/OpenLaser/releases/tag/mac
+# after every change of the program. macOS minutes count tenfold on private
+# repositories, so nothing else starts it.
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "Cargo.*", "assets/**", "scripts/build-mac-app.sh", ".github/workflows/mac-app.yml"]
+  pull_request:
+    paths: ["scripts/build-mac-app.sh", ".github/workflows/mac-app.yml"]
+
+permissions:
+  contents: write
+
+# Of several merges in a row only the last one matters.
+concurrency:
+  group: mac-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      CARGO_TERM_COLOR: always
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0 # The number of commits is the build number.
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/*-apple-darwin
+          key: mac-app-${{ hashFiles('Cargo.lock') }}
+          restore-keys: mac-app-
+      - run: scripts/build-mac-app.sh --universal
+      - name: Start it
+        run: |
+          app=target/mac/OpenLaser.app
+          lipo -archs "$app/Contents/MacOS/openlaser"
+          OPENLASER_LIBRARY="$RUNNER_TEMP/library.sqlite" "$app/Contents/MacOS/openlaser" & pid=$!
+          sleep 10
+          kill -0 $pid && kill $pid
+          test -s "$RUNNER_TEMP/library.sqlite"
+      # Keeps the executable flag and the signature, unlike other zip programs.
+      - run: ditto -c -k --keepParent target/mac/OpenLaser.app OpenLaser-Mac.zip
+      - name: Publish
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Stand: $(git log -1 --format='%s (%h, %cd)' --date=format:'%d.%m.%Y %H:%M UTC')"
+          gh release view mac >/dev/null 2>&1 ||
+            gh release create mac --prerelease --title "Mac-App (neuester Stand)" --notes "$notes"
+          gh release upload mac OpenLaser-Mac.zip --clobber
+          gh release edit mac --notes "$notes"
