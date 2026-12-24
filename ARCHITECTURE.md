@@ -127,6 +127,7 @@ Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewert
 - **Mix:** ein `Song` mit eigener `SongId`, dazu das Rezept (`Mix`): Ausschnitt je Song in Beats und Länge des Übergangs. Dadurch gelten Laden, Preload und Cues ohne Sonderfälle. **(geändert)** Mixe werden immer vorab gerendert (`audio_engine::render_mix`), damit live nur eine Datei läuft.
   - Im Mix-Editor klingt ein Mix schon vor dem Rechnen: `MixReader` mischt die Songs beim Abspielen im Decoder-Thread, mit demselben Code wie die fertige Datei. Seine Cues laufen dabei schon mit.
   - Jeder Song behält sein Tempo. Im Übergang gleitet es von einem zum anderen, beide laufen dabei etwas schneller oder langsamer, die Tonhöhe also auch. Der Bass wechselt in der Mitte des Übergangs.
+  - Automatische Übergänge (`analysis_offline::structure`): Je Takt wird verglichen, wie laut Bass und Rest sind und was davon zwischen den Schlägen bleibt. So zeigen sich Intro und Outro, auch wenn die Drums dort schon voll spielen. Der neue Song ist genau dann in Fahrt, wenn der alte aufhört. Passen die Tonarten nicht, sind es höchstens 8 Takte. Das Ergebnis sind gewöhnliche Schnitte im Mix-Editor, die sich von Hand ändern lassen.
   - Übernommene Cues merken sich Song und Cue, aus denen sie stammen. So lassen sich spätere Änderungen in ausgewählte Mixe übertragen, Cues aus dem Mix selbst bleiben unberührt.
   - Jedes Rendern schreibt eine neue Datei, damit Undo zurückkann. Unbenutzte werden beim nächsten Start gelöscht.
 - **`MidiBinding`:** höchstens eine Aktion pro Kanal und Note.

@@ -6,18 +6,23 @@
 //! 3. [`beats`]: beats that fit both, moved onto the exact attack
 //! 4. [`grid`]: straight stretches of tempo through these beats
 //! 5. [`bars`]: which of the beats is the "one"
+//!
+//! Apart from that, [`structure`] finds good places for a transition.
 
 mod bars;
 mod beats;
 mod grid;
 mod onset;
+mod structure;
 mod tempo;
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use core_model::{MeterChange, TempoMap, WarpMarker};
 
-/// Sample rate that [`tempo_map`] expects.
+pub use structure::{Key, Profile, Structure, Transition};
+
+/// Sample rate that everything here expects.
 pub const RATE: u32 = 22_050;
 /// Shorter pieces do not have enough beats to go by.
 const MIN_LENGTH_S: f64 = 4.0;

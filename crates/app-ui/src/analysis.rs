@@ -8,16 +8,17 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
-use analysis_offline::{AnalysisError, RATE, tempo_map};
+use analysis_offline::{AnalysisError, Profile, RATE, tempo_map};
 use audio_engine::{AudioError, StemFiles, read_mono};
 use core_model::{SongId, TempoMap};
 
 /// Samples per peak.
 const PEAK: usize = 147;
 
-/// Loudness over time, for drawing.
+/// Loudness over time, for drawing, and what transitions go by.
 #[derive(Debug, Default)]
 pub struct Loudness {
+    pub profile: Profile,
     peaks: Vec<u8>,
     /// The same for every stem, in the order of [`core_model::Stem::ALL`].
     stems: Option<[Vec<u8>; 4]>,
@@ -37,7 +38,7 @@ fn peaks(samples: impl Iterator<Item = f32>) -> Vec<u8> {
 }
 
 impl Loudness {
-    fn new(samples: &[f32], stems: Option<[Vec<f32>; 3]>) -> Self {
+    pub(crate) fn new(samples: &[f32], stems: Option<[Vec<f32>; 3]>) -> Self {
         let each = |stems: [Vec<f32>; 3]| {
             let [drums, bass, vocals] = &stems;
             let at = |stem: &[f32], i| stem.get(i).copied().unwrap_or(0.0);
@@ -47,9 +48,15 @@ impl Loudness {
             [d, b, v, peaks(other)]
         };
         Self {
+            profile: Profile::new(samples),
             peaks: peaks(samples.iter().copied()),
             stems: stems.map(each),
         }
+    }
+
+    /// Whether the song could be read.
+    pub fn is_known(&self) -> bool {
+        !self.peaks.is_empty()
     }
 
     /// Loudest moment of a stretch, from 0 to 1.
