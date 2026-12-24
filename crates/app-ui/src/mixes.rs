@@ -12,7 +12,7 @@ use crate::ui::App;
 
 const DEFAULT_OVERLAP: i64 = 8;
 /// Width of the settings beside a track.
-const HEAD: f32 = 200.0;
+const HEAD: f32 = 226.0;
 
 pub struct MixWindow {
     open: bool,
