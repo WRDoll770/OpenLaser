@@ -19,7 +19,7 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 | `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Fenster vorhanden, wächst mit |
 | `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload, Songposition für die Laser | `core-model` | vorhanden |
 | `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang, gehaltene Formen | `core-model` | vorhanden |
-| `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | Phase 2 (Noten), 4 (MTC) |
+| `midi-sync` | Noten und MTC, rein und raus (`midir`) | keine | Noten vorhanden, MTC Phase 4 |
 | `analysis-offline` | Tempo-Map, Stems über ONNX (`ort`), Übergänge | `core-model` | Phase 2 bis 4 |
 | `mcp-server` | MCP über stdio oder lokales HTTP, abschaltbar | `core-model` | Phase 4 |
 
@@ -125,6 +125,8 @@ MIDI-Noten lösen `ShowAction` aus: `Load`, `Preload`, `Play`, `Pause`, `ToggleP
 - `Preload` macht den nächsten Song im Hintergrund bereit, der laufende spielt ungestört weiter. `Load` desselben Songs geht danach sofort.
 - `Play`, bevor `Load` fertig ist, wird gemerkt und ausgeführt, sobald der Song bereit ist.
 - Nach dem Songende bleibt das Programm bereit für das nächste `Load`.
+- Alle MIDI-Eingänge sind offen, neue Geräte werden jede Sekunde gesucht. Unter macOS und Linux gibt es zusätzlich einen eigenen Eingang „OpenLaser“, an den andere Programme auf demselben Rechner direkt senden können.
+- Formen von Noten enden mit der Note, bei „All Notes Off“ und wenn das Gerät abgezogen wird.
 - Ein defekter Song hält die Show nicht an. Der Fehler wird gemeldet, das nächste `Load` geht ganz normal.
 - Knöpfe in der App und MIDI-Noten nehmen denselben Weg und teilen sich die Plätze für Live-Formen.
 - `Blackout` lässt sich nicht per MIDI aufheben, nur in der App.
