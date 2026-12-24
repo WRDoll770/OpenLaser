@@ -435,6 +435,8 @@ impl Session {
             self.error = error;
             return;
         }
+        // The picture of the sound now has colours.
+        self.loudness.remove(&id);
         // Music that is playing goes on, the window then says what to do.
         let status = self.control().rig.player.as_ref().map(|p| p.status());
         let waits = |s: &PlayerStatus| s.song == Some(id) && s.state != DeckState::Playing;
@@ -681,6 +683,7 @@ impl Session {
         let job = Job {
             song: id,
             file: song.audio_file.clone(),
+            stems: self.stems_of(song),
             find_tempo,
             replace,
         };

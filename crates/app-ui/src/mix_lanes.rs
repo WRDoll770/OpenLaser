@@ -8,6 +8,7 @@ use eframe::egui::{
 
 use crate::analysis::Loudness;
 use crate::mixes::{Held, MixWindow, Part, Row, moved};
+use crate::stems::draw_moment;
 use crate::timeline::{View, draw_bars};
 
 pub const LANE: f32 = 86.0;
@@ -260,13 +261,9 @@ fn draw_song(
     while x < visible.right() {
         let to_s = song_s(x + 1.0);
         let gain = gain(x);
-        let height = (lane.loudness.peak(from_s, to_s) * gain * half).max(0.5);
-        let middle = sound.center().y;
-        painter.vline(
-            x,
-            middle - height..=middle + height,
-            Stroke::new(1.0, colour),
-        );
+        let place = (x, sound.center().y, half);
+        let moment = (from_s, to_s);
+        draw_moment(painter, place, &lane.loudness, moment, |_| gain, colour);
         line.push(pos2(x, sound.bottom() - gain * sound.height()));
         from_s = to_s;
         x += 1.0;

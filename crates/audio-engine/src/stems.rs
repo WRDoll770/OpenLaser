@@ -45,7 +45,7 @@ impl StemFiles {
     }
 
     /// Drums, bass and vocals.
-    fn paths(&self) -> [PathBuf; 3] {
+    pub fn paths(&self) -> [PathBuf; 3] {
         ["drums", "bass", "vocals"].map(|name| self.folder.join(name).with_extension("flac"))
     }
 

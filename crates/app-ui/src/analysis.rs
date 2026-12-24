@@ -9,6 +9,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use analysis_offline::{AnalysisError, RATE, tempo_map};
+use audio_engine::{AudioError, StemFiles, read_mono};
 use core_model::{SongId, TempoMap};
 
 /// Samples per peak.
@@ -18,30 +19,67 @@ const PEAK: usize = 147;
 #[derive(Debug, Default)]
 pub struct Loudness {
     peaks: Vec<u8>,
+    /// The same for every stem, in the order of [`core_model::Stem::ALL`].
+    stems: Option<[Vec<u8>; 4]>,
+}
+
+fn peaks(samples: impl Iterator<Item = f32>) -> Vec<u8> {
+    let mut peaks = Vec::new();
+    for (i, sample) in samples.enumerate() {
+        if i % PEAK == 0 {
+            peaks.push(0);
+        }
+        if let Some(last) = peaks.last_mut() {
+            *last = (*last).max((sample.abs() * 255.0) as u8);
+        }
+    }
+    peaks
 }
 
 impl Loudness {
-    fn new(samples: &[f32]) -> Self {
-        let peak = |part: &[f32]| part.iter().fold(0.0f32, |max, s| max.max(s.abs()));
-        let peaks = samples.chunks(PEAK).map(|c| (peak(c) * 255.0) as u8);
+    fn new(samples: &[f32], stems: Option<[Vec<f32>; 3]>) -> Self {
+        let each = |stems: [Vec<f32>; 3]| {
+            let [drums, bass, vocals] = &stems;
+            let at = |stem: &[f32], i| stem.get(i).copied().unwrap_or(0.0);
+            let other = samples.iter().enumerate();
+            let other = other.map(|(i, song)| song - at(drums, i) - at(bass, i) - at(vocals, i));
+            let [d, b, v] = stems.each_ref().map(|s| peaks(s.iter().copied()));
+            [d, b, v, peaks(other)]
+        };
         Self {
-            peaks: peaks.collect(),
+            peaks: peaks(samples.iter().copied()),
+            stems: stems.map(each),
         }
     }
 
     /// Loudest moment of a stretch, from 0 to 1.
     pub fn peak(&self, from_s: f64, to_s: f64) -> f32 {
-        let index = |s: f64| (s.max(0.0) * f64::from(RATE) / PEAK as f64) as usize;
-        let from = index(from_s).min(self.peaks.len());
-        let to = (index(to_s) + 1).clamp(from, self.peaks.len());
-        let max = self.peaks[from..to].iter().max();
-        f32::from(max.copied().unwrap_or(0)) / 255.0
+        loudest(&self.peaks, from_s, to_s)
     }
+
+    pub fn has_stems(&self) -> bool {
+        self.stems.is_some()
+    }
+
+    /// The same for every stem, if the song has been separated.
+    pub fn stems(&self, from_s: f64, to_s: f64) -> Option<[f32; 4]> {
+        let stems = self.stems.as_ref()?;
+        Some(stems.each_ref().map(|peaks| loudest(peaks, from_s, to_s)))
+    }
+}
+
+fn loudest(peaks: &[u8], from_s: f64, to_s: f64) -> f32 {
+    let index = |s: f64| (s.max(0.0) * f64::from(RATE) / PEAK as f64) as usize;
+    let from = index(from_s).min(peaks.len());
+    let to = (index(to_s) + 1).clamp(from, peaks.len());
+    let max = peaks[from..to].iter().max();
+    f32::from(max.copied().unwrap_or(0)) / 255.0
 }
 
 pub struct Job {
     pub song: SongId,
     pub file: PathBuf,
+    pub stems: Option<StemFiles>,
     /// Otherwise only the loudness.
     pub find_tempo: bool,
     /// The user wants the present tempo map replaced.
@@ -151,7 +189,7 @@ fn run(queue: &Queue, results: &Sender<Done>) {
                 .unwrap_or_else(PoisonError::into_inner);
         };
         drop(jobs);
-        if let Some((loudness, tempo)) = work(&job.file, job.find_tempo, &queue.quit) {
+        if let Some((loudness, tempo)) = work(&job, &queue.quit) {
             let done = Done {
                 song: job.song,
                 loudness: Arc::new(loudness),
@@ -168,8 +206,10 @@ fn run(queue: &Queue, results: &Sender<Done>) {
 type Tempo = Option<Result<TempoMap, String>>;
 
 /// `None` if the program is closing.
-fn work(file: &Path, find_tempo: bool, quit: &AtomicBool) -> Option<(Loudness, Tempo)> {
-    let samples = match audio_engine::read_mono(file, RATE, |_| !quit.load(Relaxed)) {
+fn work(job: &Job, quit: &AtomicBool) -> Option<(Loudness, Tempo)> {
+    let find_tempo = job.find_tempo;
+    let read = |file: &Path| read_mono(file, RATE, |_| !quit.load(Relaxed));
+    let samples = match read(&job.file) {
         Ok(samples) => samples?,
         Err(error) => {
             let tempo = find_tempo.then(|| Err(error.to_string()));
@@ -180,5 +220,14 @@ fn work(file: &Path, find_tempo: bool, quit: &AtomicBool) -> Option<(Loudness, T
         Some(Err(AnalysisError::Cancelled)) => return None,
         tempo => tempo.map(|t| t.map_err(|e| e.to_string())),
     };
-    Some((Loudness::new(&samples), tempo))
+    let stems = job.stems.as_ref().and_then(|files| {
+        let [drums, bass, vocals] = files.paths();
+        let read = |file: &Path| -> Result<_, AudioError> { Ok(read(file)?.unwrap_or_default()) };
+        // Without them there still is the picture of the whole song.
+        Some([read(&drums).ok()?, read(&bass).ok()?, read(&vocals).ok()?])
+    });
+    if quit.load(Relaxed) {
+        return None;
+    }
+    Some((Loudness::new(&samples, stems), tempo))
 }

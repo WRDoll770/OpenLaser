@@ -1,7 +1,7 @@
 //! Sound of the loaded song with its beats, and the corrections to them.
 
 use audio_engine::DeckState;
-use core_model::{AnalysisState, Command, ModelError, Song, SongId, TempoMap};
+use core_model::{AnalysisState, Command, ModelError, Song, SongId, StemMix, TempoMap};
 use eframe::egui::{
     Align2, Button, Color32, ComboBox, CursorIcon, DragValue, FontId, Painter, Panel, Rect,
     Response, Sense, Stroke, Ui, Vec2, lerp, pos2, remap,
@@ -9,6 +9,7 @@ use eframe::egui::{
 
 use crate::analysis::Loudness;
 use crate::cues;
+use crate::stems;
 use crate::ui::App;
 
 const SOUND: Color32 = Color32::from_rgb(70, 110, 150);
@@ -123,7 +124,8 @@ impl App {
                 let map = self.timeline.draft.as_ref().or(map.as_ref());
                 let painter = ui.painter_at(all);
                 painter.rect_filled(all, 0.0, Color32::BLACK);
-                draw(&painter, &view, &loudness, map, song.duration_s);
+                let mix = self.stem_mix(&song);
+                draw(&painter, &view, &loudness, &mix, map, song.duration_s);
                 if let Some(map) = map {
                     painter.hline(lane.x_range(), lane.top(), Stroke::new(1.0, BEAT));
                     self.draw_cues(&painter, lane, &view, &song, map);
@@ -170,6 +172,11 @@ impl App {
             }
             if self.timeline.centre_s.is_some() && ui.button("Zur Wiedergabe").clicked() {
                 self.timeline.centre_s = None;
+            }
+            let loudness = self.session.loudness(song.id);
+            if loudness.is_some_and(|l| l.has_stems()) {
+                ui.separator();
+                stems::legend(ui);
             }
         });
     }
@@ -377,6 +384,7 @@ fn draw(
     painter: &Painter,
     view: &View,
     loudness: &Loudness,
+    mix: &StemMix,
     map: Option<&TempoMap>,
     duration_s: f64,
 ) {
@@ -390,12 +398,17 @@ fn draw(
     let (left, right) = (view.x(0.0), view.x(duration_s));
     let mut x = rect.left().max(left);
     while x < rect.right().min(right) {
-        let peak = loudness.peak(view.time(x), view.time(x + 1.0));
-        let half = (peak * sound.height() / 2.0).max(0.5);
-        painter.line_segment(
-            [pos2(x, middle - half), pos2(x, middle + half)],
-            Stroke::new(1.0, SOUND),
-        );
+        let moment = (view.time(x), view.time(x + 1.0));
+        let place = (x, middle, sound.height() / 2.0);
+        // Without stems there is nothing to mix.
+        let gain = |stem| {
+            if loudness.has_stems() {
+                mix.gain(stem)
+            } else {
+                1.0
+            }
+        };
+        stems::draw_moment(painter, place, loudness, moment, gain, SOUND);
         x += 1.0;
     }
     if let Some(map) = map {

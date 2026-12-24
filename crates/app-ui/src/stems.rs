@@ -2,8 +2,9 @@
 //! while it plays.
 
 use core_model::{Command, Song, SongId, Stem, StemMix};
-use eframe::egui::{self, Button, Grid, ProgressBar, Slider, Ui};
+use eframe::egui::{self, Button, Color32, Grid, Painter, ProgressBar, Slider, Stroke, Ui};
 
+use crate::analysis::Loudness;
 use crate::separation::Step;
 use crate::ui::App;
 
@@ -12,6 +13,55 @@ pub struct StemWindow {
     open: bool,
     /// Already heard, but not yet an undo step.
     draft: Option<(SongId, StemMix)>,
+}
+
+/// Drums, vocals and instruments as on the players that show rekordbox stems; the
+/// bass has none there.
+pub fn colour(stem: Stem) -> Color32 {
+    match stem {
+        Stem::Drums => Color32::from_rgb(70, 140, 255),
+        Stem::Bass => Color32::from_rgb(255, 180, 40),
+        Stem::Vocals => Color32::from_rgb(70, 210, 100),
+        Stem::Other => Color32::from_rgb(235, 80, 80),
+    }
+}
+
+/// Draws one moment of the sound around `middle`, with the stems over each other
+/// in their colours. The quieter ones are in front, so that all can be seen.
+pub fn draw_moment(
+    painter: &Painter,
+    (x, middle, half): (f32, f32, f32),
+    loudness: &Loudness,
+    (from_s, to_s): (f64, f64),
+    gain: impl Fn(Stem) -> f32,
+    plain: Color32,
+) {
+    let line = |peak: f32, colour| {
+        let height = (peak * half).clamp(0.5, half);
+        let stroke = Stroke::new(1.0, colour);
+        painter.vline(x, middle - height..=middle + height, stroke);
+    };
+    let Some(peaks) = loudness.stems(from_s, to_s) else {
+        line(loudness.peak(from_s, to_s) * gain(Stem::Other), plain);
+        return;
+    };
+    let mut stems = Stem::ALL.map(|stem| (stem, 0.0));
+    for ((stem, peak), loud) in stems.iter_mut().zip(peaks) {
+        *peak = loud * gain(*stem);
+    }
+    stems.sort_by(|a, b| b.1.total_cmp(&a.1));
+    for (stem, peak) in stems {
+        if peak > 0.004 {
+            line(peak, colour(stem));
+        }
+    }
+}
+
+/// Which colour is which.
+pub fn legend(ui: &mut Ui) {
+    for stem in Stem::ALL {
+        ui.colored_label(colour(stem), name(stem));
+    }
 }
 
 fn name(stem: Stem) -> &'static str {
@@ -124,11 +174,16 @@ impl App {
         );
     }
 
-    fn strips(&mut self, ui: &mut Ui, song: &Song) {
-        let before = match self.stems.draft {
+    /// As it is heard at the moment.
+    pub(crate) fn stem_mix(&self, song: &Song) -> StemMix {
+        match self.stems.draft {
             Some((id, mix)) if id == song.id => mix,
             _ => song.stem_mix,
-        };
+        }
+    }
+
+    fn strips(&mut self, ui: &mut Ui, song: &Song) {
+        let before = self.stem_mix(song);
         let mut mix = before;
         Grid::new("stems").striped(true).show(ui, |ui| {
             for head in ["", "", "", "Lautstärke", "Filter"] {
@@ -137,7 +192,7 @@ impl App {
             ui.end_row();
             for stem in Stem::ALL {
                 let level = mix.get_mut(stem);
-                let label = ui.label(name(stem));
+                let label = ui.colored_label(colour(stem), name(stem));
                 ui.toggle_value(&mut level.mute, "Mute");
                 ui.toggle_value(&mut level.solo, "Solo");
                 let volume = Slider::new(&mut level.volume, 0.0..=1.0)
@@ -225,6 +280,10 @@ mod tests {
             samples.fold(0.0f32, |max, s| max.max(s.abs()))
         };
         assert!(loudest(h.state_mut()) > 0.5);
+        wait(&mut h, |app| app.session.loudness(id).is_some());
+        let stems = h.state().session.loudness(id).unwrap().stems(0.0, 9.0);
+        let [drums, bass, vocals, other] = stems.unwrap();
+        assert!(drums > 0.5 && bass + vocals + other < 0.01);
         h.get_all_by_label("Mute").next().unwrap().click();
         h.run_steps(3);
         assert!(mix(h.state()).drums.mute);
