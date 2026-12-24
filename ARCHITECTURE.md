@@ -18,7 +18,7 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 | `storage` | SQLite-Library, Autosave, Export und Import | `core-model` | Library vorhanden, Export in Phase 2 |
 | `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Fenster vorhanden, wächst mit |
 | `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload, Songposition für die Laser | `core-model` | vorhanden |
-| `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang | `core-model` | Phase 2 |
+| `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang, gehaltene Formen | `core-model` | vorhanden |
 | `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | Phase 2 (Noten), 4 (MTC) |
 | `analysis-offline` | Tempo-Map, Stems über ONNX (`ort`), Übergänge | `core-model` | Phase 2 bis 4 |
 | `mcp-server` | MCP über stdio oder lokales HTTP, abschaltbar | `core-model` | Phase 4 |
@@ -43,6 +43,7 @@ Crates werden angelegt, sobald ihr Arbeitspaket beginnt. `show-control` kommt ge
 
 - **Warteschlangen in Live-Threads:** `rtrb`, lock-frei, feste Größe.
 - **Speicherfreigabe:** Die Steuerseite behält eine Referenz auf alles, was sie an einen Live-Thread gibt, und gibt es erst frei, wenn der Thread es losgelassen hat. Ein Test zählt Speicheroperationen im Laser-Pfad und verlangt null.
+- **Show-Thread** in `app-ui`: hält Player, `LaserEngine` und `show-control` am Laufen, auch bei minimiertem Fenster. Er teilt sie sich mit der Oberfläche über einen Mutex, den beide nur kurz halten. Soundkarten- und Laser-Threads fassen ihn nie an.
 - **Blackout** ist ein atomares Flag. Es wirkt auch bei voller Warteschlange und verwirft beim Gerät, was noch gepuffert ist.
 
 ## Zeit
@@ -55,7 +56,7 @@ Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songpositi
 - Der Callback meldet zu jedem Block, welcher Sample wann hörbar wird. Ein Filter gleicht die ungenauen Zeitstempel und das Weglaufen der Soundkarten-Uhr aus. Eine neue Verankerung bekommen die Laser erst ab 0,3 ms Abweichung.
 - Fehlt die Soundkarte, bleibt der Song stehen, die Cues sind dunkel, und jede Sekunde wird die Standardkarte neu geöffnet. Danach läuft er an derselben Stelle weiter.
 - Bei AAC in MP4 bleibt der Vorlauf des Encoders (meist 23 bis 48 ms) am Songanfang stehen. Er ist immer gleich lang und stört Cues deshalb nicht.
-- `AudioPlayer::poll` muss etwa alle 10 ms laufen. Zurzeit macht das die Oberfläche, mit `show-control` übernimmt es ein eigener Thread.
+- `AudioPlayer::poll` läuft alle 5 ms im Show-Thread.
 
 ### Sync-Offset pro Interface
 
@@ -124,4 +125,6 @@ MIDI-Noten lösen `ShowAction` aus: `Load`, `Preload`, `Play`, `Pause`, `ToggleP
 - `Preload` macht den nächsten Song im Hintergrund bereit, der laufende spielt ungestört weiter. `Load` desselben Songs geht danach sofort.
 - `Play`, bevor `Load` fertig ist, wird gemerkt und ausgeführt, sobald der Song bereit ist.
 - Nach dem Songende bleibt das Programm bereit für das nächste `Load`.
+- Ein defekter Song hält die Show nicht an. Der Fehler wird gemeldet, das nächste `Load` geht ganz normal.
+- Knöpfe in der App und MIDI-Noten nehmen denselben Weg und teilen sich die Plätze für Live-Formen.
 - `Blackout` lässt sich nicht per MIDI aufheben, nur in der App.

@@ -3,8 +3,8 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, channel};
 
-use audio_engine::{DeckState, PreloadState};
-use core_model::Command;
+use audio_engine::{DeckState, PlayerStatus, PreloadState};
+use core_model::{Command, ShowAction};
 use eframe::egui::{Align, Button, Layout, RichText, Slider, Ui, Vec2};
 
 use crate::ui::App;
@@ -56,6 +56,12 @@ impl FileDialog {
 }
 
 impl App {
+    fn player_status(&self) -> PlayerStatus {
+        let control = self.session.control();
+        let player = control.rig.player.as_ref();
+        player.map(|p| p.status()).unwrap_or_default()
+    }
+
     /// Files from the dialog or dropped onto the window.
     pub(crate) fn take_files(&mut self, ui: &Ui) {
         let mut files = self.files.take();
@@ -76,8 +82,7 @@ impl App {
             .map(|s| (s.title.clone(), s.id))
             .collect();
         songs.sort();
-        let status = self.session.player.as_ref().map(|p| p.status());
-        let status = status.unwrap_or_default();
+        let status = self.player_status();
         let mut remove = None;
         for (title, id) in songs {
             let preload = match status.preload {
@@ -96,7 +101,7 @@ impl App {
                     .on_hover_text("Im Hintergrund laden, damit der Song sofort starten kann")
                     .clicked()
                 {
-                    self.session.preload_song(id);
+                    self.session.act(&ShowAction::Preload { song: id });
                 }
                 let song = Button::new(&title)
                     .selected(status.song == Some(id))
@@ -105,7 +110,7 @@ impl App {
                     .add_sized(ui.available_size(), song)
                     .on_hover_text(format!("{title}\nKlick: laden. Rechtsklick: entfernen."));
                 if response.clicked() {
-                    self.session.load_song(id);
+                    self.session.act(&ShowAction::Load { song: id });
                 }
                 response.context_menu(|ui| {
                     if ui.button("Aus der Library entfernen").clicked() {
@@ -134,12 +139,12 @@ impl App {
 
     pub(crate) fn player_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
-        if let Some(problem) = &self.session.sound_problem {
+        let problem = self.session.control().rig.sound_problem.clone();
+        if let Some(problem) = problem {
             let text = format!("Kein Ton. {problem}");
             ui.colored_label(ui.visuals().warn_fg_color, text);
         }
-        let status = self.session.player.as_ref().map(|p| p.status());
-        let status = status.unwrap_or_default();
+        let status = self.player_status();
         let title = match status.song {
             Some(id) => self.session.song_title(id).to_owned(),
             None => "Kein Song geladen".to_owned(),
@@ -148,22 +153,17 @@ impl App {
             let song = self.session.project().songs.get(&status.song?)?;
             Some(song.duration_s)
         });
-        let Some(player) = &mut self.session.player else {
-            ui.weak(title);
-            ui.add_space(4.0);
-            return;
-        };
         ui.horizontal(|ui| {
             let size = Vec2::new(90.0, 32.0);
             let loaded = status.state != DeckState::Empty;
             let start = Button::new("Zum Anfang").min_size(size);
             if ui.add_enabled(loaded, start).clicked() {
-                player.return_to_start();
+                self.session.act(&ShowAction::ReturnToStart);
             }
             let playing = status.state == DeckState::Playing;
             let play = Button::new(if playing { "Pause" } else { "Play" }).min_size(size);
             if ui.add_enabled(loaded, play).clicked() {
-                player.toggle_play();
+                self.session.act(&ShowAction::TogglePlay);
             }
             ui.label(RichText::new(title).strong());
             if status.state == DeckState::Loading {
@@ -172,16 +172,17 @@ impl App {
 
             let end = duration_s.unwrap_or(0.0);
             let mut position = self.seeking.unwrap_or(status.position_s).min(end);
-            ui.label(format!("{} / {}", clock(position), clock(end)));
+            let time = ui.label(format!("{} / {}", clock(position), clock(end)));
             ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(60.0);
             let slider = Slider::new(&mut position, 0.0..=end.max(0.001)).show_value(false);
-            let response = ui.add_enabled(loaded, slider);
+            let response = ui.add_enabled(loaded, slider).labelled_by(time.id);
             // The jump happens when the slider is let go, not on the way there.
             if response.dragged() || response.changed() {
                 self.seeking = Some(position);
             }
             if !response.dragged()
                 && let Some(position) = self.seeking.take()
+                && let Some(player) = &mut self.session.control().rig.player
             {
                 player.seek(position);
             }
@@ -191,7 +192,9 @@ impl App {
             let volume = Slider::new(&mut self.volume, 0.0..=1.0).show_value(false);
             if ui.add(volume).labelled_by(label.id).changed() {
                 // Loudness is perceived roughly as the square of the level.
-                player.set_volume(self.volume * self.volume);
+                if let Some(player) = &mut self.session.control().rig.player {
+                    player.set_volume(self.volume * self.volume);
+                }
             }
         });
         ui.add_space(4.0);
@@ -209,10 +212,13 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use audio_engine::{AudioPlayer, ManualOutput};
-    use core_model::{CueId, LaserCue, SongId, Targets, TempoMap};
+    use core_model::{CueId, LaserCue, Song, SongId, Targets, TempoMap};
     use egui_kittest::{Harness, kittest::Queryable};
 
+    use show_control::Trigger;
+
     use super::*;
+    use crate::stage::ShowThread;
     use crate::ui::tests::{click, harness, lit};
 
     /// Steps the window until something has happened in the background.
@@ -228,7 +234,7 @@ mod tests {
     fn with_song() -> (Harness<'static, App>, ManualOutput, SongId) {
         let mut h = harness();
         let (player, output) = AudioPlayer::manual(48_000);
-        h.state_mut().session.player = Some(player);
+        h.state().session.control().rig.player = Some(player);
         let file = Path::new(env!("CARGO_MANIFEST_DIR"));
         let file = file.join("../audio-engine/tests/files/click.flac");
         h.state_mut().session.import(vec![file]);
@@ -238,7 +244,7 @@ mod tests {
     }
 
     fn state(app: &App) -> DeckState {
-        app.session.player.as_ref().unwrap().status().state
+        app.player_status().state
     }
 
     #[test]
@@ -246,8 +252,7 @@ mod tests {
         let (mut h, mut output, song) = with_song();
         click(&mut h, "Vorladen");
         wait(&mut h, |app| {
-            let status = app.session.player.as_ref().unwrap().status();
-            status.preload == PreloadState::Ready(song)
+            app.player_status().preload == PreloadState::Ready(song)
         });
         click(&mut h, "click");
         assert_eq!(state(h.state()), DeckState::Paused);
@@ -259,7 +264,7 @@ mod tests {
         click(&mut h, "Zum Anfang");
         output.render(10, 2.0);
         h.run_steps(2);
-        let status = h.state().session.player.as_ref().unwrap().status();
+        let status = h.state().player_status();
         assert_eq!(status.position_s, 0.0);
         assert_eq!(h.state().session.error, None);
     }
@@ -280,28 +285,77 @@ mod tests {
             effects: Default::default(),
             targets: Targets::All,
         }];
-        session.load_song(id);
+        session.act(&ShowAction::Load { song: id });
         session.execute(Command::PutSong(Box::new(song)));
         wait(&mut h, |app| state(app) == DeckState::Paused);
         click(&mut h, "Scharf schalten");
-        h.state_mut().session.player.as_mut().unwrap().play();
+        h.state_mut().session.act(&ShowAction::Play);
 
         // Sound that is heard now: first before, then within the cue.
-        let now = h.state().session.engine.now_s();
+        let now = h.state().session.control().rig.engine.now_s();
         output.render(4800, now);
         h.step();
         assert_eq!(lit(&mut h), [false]);
         output.render(48_000, now - 1.0);
-        let now = h.state().session.engine.now_s();
+        let now = h.state().session.control().rig.engine.now_s();
         output.render(4800, now);
         h.step();
         assert_eq!(lit(&mut h), [true]);
         click(&mut h, "Pause");
-        let now = h.state().session.engine.now_s();
+        let now = h.state().session.control().rig.engine.now_s();
         output.render(4800, now);
         output.render(4800, now + 0.1);
         h.step();
         assert_eq!(lit(&mut h), [false], "a pause leaves no beam standing");
+    }
+
+    #[test]
+    fn show_runs_through_with_a_broken_song_in_the_middle() {
+        let (mut h, mut output, good) = with_song();
+        let broken = Song::new("Kaputt", "gibt/es/nicht.wav", 3.0);
+        let broken_id = broken.id;
+        let session = &mut h.state_mut().session;
+        session.execute(Command::PutSong(Box::new(broken)));
+        // Exactly what the notes of a show would send, without any waiting.
+        for (song, preload) in [(good, true), (broken_id, true), (good, false)] {
+            let session = &mut h.state_mut().session;
+            if preload {
+                session.act(&ShowAction::Preload { song });
+            }
+            session.act(&ShowAction::Load { song });
+            session.act(&ShowAction::Play);
+            session.act(&ShowAction::Play);
+            if song == broken_id {
+                wait(&mut h, |app| app.session.error.is_some());
+                let error = h.state_mut().session.error.take().unwrap();
+                assert!(error.starts_with("Kaputt: "), "{error}");
+                assert_eq!(state(h.state()), DeckState::Empty);
+                continue;
+            }
+            wait(&mut h, |app| state(app) == DeckState::Playing);
+            let sound = output.render(48_000 * 3, 0.0);
+            assert!(sound.iter().any(|f| f[0] > 0.5));
+            wait(&mut h, |app| state(app) == DeckState::Finished);
+        }
+        assert_eq!(h.state().session.error, None);
+    }
+
+    /// A minimised window draws nothing, but the show has to go on.
+    #[test]
+    fn show_goes_on_without_the_window() {
+        let (h, mut output, song) = with_song();
+        let control = h.state().session.shared_control();
+        let _thread = ShowThread::start(control.clone()).unwrap();
+        let act = |action| control.lock().perform(Trigger::App, &action).unwrap();
+        act(ShowAction::Load { song });
+        act(ShowAction::Play);
+        let start = Instant::now();
+        let status = || h.state().player_status();
+        while status().state != DeckState::Finished {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            output.render(4800, 0.0);
+            std::thread::sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

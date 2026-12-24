@@ -20,6 +20,7 @@ eframe = "0.38.1"
 laser-engine = { version = "0.1.0", path = "../laser-engine" }
 pollster = "1.0.3"
 rfd = "0.18.0"
+show-control = { version = "0.1.0", path = "../show-control" }
 storage = { version = "0.1.0", path = "../storage" }
 
 [dev-dependencies]

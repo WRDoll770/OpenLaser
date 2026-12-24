@@ -4,6 +4,7 @@ mod drawing;
 mod player;
 mod preview;
 mod session;
+mod stage;
 mod ui;
 
 use eframe::egui;
@@ -31,7 +32,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(|_| {
             let mut session = open_session();
-            session.start_audio();
+            session.go_live();
             Ok(Box::new(ui::App::new(session)))
         }),
     )
