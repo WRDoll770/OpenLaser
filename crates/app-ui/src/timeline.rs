@@ -8,6 +8,7 @@ use eframe::egui::{
 };
 
 use crate::analysis::Loudness;
+use crate::cues;
 use crate::ui::App;
 
 const SOUND: Color32 = Color32::from_rgb(70, 110, 150);
@@ -53,6 +54,15 @@ impl Timeline {
             None => position_s - self.span_s / 5.0,
         }
     }
+
+    fn view(&self, rect: Rect, position_s: f64) -> View {
+        let from_s = self.left_s(position_s);
+        View {
+            rect,
+            from_s,
+            to_s: from_s + self.span_s,
+        }
+    }
 }
 
 impl App {
@@ -75,33 +85,51 @@ impl App {
         let Some(song) = song else { return };
         Panel::bottom("timeline")
             .resizable(true)
-            .default_size(130.0)
-            .size_range(90.0..=400.0)
+            .default_size(190.0)
+            .size_range(130.0..=500.0)
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 let map = self.timeline.draft.clone().or(song.tempo_map.clone());
                 self.grid_row(ui, &song, map.as_ref(), status.position_s);
+                if map.is_some() {
+                    self.cue_row(ui, &song);
+                }
                 let loudness = self.session.loudness(song.id).unwrap_or_default();
                 let playing = status.state == DeckState::Playing;
-                let (rect, response) =
-                    ui.allocate_exact_size(ui.available_size(), Sense::click_and_drag());
-                self.navigate(ui, &response, status.position_s, song.duration_s, playing);
-                let from_s = self.timeline.left_s(status.position_s);
-                let view = View {
-                    rect,
-                    from_s,
-                    to_s: from_s + self.timeline.span_s,
-                };
-                self.point(ui, &response, &view, map.as_ref());
-                let map = self.timeline.draft.as_ref().or(map.as_ref());
-                draw(
-                    ui,
-                    &view,
-                    &loudness,
-                    map,
-                    song.duration_s,
-                    status.position_s,
+                // The cues have their own place below the sound.
+                let (all, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                let lane = map.as_ref().map_or(0.0, |_| cues::height(&song));
+                let (rect, lane) = all.split_top_bottom_at_y(
+                    (all.bottom() - lane)
+                        .max(all.top() + 50.0)
+                        .min(all.bottom()),
                 );
+                let sense = Sense::click_and_drag();
+                let sound = ui.interact(rect, ui.scope_id().with("sound"), sense);
+                let cues = ui.interact(lane, ui.scope_id().with("cues"), sense);
+                let view = self.timeline.view(rect, status.position_s);
+                self.point(ui, &sound, &view, map.as_ref());
+                if let Some(map) = &map {
+                    self.cue_lane(ui, &cues, &view, &song, map);
+                    let area = sound.union(cues.clone());
+                    self.drop_shape(ui, &area, &view, &song, map);
+                }
+                // Afterwards, because dragging moves the view only if nothing else
+                // was taken hold of.
+                for response in [&sound, &cues] {
+                    self.navigate(response, status.position_s, song.duration_s, playing);
+                }
+                let view = self.timeline.view(rect, status.position_s);
+                let map = self.timeline.draft.as_ref().or(map.as_ref());
+                let painter = ui.painter_at(all);
+                painter.rect_filled(all, 0.0, Color32::BLACK);
+                draw(&painter, &view, &loudness, map, song.duration_s);
+                if let Some(map) = map {
+                    painter.hline(lane.x_range(), lane.top(), Stroke::new(1.0, BEAT));
+                    self.draw_cues(&painter, lane, &view, &song, map);
+                }
+                let playhead = view.x(status.position_s);
+                painter.vline(playhead, all.y_range(), Stroke::new(2.0, PLAYHEAD));
             });
     }
 
@@ -228,6 +256,9 @@ impl App {
     }
 
     pub(crate) fn commit_grid(&mut self) {
+        if let Some(song) = self.timeline.song {
+            self.commit_cue(song);
+        }
         self.timeline.held = None;
         if let Some(map) = self.timeline.draft.take()
             && let Some(song) = self.timeline.song
@@ -238,20 +269,16 @@ impl App {
     }
 
     /// Scrolling and zooming.
-    fn navigate(
-        &mut self,
-        ui: &Ui,
-        response: &Response,
-        position_s: f64,
-        duration_s: f64,
-        playing: bool,
-    ) {
+    fn navigate(&mut self, response: &Response, position_s: f64, duration_s: f64, playing: bool) {
         let rect = response.rect;
+        let holding = self.timeline.held.is_some() || self.cues.is_holding();
         let timeline = &mut self.timeline;
         let mut from_s = timeline.left_s(position_s);
         let mut moved = false;
         if let Some(pointer) = response.hover_pos() {
-            let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
+            let (scroll, zoom) = response
+                .ctx
+                .input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
             let zoom = f64::from(zoom) * f64::from(scroll.y / 200.0).exp();
             if zoom != 1.0 {
                 // The playhead stays in place while following, otherwise whatever
@@ -270,7 +297,7 @@ impl App {
                 moved = true;
             }
         }
-        if response.dragged() && timeline.held.is_none() && timeline.draft.is_none() {
+        if response.dragged() && !holding {
             let delta = f64::from(response.drag_delta().x / rect.width());
             from_s -= delta * timeline.span_s;
             moved |= delta != 0.0;
@@ -325,19 +352,19 @@ impl App {
 }
 
 /// The visible part of the song.
-struct View {
-    rect: Rect,
-    from_s: f64,
-    to_s: f64,
+pub(crate) struct View {
+    pub rect: Rect,
+    pub from_s: f64,
+    pub to_s: f64,
 }
 
 impl View {
-    fn x(&self, time_s: f64) -> f32 {
+    pub fn x(&self, time_s: f64) -> f32 {
         let part = (time_s - self.from_s) / (self.to_s - self.from_s);
         lerp(self.rect.x_range(), part as f32)
     }
 
-    fn time(&self, x: f32) -> f64 {
+    pub fn time(&self, x: f32) -> f64 {
         remap(
             f64::from(x),
             f64::from(self.rect.left())..=f64::from(self.rect.right()),
@@ -347,16 +374,13 @@ impl View {
 }
 
 fn draw(
-    ui: &Ui,
+    painter: &Painter,
     view: &View,
     loudness: &Loudness,
     map: Option<&TempoMap>,
     duration_s: f64,
-    position_s: f64,
 ) {
-    let painter = ui.painter_at(view.rect);
     let rect = view.rect;
-    painter.rect_filled(rect, 0.0, Color32::BLACK);
     let line = |x: f32, top: f32, stroke: Stroke| {
         painter.line_segment([pos2(x, top), pos2(x, rect.bottom())], stroke);
     };
@@ -375,9 +399,8 @@ fn draw(
         x += 1.0;
     }
     if let Some(map) = map {
-        draw_beats(&painter, view, map, duration_s, line);
+        draw_beats(painter, view, map, duration_s, line);
     }
-    line(view.x(position_s), rect.top(), Stroke::new(2.0, PLAYHEAD));
 }
 
 fn draw_beats(
@@ -424,7 +447,7 @@ fn draw_beats(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -468,7 +491,7 @@ mod tests {
         }
     }
 
-    fn song(app: &App) -> &Song {
+    pub(crate) fn song(app: &App) -> &Song {
         app.session.project().songs.values().next().unwrap()
     }
 
@@ -477,7 +500,7 @@ mod tests {
     }
 
     /// Imported, analysed and loaded.
-    fn with_song() -> (Harness<'static, App>, tempfile::TempDir) {
+    pub(crate) fn with_song() -> (Harness<'static, App>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("Klicks.wav");
         write_clicks(&file);
@@ -536,7 +559,7 @@ mod tests {
         // Position 0 is at a fifth of the picture, which spans 12 s.
         let below = h.get_by_label("Raster bearbeiten").rect().bottom() + 40.0;
         let beat = before.beat_at(2.3).round();
-        let x = |time_s: f64| (8.0 + 1264.0 * (0.2 + time_s / 12.0)) as f32;
+        let x = |time_s: f64| (16.0 + 1248.0 * (0.2 + time_s / 12.0)) as f32;
         let from = x(before.time_at(beat));
         h.drag_at(pos2(from, below));
         h.step();
@@ -548,7 +571,7 @@ mod tests {
         h.drop_at(pos2(from + 10.0, below));
         h.run_steps(3);
         let moved = map(&h).time_at(beat) - before.time_at(beat);
-        assert!((moved - 10.0 / 1264.0 * 12.0).abs() < 0.002, "{moved}");
+        assert!((moved - 10.0 / 1248.0 * 12.0).abs() < 0.002, "{moved}");
         click(&mut h, "Rückgängig");
         assert_eq!(map(&h), before);
     }

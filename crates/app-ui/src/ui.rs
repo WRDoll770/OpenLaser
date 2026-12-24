@@ -9,6 +9,7 @@ use eframe::egui::{
     Sense, Slider, Ui, Vec2,
 };
 
+use crate::cues::CueEditor;
 use crate::drawing::Drawing;
 use crate::file_dialog::FileDialog;
 use crate::midi::MidiWindow;
@@ -29,6 +30,7 @@ pub struct App {
     drawing: Option<Drawing>,
     pub(crate) midi: MidiWindow,
     pub(crate) timeline: Timeline,
+    pub(crate) cues: CueEditor,
 }
 
 impl App {
@@ -43,6 +45,7 @@ impl App {
             drawing: None,
             midi: MidiWindow::default(),
             timeline: Timeline::default(),
+            cues: CueEditor::default(),
         }
     }
 
@@ -191,31 +194,44 @@ impl App {
         ui.heading("Formen");
         let mut shapes: Vec<_> = self.session.project().shapes.values().cloned().collect();
         shapes.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut remove = None;
+        let (mut remove, mut add) = (None, None);
+        let takes_cues = self.takes_cues();
         for shape in shapes {
             let id = shape.id;
             let on = self.session.is_live(id);
             let response = ui
                 .horizontal(|ui| {
-                    let (rect, picture) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                    let (rect, picture) =
+                        ui.allocate_exact_size(Vec2::splat(44.0), Sense::click_and_drag());
                     preview::thumbnail(ui.painter(), rect, &shape);
-                    let button = Button::new(&shape.name).selected(on).truncate();
+                    let button = Button::new(&shape.name)
+                        .selected(on)
+                        .truncate()
+                        .sense(Sense::click_and_drag());
                     picture | ui.add_sized(ui.available_size(), button)
                 })
                 .inner;
             if response.clicked() {
                 self.session.toggle_live(id);
             }
+            response.dnd_set_drag_payload(id);
             response.context_menu(|ui| {
+                let cue = Button::new("Als Cue an der Wiedergabestelle einsetzen");
+                if ui.add_enabled(takes_cues, cue).clicked() {
+                    add = Some(id);
+                }
                 if ui.button("Form löschen").clicked() {
                     remove = Some(id);
                 }
             });
         }
+        if let Some(id) = add {
+            self.add_cue_at_playhead(id);
+        }
         if let Some(id) = remove {
             self.session.execute(Command::RemoveShape(id));
         }
-        ui.weak("Rechtsklick zum Löschen");
+        ui.weak("Ziehen: in die Timeline. Rechtsklick: mehr.");
         if ui
             .add_enabled(self.drawing.is_none(), Button::new("+ Form zeichnen"))
             .clicked()
@@ -336,7 +352,7 @@ impl App {
     }
 
     /// All interfaces in the order they are shown.
-    fn interfaces(&self) -> Vec<(InterfaceId, String)> {
+    pub(crate) fn interfaces(&self) -> Vec<(InterfaceId, String)> {
         let all = self.session.project().interfaces.values();
         let mut list: Vec<_> = all.map(|i| (i.id, i.name.clone())).collect();
         list.sort_by_cached_key(|(id, name)| (name.to_lowercase(), *id));
@@ -651,6 +667,7 @@ fn tile_layout(space: Vec2, count: usize) -> (f32, usize) {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::thread::sleep;
+    use std::time::Instant;
 
     use egui_kittest::{Harness, kittest::Queryable};
 
@@ -670,19 +687,32 @@ pub(crate) mod tests {
         h.run_steps(3);
     }
 
+    /// Which interfaces shine, once everything done so far has reached them.
     pub(crate) fn lit(h: &mut Harness<'_, App>) -> Vec<bool> {
-        sleep(Duration::from_millis(120));
         let session = &mut h.state_mut().session;
         let ids: Vec<_> = session.project().interfaces.keys().copied().collect();
-        ids.iter()
-            .map(|id| {
-                let mut control = session.control();
-                // Without this the preview would show what is not really there.
-                let armed = control.rig.engine.is_armed();
-                let points = control.rig.engine.preview(*id);
-                armed && points.iter().any(|p| p.color.is_lit())
-            })
-            .collect()
+        ids.iter().map(|id| is_lit(session, *id)).collect()
+    }
+
+    fn is_lit(session: &Session, id: InterfaceId) -> bool {
+        // Frames that nobody has fetched yet may be older than the last change.
+        const FRAMES: u64 = 6;
+        let start = Instant::now();
+        let mut first = None;
+        loop {
+            let mut control = session.control();
+            let engine = &mut control.rig.engine;
+            // Without this the preview would show what is not really there.
+            let armed = engine.is_armed();
+            let lit = engine.preview(id).iter().any(|p| p.color.is_lit());
+            let frames = engine.stats(id).unwrap().frames;
+            if frames >= *first.get_or_insert(frames) + FRAMES {
+                return armed && lit;
+            }
+            drop(control);
+            assert!(start.elapsed() < Duration::from_secs(20), "no frames");
+            sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]

@@ -31,25 +31,61 @@ pub struct LiveLook {
 impl LiveLook {
     pub fn effects(self) -> Effects {
         let mut effects = Effects::default();
-        if self.rotate {
-            effects.rotation = Param::modulated(0.0, lfo(Waveform::Saw, 8.0));
+        QuickEffects {
+            rotate: self.rotate,
+            pulse: self.pulse,
+            strobe: self.strobe,
         }
-        if self.pulse {
-            effects.zoom = Param::modulated(
-                0.8,
-                Lfo {
+        .apply(&mut effects);
+        effects
+    }
+}
+
+/// The effects that can be ticked.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct QuickEffects {
+    pub rotate: bool,
+    pub pulse: bool,
+    pub strobe: bool,
+}
+
+impl QuickEffects {
+    pub fn of(effects: &Effects) -> Self {
+        Self {
+            rotate: effects.rotation.lfo.is_some(),
+            pulse: effects.zoom.lfo.is_some(),
+            strobe: effects.strobe.is_some(),
+        }
+    }
+
+    /// Changes only what differs, so that finer settings survive.
+    pub fn apply(self, effects: &mut Effects) {
+        let before = Self::of(effects);
+        let default = Effects::default();
+        if self.rotate != before.rotate {
+            effects.rotation = if self.rotate {
+                Param::modulated(0.0, lfo(Waveform::Saw, 8.0))
+            } else {
+                default.rotation
+            };
+        }
+        if self.pulse != before.pulse {
+            effects.zoom = if self.pulse {
+                let pulse = Lfo {
                     amount: 0.2,
                     ..lfo(Waveform::Sine, 2.0)
-                },
-            );
+                };
+                Param::modulated(0.8, pulse)
+            } else {
+                default.zoom
+            };
         }
-        if self.strobe {
-            effects.strobe = Some(Strobe {
+        if self.strobe != before.strobe {
+            effects.strobe = self.strobe.then_some(Strobe {
                 period_beats: 0.5,
                 duty: 0.5,
             });
         }
-        effects
     }
 }
 
