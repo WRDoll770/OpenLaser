@@ -116,8 +116,14 @@ impl Mix {
         for (i, part) in self.parts.iter().enumerate() {
             let start = if i == 0 {
                 // Bar lines of the first song are bar lines of the mix.
-                let first = maps.first().map_or((0.0, 4.0), |m| (origin(m), bar(m)));
-                (part.from_beat - first.0).rem_euclid(first.1)
+                let (origin, bar) = maps.first().map_or((0.0, 4.0), |m| (origin(m), bar(m)));
+                let start = (part.from_beat - origin).rem_euclid(bar);
+                // A hair in front of a bar line is not a bar of its own.
+                if start > bar - 0.05 {
+                    start - bar
+                } else {
+                    start
+                }
             } else {
                 end - part.overlap_beats
             };
@@ -356,6 +362,21 @@ mod tests {
         assert!((map.bpm_at(to + 1.0) - 132.0).abs() < 1e-6);
         // The pick-up of the first song is still there.
         assert!((map.time_at(4.0) - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn mix_counts_from_bar_one_if_the_song_starts_on_the_beat() {
+        // Found a hair late, so the song starts at beat -0.000136.
+        let mut first = song(120.0);
+        first.tempo_map = Some(TempoMap::constant(120.0, 0.000068).unwrap());
+        let second = song(120.0);
+        let songs = [&first, &second];
+        let mix = Mix::of_whole_songs(&songs, 4).unwrap();
+        assert!(mix.parts[0].from_beat < 0.0);
+        let map = mix.tempo_map(&maps(&songs)).unwrap();
+        assert_eq!(map.bar_at(map.beat_at(0.001)).unwrap().bar, 0);
+        assert!((map.time_at(0.0) - 0.000068).abs() < 1e-6);
+        assert!(map.time_at(mix.starts(&maps(&songs))[0]).abs() < 1e-9);
     }
 
     #[test]
