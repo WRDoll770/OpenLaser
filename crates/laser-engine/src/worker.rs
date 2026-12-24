@@ -84,6 +84,9 @@ pub(crate) struct Worker {
     paths: PathBuffer,
     optimizer: PointOptimizer,
     guard: SafetyGuard,
+    /// Works out what the preview shows during a blackout. Its frames never go
+    /// to the device.
+    rehearsal: SafetyGuard,
     /// Engine time at which the next frame starts; `None` before the first one.
     stream_s: Option<f64>,
     was_armed: bool,
@@ -110,6 +113,7 @@ impl Worker {
             paths: PathBuffer::new(),
             optimizer: PointOptimizer::new(),
             guard: SafetyGuard::new(),
+            rehearsal: SafetyGuard::new(),
             stream_s: None,
             was_armed: false,
             retry_at_s: f64::NEG_INFINITY,
@@ -164,6 +168,7 @@ impl Worker {
         if cut || self.paths.overflowed() {
             self.counters.simplified_frames.fetch_add(1, Relaxed);
         }
+        self.rehearsal.follow(&self.guard);
         let (frame, fault) = self.guard.check(raw, &self.config, !armed, start_s);
         if fault {
             self.counters.safety_faults.fetch_add(1, Relaxed);
@@ -172,8 +177,15 @@ impl Worker {
         if self.device.send(&frame).is_err() {
             return self.connection_lost(now_s);
         }
-        self.preview
-            .publish(&frame, self.config.scanner.color_delay_points());
+        // The device has its frame, a dark one unless armed. From here on it is
+        // only about the picture on the screen.
+        let color_delay = self.config.scanner.color_delay_points();
+        if armed {
+            self.preview.publish(&frame, color_delay);
+        } else {
+            let (frame, _) = self.rehearsal.check(raw, &self.config, false, start_s);
+            self.preview.publish(&frame, color_delay);
+        }
         self.counters.frames.fetch_add(1, Relaxed);
         self.stream_s = Some(end_s);
         (end_s - now_s - BUFFER_S).max(0.0)
@@ -391,6 +403,47 @@ mod tests {
             .filter(|f| f.start_s > 1.3 + BUFFER_S + 0.02)
             .any(|f| f.points.iter().any(|p| p.color.is_lit()));
         assert!(!lit_after);
+    }
+
+    #[test]
+    fn preview_shows_what_a_blackout_hides() {
+        let device = SimulatedDevice::default();
+        let (_tx, rx) = RingBuffer::new(1);
+        let (writer, mut reader) = crate::preview::channel();
+        let mut config = InterfaceConfig::new("i");
+        config.safety.max_intensity = 0.5;
+        let armed = Arc::<AtomicBool>::default();
+        let mut worker = Worker::new(
+            Arc::new(config),
+            Box::new(device.clone()),
+            rx,
+            armed.clone(),
+            Arc::default(),
+            writer,
+        );
+        worker.scene.live[0] = Some(LiveShape {
+            shape: Arc::new(circle()),
+            effects: core_model::Effects::default(),
+            on_s: 0.0,
+            off_s: None,
+        });
+        let mut now_s = 0.0;
+        // Dark, armed and dark again, without a break in between.
+        for arm in [false, true, false] {
+            armed.store(arm, Relaxed);
+            let sent = device.frames().len();
+            for _ in 0..20 {
+                now_s += worker.step(now_s).max(0.0005);
+                let shown = reader.latest();
+                let levels = shown.iter().map(|p| p.color.level());
+                let brightest = levels.fold(0.0, f32::max);
+                assert!((0.1..=0.5).contains(&brightest), "{arm} {brightest}");
+            }
+            let frames = device.frames();
+            assert!(frames.len() > sent);
+            let mut points = frames[sent..].iter().flat_map(|f| &f.points);
+            assert_eq!(points.any(|p| p.color.is_lit()), arm);
+        }
     }
 
     #[test]

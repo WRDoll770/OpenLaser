@@ -9,7 +9,8 @@ use std::time::Duration;
 use audio_engine::{AudioPlayer, PlayerEvent};
 use core_model::{Effects, Project, Shape, Song, SongId, Targets};
 use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
-use show_control::{Rig, ShowControl};
+use midi_sync::{Event, InputInfo, Message, MidiInputs};
+use show_control::{Rig, ShowControl, Trigger};
 
 /// Slot of the shape that is being drawn; the others belong to the show control.
 pub const DRAWING_SLOT: usize = LIVE_SLOTS - 1;
@@ -24,6 +25,7 @@ pub struct Stage {
     pub player: Option<AudioPlayer>,
     /// Why there is no sound at the moment.
     pub sound_problem: Option<String>,
+    pub midi: MidiState,
     /// Last problem that has not been shown yet.
     pub error: Option<String>,
     /// Song whose cues the lasers follow.
@@ -38,6 +40,7 @@ impl Stage {
             engine: LaserEngine::new(),
             player: None,
             sound_problem: None,
+            midi: MidiState::default(),
             error: None,
             song: None,
             titles: Default::default(),
@@ -171,36 +174,94 @@ impl SharedControl {
     }
 }
 
+/// What the window needs to know about MIDI.
+#[derive(Debug, Clone, Default)]
+pub struct MidiState {
+    pub inputs: Vec<InputInfo>,
+    /// Why MIDI does not work at all.
+    pub problem: Option<String>,
+    /// Channel and number of the latest note.
+    pub last: Option<(u8, u8)>,
+    /// The next note is only written down in `learned` and does nothing.
+    pub learning: bool,
+    pub learned: Option<(u8, u8)>,
+}
+
+pub fn handle_midi(control: &mut Control, event: Event) {
+    match event {
+        Event::Message(Message::NoteOn { channel, note }) => {
+            let midi = &mut control.rig.midi;
+            midi.last = Some((channel, note));
+            if std::mem::take(&mut midi.learning) {
+                midi.learned = midi.last;
+            } else if let Err(error) = control.note_on(channel, note) {
+                control.rig.error = Some(error.to_string());
+            }
+        }
+        Event::Message(Message::NoteOff { channel, note }) => {
+            control.release(Trigger::Note { channel, note });
+        }
+        Event::Message(Message::AllNotesOff { channel }) => control.release_notes(Some(channel)),
+        Event::Lost => control.release_notes(None),
+        Event::Inputs(inputs) => control.rig.midi.inputs = inputs,
+    }
+}
+
+enum Input {
+    Midi(Event),
+    Quit,
+}
+
 /// Keeps the show going until dropped.
 pub struct ShowThread {
-    quit: Option<Sender<()>>,
+    // Dropped first, so that nothing arrives any more.
+    midi: Option<MidiInputs>,
+    inputs: Sender<Input>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ShowThread {
     pub fn start(control: SharedControl) -> std::io::Result<Self> {
-        let (quit, end) = channel();
+        let (inputs, incoming) = channel();
         let thread = std::thread::Builder::new()
             .name("show".into())
-            .spawn(move || run(&control, &end))?;
+            .spawn(move || run(&control, &incoming))?;
         Ok(Self {
-            quit: Some(quit),
+            midi: None,
+            inputs,
             thread: Some(thread),
         })
+    }
+
+    /// Listens to all MIDI devices. Call it on the main thread.
+    pub fn listen_to_midi(&mut self) -> Result<(), String> {
+        let inputs = self.inputs.clone();
+        let report = move |event| {
+            // Fails only while the program is closing.
+            let _ = inputs.send(Input::Midi(event));
+        };
+        self.midi = Some(MidiInputs::start(report)?);
+        Ok(())
     }
 }
 
 impl Drop for ShowThread {
     fn drop(&mut self) {
-        self.quit = None;
+        self.midi = None;
+        let _ = self.inputs.send(Input::Quit);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
     }
 }
 
-fn run(control: &SharedControl, end: &Receiver<()>) {
-    while end.recv_timeout(TICK) == Err(RecvTimeoutError::Timeout) {
+fn run(control: &SharedControl, incoming: &Receiver<Input>) {
+    loop {
+        match incoming.recv_timeout(TICK) {
+            Ok(Input::Midi(event)) => handle_midi(&mut control.lock(), event),
+            Err(RecvTimeoutError::Timeout) => {}
+            Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => return,
+        }
         control.lock().rig.poll();
     }
 }

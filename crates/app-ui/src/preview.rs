@@ -1,8 +1,19 @@
-//! Draws what an interface really sends to its laser.
+//! Draws what an interface sends to its laser, or would send if it were armed.
 
 use core_model::{Color, Geometry, Point, SafetyZone, VectorPath};
-use eframe::egui::{self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
+};
 use laser_engine::LaserPoint;
+
+#[derive(Clone, Copy, PartialEq)]
+pub enum State<'a> {
+    /// The laser shows exactly this.
+    Live,
+    /// The laser is dark. This is what arming would switch on.
+    Blackout,
+    Unavailable(&'a str),
+}
 
 pub fn draw(
     painter: &Painter,
@@ -10,7 +21,7 @@ pub fn draw(
     points: &[LaserPoint],
     zones: &[SafetyZone],
     selected: bool,
-    notice: Option<&str>,
+    state: State,
 ) {
     let painter = painter.with_clip_rect(rect);
     painter.rect_filled(rect, 4.0, Color32::BLACK);
@@ -38,7 +49,9 @@ pub fn draw(
         if !color.is_lit() {
             continue;
         }
-        let color = on_screen(color);
+        // Clearly weaker than real light.
+        let strength = if state == State::Live { 1.0 } else { 0.45 };
+        let color = on_screen(color).gamma_multiply(strength);
         let (from, to) = (place(pair[0].pos), place(pair[1].pos));
         if from == to {
             painter.circle_filled(to, 2.5, color);
@@ -47,14 +60,24 @@ pub fn draw(
         }
     }
 
-    if let Some(text) = notice {
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            text,
-            FontId::proportional(16.0),
-            Color32::from_gray(150),
-        );
+    match state {
+        State::Live => {}
+        State::Blackout => {
+            let galley = painter.layout_no_wrap(
+                "BLACKOUT · nur Vorschau".into(),
+                FontId::proportional(14.0),
+                Color32::WHITE,
+            );
+            let size = galley.size() + Vec2::new(16.0, 8.0);
+            let badge = Rect::from_min_size(rect.min + Vec2::splat(8.0), size);
+            painter.rect_filled(badge, 4.0, Color32::from_rgb(150, 30, 30));
+            painter.galley(badge.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+        }
+        State::Unavailable(why) => {
+            let gray = Color32::from_gray(150);
+            let font = FontId::proportional(16.0);
+            painter.text(rect.center(), Align2::CENTER_CENTER, why, font, gray);
+        }
     }
     let border = if selected {
         Stroke::new(2.0, Color32::from_rgb(90, 160, 255))

@@ -27,7 +27,7 @@ pub struct LiveLook {
 }
 
 impl LiveLook {
-    fn effects(self) -> Effects {
+    pub fn effects(self) -> Effects {
         let mut effects = Effects::default();
         if self.rotate {
             effects.rotation = Param::modulated(0.0, lfo(Waveform::Saw, 8.0));
@@ -134,12 +134,16 @@ impl Session {
         session
     }
 
-    /// Opens sound card and show thread. Tests leave both out and drive the
+    /// Opens sound card, MIDI and show thread. Tests leave them out and drive the
     /// show through [`Self::poll`].
     pub fn go_live(&mut self) {
         self.control().rig.start_audio();
         match ShowThread::start(self.control.clone()) {
-            Ok(thread) => self.show_thread = Some(thread),
+            Ok(mut thread) => {
+                let result = thread.listen_to_midi();
+                self.control().rig.midi.problem = result.err();
+                self.show_thread = Some(thread);
+            }
             Err(error) => self.error = Some(error.to_string()),
         }
     }

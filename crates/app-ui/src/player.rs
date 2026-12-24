@@ -1,59 +1,10 @@
 //! Song list and player bar.
 
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
-
 use audio_engine::{DeckState, PlayerStatus, PreloadState};
 use core_model::{Command, ShowAction};
 use eframe::egui::{Align, Button, Layout, RichText, Slider, Ui, Vec2};
 
 use crate::ui::App;
-
-const EXTENSIONS: [&str; 9] = [
-    "wav", "flac", "mp3", "m4a", "mp4", "aac", "ogg", "aif", "aiff",
-];
-
-/// File dialog that does not hold up the window. Blackout has to work while it
-/// is open.
-#[derive(Default)]
-pub struct FileDialog {
-    answer: Option<Receiver<Vec<PathBuf>>>,
-}
-
-impl FileDialog {
-    fn is_open(&self) -> bool {
-        self.answer.is_some()
-    }
-
-    fn open(&mut self) {
-        // macOS insists on creating the dialog on the main thread.
-        let dialog = rfd::AsyncFileDialog::new()
-            .set_title("Songs importieren")
-            .add_filter("Audio", &EXTENSIONS)
-            .pick_files();
-        let (tx, rx) = channel();
-        self.answer = Some(rx);
-        std::thread::spawn(move || {
-            let files = pollster::block_on(dialog).unwrap_or_default();
-            // The window may be closed already.
-            let _ = tx.send(files.iter().map(|f| f.path().to_owned()).collect());
-        });
-    }
-
-    fn take(&mut self) -> Vec<PathBuf> {
-        use std::sync::mpsc::TryRecvError;
-        let Some(answer) = &self.answer else {
-            return Vec::new();
-        };
-        match answer.try_recv() {
-            Err(TryRecvError::Empty) => Vec::new(),
-            result => {
-                self.answer = None;
-                result.unwrap_or_default()
-            }
-        }
-    }
-}
 
 impl App {
     fn player_status(&self) -> PlayerStatus {
@@ -212,13 +163,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use audio_engine::{AudioPlayer, ManualOutput};
-    use core_model::{CueId, LaserCue, Song, SongId, Targets, TempoMap};
+    use core_model::{CueId, LaserCue, MidiBinding, Song, SongId, Targets, TempoMap};
     use egui_kittest::{Harness, kittest::Queryable};
 
+    use midi_sync::{Event, Message};
     use show_control::Trigger;
 
     use super::*;
-    use crate::stage::ShowThread;
+    use crate::stage::{SharedControl, ShowThread, handle_midi};
     use crate::ui::tests::{click, harness, lit};
 
     /// Steps the window until something has happened in the background.
@@ -336,6 +288,47 @@ mod tests {
             let sound = output.render(48_000 * 3, 0.0);
             assert!(sound.iter().any(|f| f[0] > 0.5));
             wait(&mut h, |app| state(app) == DeckState::Finished);
+        }
+        assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn midi_notes_alone_run_the_show() {
+        let (mut h, mut output, song) = with_song();
+        let actions = [
+            ShowAction::Load { song },
+            ShowAction::Preload { song },
+            ShowAction::Play,
+        ];
+        for (note, action) in (1..).zip(actions) {
+            let binding = MidiBinding {
+                channel: 0,
+                note,
+                action,
+            };
+            let session = &mut h.state_mut().session;
+            session.execute(Command::PutMidiBinding(binding));
+        }
+        let mut control = h.state().session.shared_control();
+        let play = |control: &mut SharedControl, note| {
+            for bytes in [[0x90, note, 100], [0x80, note, 0]] {
+                let message = Message::parse(&bytes).unwrap();
+                handle_midi(&mut control.lock(), Event::Message(message));
+            }
+        };
+        let (load, preload, start) = (1, 2, 3);
+        for _ in 0..3 {
+            play(&mut control, load);
+            play(&mut control, start);
+            wait(&mut h, |app| state(app) == DeckState::Playing);
+            output.render(48_000, 0.0);
+            play(&mut control, preload);
+            output.render(48_000 * 2, 1.0);
+            wait(&mut h, |app| {
+                let status = app.player_status();
+                let ready = status.preload == PreloadState::Ready(song);
+                ready && status.state == DeckState::Finished
+            });
         }
         assert_eq!(h.state().session.error, None);
     }

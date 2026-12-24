@@ -18,7 +18,7 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 
 - [x] Audio-Player mit Preload
 - [x] Show-Steuerung: Laden, Preload, Play, Pause, zurück zum Anfang
-- [ ] MIDI-Noten als Eingang
+- [x] MIDI-Noten als Eingang
 - [ ] Tempo-Map aus dem ganzen Song, Beatgrid von Hand korrigieren
 - [ ] Timeline für Laser-Cues
 - [ ] Song-Export und -Import
