@@ -1,0 +1,17 @@
+[package]
+name = "analysis-offline"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+core-model = { version = "0.1.0", path = "../core-model" }
+realfft = "3.5.1"
+thiserror = "2.0.24"
+
+[dev-dependencies]
+audio-engine = { path = "../audio-engine" }

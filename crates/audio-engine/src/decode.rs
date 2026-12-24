@@ -347,3 +347,25 @@ impl Resampling {
         Ok(())
     }
 }
+
+/// Decodes a whole file to mono, for analysis. `progress` gets the seconds read
+/// so far and ends the reading with `false`; then the result is `None`.
+pub fn read_mono(
+    path: &Path,
+    rate: u32,
+    mut progress: impl FnMut(f64) -> bool,
+) -> Result<Option<Vec<f32>>, AudioError> {
+    let mut source = Source::open(path, rate, 0.0)?;
+    let mut samples = Vec::new();
+    let mut chunk = Vec::new();
+    let mut more = true;
+    while more {
+        chunk.clear();
+        more = source.read(&mut chunk)?;
+        samples.extend(chunk.iter().map(|[left, right]| (left + right) / 2.0));
+        if !progress(samples.len() as f64 / f64::from(rate)) {
+            return Ok(None);
+        }
+    }
+    Ok(Some(samples))
+}
