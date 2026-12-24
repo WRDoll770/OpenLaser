@@ -1,6 +1,7 @@
 //! Window for playing several songs into each other.
 
-use core_model::{Command, Mix, MixPart, ModelError, Song, SongId, TempoMap};
+use audio_engine::{DeckState, PlayerStatus};
+use core_model::{Command, Mix, MixPart, ModelError, ShowAction, Song, SongId, TempoMap};
 use eframe::egui::{
     self, Button, ComboBox, DragValue, ProgressBar, Rect, ScrollArea, Sense, TextEdit, Ui,
     UiBuilder, Vec2,
@@ -23,6 +24,14 @@ pub struct MixWindow {
     pub(crate) selected: Option<usize>,
     pub(crate) held: Option<Held>,
     pub(crate) window: Window,
+    /// Where the playback is or will begin, in seconds.
+    pub(crate) cursor_s: f64,
+    /// The mouse has chosen another position.
+    pub(crate) jump: Option<f64>,
+    /// What the player calls this mix.
+    preview: SongId,
+    /// The state that the player has loaded.
+    heard: Option<Mix>,
     /// Where the tracks were drawn.
     pub(crate) area: Rect,
     /// The mix being changed, otherwise a new one is made.
@@ -39,6 +48,10 @@ impl Default for MixWindow {
             selected: None,
             held: None,
             window: Window::default(),
+            cursor_s: 0.0,
+            jump: None,
+            preview: SongId::new(),
+            heard: None,
             area: Rect::ZERO,
             edits: None,
         }
@@ -52,6 +65,8 @@ pub(crate) struct Row {
     from_bar: i64,
     to_bar: i64,
     overlap_bars: i64,
+    /// In percent.
+    volume: i64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -127,6 +142,7 @@ impl Row {
             from_bar: 1,
             to_bar: bars(song, map),
             overlap_bars: DEFAULT_OVERLAP,
+            volume: 100,
         }
     }
 
@@ -139,6 +155,7 @@ impl Row {
             from_bar: line(part.from_beat).max(0) + 1,
             to_bar: line(part.from_beat + part.length_beats),
             overlap_bars: (part.overlap_beats / bar).round() as i64,
+            volume: (part.volume * 100.0).round() as i64,
         }
     }
 
@@ -158,6 +175,7 @@ impl Row {
             } else {
                 self.overlap_bars as f64 * bar
             },
+            volume: self.volume as f32 / 100.0,
         }
     }
 }
@@ -230,6 +248,12 @@ fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lane: &Lane) -> Option<Edit>
                 .on_hover_text("So lange läuft er zusammen mit dem Song davor");
         });
     }
+    ui.horizontal(|ui| {
+        let label = ui.label("Lautstärke");
+        let most = (MixPart::MAX_VOLUME * 100.0) as i64;
+        let field = DragValue::new(&mut row.volume).range(0..=most).suffix(" %");
+        ui.add(field).labelled_by(label.id);
+    });
     edit
 }
 
@@ -315,7 +339,7 @@ impl App {
         area.min.y = top;
         egui::Window::new("Mix")
             .open(&mut open)
-            .default_size([(area.width() - 60.0).min(1300.0), 460.0])
+            .default_size([(area.width() - 60.0).min(1300.0), 520.0])
             .default_pos([30.0, top + 10.0])
             .constrain_to(area)
             .show(ui.ctx(), |ui| self.mix_form(ui));
@@ -338,7 +362,18 @@ impl App {
                 self.mixes.undo();
             }
             ui.separator();
-            let duration_s = self.planned_mix().map_or(0.0, |plan| plan.duration_s());
+            let plan = self.planned_mix().ok();
+            let duration_s = plan.as_ref().map_or(0.0, Plan::duration_s);
+            let playing = self.preview_status().map(|s| s.state) == Some(DeckState::Playing);
+            let listen = Button::new(if playing { "Anhalten" } else { "Anhören" });
+            let hint = "Spielt den Mix ab der roten Linie, ohne ihn vorher zu rechnen. Klick in \
+                        die Spuren setzt die Linie.";
+            if let Some(plan) = &plan
+                && ui.add(listen).on_hover_text(hint).clicked()
+            {
+                self.listen(plan);
+            }
+            ui.separator();
             if ui.button("Größer").clicked() {
                 self.mixes.window.zoom(1.5, 0.5, duration_s);
             }
@@ -371,12 +406,60 @@ impl App {
             return;
         };
         self.tracks(ui, &plan);
+        self.follow_edits(ui, &plan);
         ui.weak(
             "Song ziehen: Übergang länger oder kürzer. Am Rand ziehen: Anfang oder Ende \
              zuschneiden. Strg oder Cmd mit Mausrad: zoomen.",
         );
         ui.separator();
         self.render_row(ui, &plan);
+    }
+
+    /// If the player has this mix loaded.
+    fn preview_status(&self) -> Option<PlayerStatus> {
+        let status = self.player_status();
+        (status.song == Some(self.mixes.preview)).then_some(status)
+    }
+
+    fn listen(&mut self, plan: &Plan) {
+        if self.preview_status().is_some() && self.mixes.heard.as_ref() == Some(&plan.mix) {
+            self.session.act(&ShowAction::TogglePlay);
+        } else {
+            self.load_preview(plan, self.mixes.cursor_s);
+            self.session.act(&ShowAction::Play);
+        }
+    }
+
+    fn load_preview(&mut self, plan: &Plan, position_s: f64) {
+        let title = self.mixes.title.trim().to_owned();
+        let what = (title, plan.mix.clone(), plan.map.clone());
+        let (id, edits) = (self.mixes.preview, self.mixes.edits);
+        let position_s = position_s.min(plan.duration_s());
+        self.session.listen_to_mix(id, what, edits, position_s);
+        self.mixes.heard = Some(plan.mix.clone());
+    }
+
+    /// Whatever is changed can be heard as soon as the mouse lets go.
+    fn follow_edits(&mut self, ui: &Ui, plan: &Plan) {
+        let status = self.preview_status();
+        if let Some(position_s) = self.mixes.jump.take()
+            && status.is_some()
+            && let Some(player) = &mut self.session.control().rig.player
+        {
+            player.seek(position_s);
+        }
+        // Once it is there, further changes follow.
+        let Some(status) = status.filter(|s| s.state != DeckState::Loading) else {
+            return;
+        };
+        self.mixes.cursor_s = status.position_s;
+        let changing = ui.input(|i| i.pointer.any_down()) || ui.ctx().text_edit_focused();
+        if !changing && self.mixes.heard.as_ref() != Some(&plan.mix) {
+            self.load_preview(plan, status.position_s);
+            if status.state == DeckState::Playing {
+                self.session.act(&ShowAction::Play);
+            }
+        }
     }
 
     fn render_row(&mut self, ui: &mut Ui, plan: &Plan) {
@@ -544,6 +627,7 @@ mod tests {
             from_bar: 1,
             to_bar: 50,
             overlap_bars: 8,
+            volume: 100,
         };
         let rows = [row; 3];
         let pull = |part, bars| moved(&rows, 1, part, bars, &maps)[1];
@@ -620,6 +704,45 @@ mod tests {
         assert!(h.state().mixes.held.is_none());
         click(&mut h, "Schritt zurück");
         assert_eq!(h.state().mixes.rows[1].overlap_bars, 2);
+        // It can be heard at once, from where the line is.
+        let (player, mut output) = audio_engine::AudioPlayer::manual(48_000);
+        h.state().session.control().rig.player = Some(player);
+        h.state_mut().mixes.cursor_s = 10.0;
+        click(&mut h, "Anhören");
+        let state = |app: &App| app.preview_status().map(|s| s.state);
+        wait(&mut h, |app| state(app) == Some(DeckState::Playing));
+        let mut loudest = |h: &mut Harness<'_, App>| {
+            let before = h.state().player_status().position_s;
+            let start = std::time::Instant::now();
+            loop {
+                let sound = output.render(4800, 0.0);
+                h.run_steps(2);
+                if h.state().player_status().position_s > before + 0.5 {
+                    let samples = sound.as_flattened().iter();
+                    return samples.fold(0.0f32, |max, s| max.max(s.abs()));
+                }
+                assert!(start.elapsed().as_secs() < 20, "it does not play");
+            }
+        };
+        let mut most = 0.0f32;
+        for _ in 0..3 {
+            most = most.max(loudest(&mut h));
+        }
+        assert!(most > 0.2, "{most}");
+        let before_s = h.state().player_status().position_s;
+        assert!((11.0..14.0).contains(&before_s), "{before_s}");
+        // A change is heard at the same place.
+        h.state_mut().mixes.rows[0].volume = 0;
+        h.run_steps(2);
+        wait(&mut h, |app| state(app) == Some(DeckState::Playing));
+        loudest(&mut h);
+        assert_eq!(loudest(&mut h), 0.0);
+        let after_s = h.state().player_status().position_s;
+        assert!((before_s..before_s + 3.0).contains(&after_s), "{after_s}");
+        h.state_mut().mixes.rows[0].volume = 100;
+        click(&mut h, "Anhalten");
+        assert_eq!(h.state().session.project().songs.len(), 2);
+
         click(&mut h, "Mix erstellen");
         wait(&mut h, |app| app.session.mix_progress().is_none());
         assert_eq!(h.state().session.error, None);

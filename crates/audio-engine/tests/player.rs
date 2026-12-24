@@ -468,7 +468,7 @@ fn stems_run_in_step_with_the_song() {
 
             let song = SongId::new();
             let stems = Some(stems);
-            rig.load(song, Sound { file, stems });
+            rig.load(song, Sound::Song { file, stems });
             assert!(rig.player.status().has_stems);
             rig.player.play();
             let loudest = |sound: Vec<[f32; 2]>| {
@@ -504,7 +504,7 @@ fn song_plays_without_its_stems() {
     let file = rig.level("a.wav", 2.0, 0.5);
     let stems = Some(StemFiles::in_folder(rig.file("weg")));
     let song = SongId::new();
-    rig.load(song, Sound { file, stems });
+    rig.load(song, Sound::Song { file, stems });
     assert!(!rig.player.status().has_stems);
     // Settings from before the files were lost.
     let mut mix = StemMix::default();

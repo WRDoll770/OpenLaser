@@ -203,6 +203,21 @@ impl AudioPlayer {
         }
     }
 
+    /// The same, but waiting at another position.
+    pub fn load_at(&mut self, song: SongId, sound: impl Into<Sound>, position_s: f64) {
+        self.load(song, sound);
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|d| d.from_start.is_none())
+        {
+            self.resume_at = Some(position_s);
+            self.position_s = position_s;
+        } else {
+            self.seek(position_s);
+        }
+    }
+
     /// Gets a song ready in the background. Only the latest one is kept.
     pub fn preload(&mut self, song: SongId, sound: impl Into<Sound>) {
         let sound = sound.into();

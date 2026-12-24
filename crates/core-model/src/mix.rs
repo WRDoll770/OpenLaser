@@ -24,6 +24,13 @@ pub struct MixPart {
     /// How long it plays together with the part before it. Without meaning for
     /// the first part.
     pub overlap_beats: f64,
+    /// `1.0` = as in the song.
+    #[serde(default = "unchanged")]
+    pub volume: f32,
+}
+
+fn unchanged() -> f32 {
+    1.0
 }
 
 /// Volume of a part, separately for the bass and for everything above it.
@@ -54,6 +61,7 @@ impl Mix {
                 from_beat,
                 length_beats,
                 overlap_beats: 0.0,
+                volume: 1.0,
             })
         };
         let parts: Result<Vec<_>, ModelError> = songs.iter().enumerate().map(part).collect();
@@ -80,6 +88,10 @@ impl Mix {
                     && part.overlap_beats.is_finite()
                     && part.overlap_beats >= 0.0,
                 "part has no valid length",
+            )?;
+            check(
+                (0.0..=MixPart::MAX_VOLUME).contains(&part.volume),
+                "volume is out of range",
             )?;
         }
         for i in 0..self.parts.len() {
@@ -117,7 +129,11 @@ impl Mix {
 
     /// `position` in beats since the start of the part.
     pub fn gain(&self, part: usize, position: f64) -> PartGain {
-        let length = self.parts[part].length_beats;
+        let MixPart {
+            length_beats: length,
+            volume,
+            ..
+        } = self.parts[part];
         let fade_in = if part > 0 {
             self.parts[part].overlap_beats
         } else {
@@ -127,8 +143,8 @@ impl Mix {
         let up = fade(position, fade_in);
         let down = fade(length - position, fade_out);
         PartGain {
-            bass: up.bass * down.bass,
-            rest: up.rest * down.rest,
+            bass: up.bass * down.bass * volume,
+            rest: up.rest * down.rest * volume,
         }
     }
 
@@ -205,6 +221,9 @@ impl Mix {
 }
 
 impl MixPart {
+    /// Louder songs would only be squeezed by the limiter.
+    pub const MAX_VOLUME: f32 = 2.0;
+
     /// The cues of the song in a mix where this part begins at `start`.
     fn cues(&self, song: &Song, start: f64) -> Vec<LaserCue> {
         let cues = song.cues.iter().filter_map(|cue| {
