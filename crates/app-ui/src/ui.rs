@@ -10,8 +10,8 @@ use eframe::egui::{
 };
 
 use crate::drawing::Drawing;
+use crate::file_dialog::FileDialog;
 use crate::midi::MidiWindow;
-use crate::player::FileDialog;
 use crate::preview;
 use crate::session::Session;
 
@@ -304,8 +304,13 @@ impl App {
             changed |= drawing.canvas(ui);
         });
         if save && let Some(shape) = drawing.shape() {
+            let (id, live) = (shape.id, drawing.live);
             self.session.execute(Command::PutShape(shape));
             close = self.session.error.is_none();
+            if close && live {
+                // What is on the lasers stays there, now as a saved shape.
+                self.session.toggle_live(id);
+            }
         }
         if close {
             self.drawing = None;
@@ -775,7 +780,7 @@ pub(crate) mod tests {
         h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
         h.run_steps(2);
         click(&mut h, "Form speichern");
-        assert_eq!(lit(&mut h), [false], "drawing is over");
+        assert_eq!(lit(&mut h), [true], "stays on, now as a saved shape");
 
         let shapes = &h.state().session.project().shapes;
         let shape = shapes.values().find(|s| s.name == "Zeichnung 1").unwrap();
@@ -785,7 +790,7 @@ pub(crate) mod tests {
             core_model::Geometry::Polygon { .. }
         ));
         click(&mut h, "Zeichnung 1");
-        assert_eq!(lit(&mut h), [true]);
+        assert_eq!(lit(&mut h), [false], "and can be switched off");
     }
 
     #[test]

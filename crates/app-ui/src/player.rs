@@ -1,59 +1,10 @@
 //! Song list and player bar.
 
-use std::path::PathBuf;
-use std::sync::mpsc::{Receiver, channel};
-
 use audio_engine::{DeckState, PlayerStatus, PreloadState};
 use core_model::{Command, ShowAction};
 use eframe::egui::{Align, Button, Layout, RichText, Slider, Ui, Vec2};
 
 use crate::ui::App;
-
-const EXTENSIONS: [&str; 9] = [
-    "wav", "flac", "mp3", "m4a", "mp4", "aac", "ogg", "aif", "aiff",
-];
-
-/// File dialog that does not hold up the window. Blackout has to work while it
-/// is open.
-#[derive(Default)]
-pub struct FileDialog {
-    answer: Option<Receiver<Vec<PathBuf>>>,
-}
-
-impl FileDialog {
-    fn is_open(&self) -> bool {
-        self.answer.is_some()
-    }
-
-    fn open(&mut self) {
-        // macOS insists on creating the dialog on the main thread.
-        let dialog = rfd::AsyncFileDialog::new()
-            .set_title("Songs importieren")
-            .add_filter("Audio", &EXTENSIONS)
-            .pick_files();
-        let (tx, rx) = channel();
-        self.answer = Some(rx);
-        std::thread::spawn(move || {
-            let files = pollster::block_on(dialog).unwrap_or_default();
-            // The window may be closed already.
-            let _ = tx.send(files.iter().map(|f| f.path().to_owned()).collect());
-        });
-    }
-
-    fn take(&mut self) -> Vec<PathBuf> {
-        use std::sync::mpsc::TryRecvError;
-        let Some(answer) = &self.answer else {
-            return Vec::new();
-        };
-        match answer.try_recv() {
-            Err(TryRecvError::Empty) => Vec::new(),
-            result => {
-                self.answer = None;
-                result.unwrap_or_default()
-            }
-        }
-    }
-}
 
 impl App {
     fn player_status(&self) -> PlayerStatus {

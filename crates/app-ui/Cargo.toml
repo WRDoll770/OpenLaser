@@ -19,10 +19,19 @@ directories = "6.0.0"
 eframe = "0.38.1"
 laser-engine = { version = "0.1.0", path = "../laser-engine" }
 midi-sync = { version = "0.1.0", path = "../midi-sync" }
-pollster = "1.0.3"
-rfd = "0.18.0"
 show-control = { version = "0.1.0", path = "../show-control" }
 storage = { version = "0.1.0", path = "../storage" }
+
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+pollster = "1.0.3"
+rfd = "0.18.0"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+block2 = "0.6.2"
+objc2 = "0.6.5"
+objc2-app-kit = { version = "0.3.2", features = ["objc2-uniform-type-identifiers"] }
+objc2-foundation = "0.3.2"
+objc2-uniform-type-identifiers = "0.3.2"
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["snapshot", "wgpu"] }

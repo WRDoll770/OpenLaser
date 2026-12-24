@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod drawing;
+mod file_dialog;
 mod midi;
 mod player;
 mod preview;
