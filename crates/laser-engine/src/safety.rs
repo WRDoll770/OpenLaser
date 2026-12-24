@@ -60,6 +60,11 @@ impl SafetyGuard {
         self.last
     }
 
+    /// Continues from where another guard has left the mirrors.
+    pub fn follow(&mut self, other: &Self) {
+        self.last = other.last;
+    }
+
     /// Checks one frame. A frame that breaks a galvo limit or contains invalid
     /// numbers is replaced by darkness as a whole; the flag reports that.
     pub fn check<'a>(

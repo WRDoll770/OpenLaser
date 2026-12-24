@@ -82,7 +82,7 @@ Szene → Effekte → Geometrie-Korrektur → PointOptimizer → SafetyGuard →
 
 ### Vorschau
 
-Die Oberfläche zeigt genau die Bilder, die den Safety-Guard verlassen haben. Der Laser-Thread reicht sie in vier festen Puffern weiter, die im Kreis laufen. Kommt die Oberfläche nicht nach, werden Bilder ausgelassen, der Laser wartet nie.
+Die Oberfläche zeigt genau die Bilder, die den Safety-Guard verlassen haben. Bei Blackout bekommt der Laser schwarze Bilder, und die Oberfläche zeigt abgedunkelt, was beim Scharfschalten käme. Das rechnet ein zweiter Guard aus, dessen Bilder nie zum Gerät gehen. Der Laser-Thread reicht sie in vier festen Puffern weiter, die im Kreis laufen. Kommt die Oberfläche nicht nach, werden Bilder ausgelassen, der Laser wartet nie.
 
 ### Treiber
 
