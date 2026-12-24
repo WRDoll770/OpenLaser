@@ -68,8 +68,14 @@ impl App {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui) {
+    /// Everything that has to go on while the window is minimised or the screen
+    /// is locked. Nothing is drawn then, so none of it may be left to `show`.
+    fn work(&mut self, ctx: &egui::Context) {
         self.session.poll();
+        ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
         self.take_files(ui);
         self.keyboard(ui);
         let top = Panel::top("top").show(ui, |ui| self.top_bar(ui));
@@ -111,7 +117,6 @@ impl App {
             self.commit_grid();
             self.commit_stems();
         }
-        ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     /// Runs before any control sees the input, so that the space bar can never
@@ -636,6 +641,11 @@ impl App {
 }
 
 impl eframe::App for App {
+    /// Called before every `ui`, and also without it while the window is hidden.
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.work(ctx);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         self.show(ui);
     }
@@ -724,11 +734,19 @@ pub(crate) mod tests {
 
     use super::*;
 
+    impl App {
+        /// One turn of a visible window, in the order of eframe.
+        fn frame(&mut self, ui: &mut Ui) {
+            self.work(ui.ctx());
+            self.show(ui);
+        }
+    }
+
     pub(crate) fn harness() -> Harness<'static, App> {
         Harness::builder()
             .with_size(Vec2::new(1280.0, 800.0))
             .build_ui_state(
-                |ui, app: &mut App| app.show(ui),
+                |ui, app: &mut App| app.frame(ui),
                 App::new(Session::unsaved("Test.")),
             )
     }
@@ -888,6 +906,39 @@ pub(crate) mod tests {
         assert_eq!(tile_layout(Vec2::new(100.0, 100.0), 9).0, 140.0);
     }
 
+    /// A minimised window or a locked screen: eframe calls `logic` only, and only
+    /// as long as it keeps asking for the next call.
+    #[test]
+    fn assistants_are_answered_while_nothing_is_drawn() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let mut app = App::new(Session::open(&library));
+        app.session.execute(Command::AllowAssistant(true));
+        app.session.poll();
+        let file = crate::assistant::address_file(&library);
+        let asking = std::thread::spawn(move || {
+            mcp_server::ask(&file, "list_shapes", serde_json::Value::Null)
+        });
+        let ctx = egui::Context::default();
+        let wakeups = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        ctx.set_request_repaint_callback({
+            let wakeups = wakeups.clone();
+            move |_| {
+                wakeups.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        });
+        let start = Instant::now();
+        let mut calls = 0;
+        while !asking.is_finished() {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            let _ = ctx.run_logic(&egui::RawInput::default(), |ctx| app.work(ctx));
+            calls += 1;
+            assert!(wakeups.load(std::sync::atomic::Ordering::Relaxed) >= calls);
+            sleep(Duration::from_millis(1));
+        }
+        assert!(asking.join().unwrap().is_ok());
+    }
+
     /// Writes a picture of the window, for looking at rather than for comparing:
     /// `OPENLASER_SCREENSHOT=out/app.png cargo test -p app-ui -- --ignored`
     #[test]
@@ -899,7 +950,7 @@ pub(crate) mod tests {
         let mut h = Harness::builder()
             .with_size(Vec2::new(1280.0, 800.0))
             .wgpu()
-            .build_ui_state(|ui, app: &mut App| app.show(ui), app);
+            .build_ui_state(|ui, app: &mut App| app.frame(ui), app);
         click(&mut h, "+ Neues Interface");
         let second = h.state().interfaces()[1].0;
         let session = &mut h.state_mut().session;

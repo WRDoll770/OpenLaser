@@ -2,6 +2,7 @@
 
 mod analysis;
 mod assistant;
+mod awake;
 mod cues;
 mod drawing;
 mod file_dialog;
@@ -58,6 +59,7 @@ fn main() -> eframe::Result {
             .with_min_inner_size([900.0, 560.0]),
         ..Default::default()
     };
+    let _awake = awake::Awake::new();
     eframe::run_native(
         "OpenLaser",
         options,
