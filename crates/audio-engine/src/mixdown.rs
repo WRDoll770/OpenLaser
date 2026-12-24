@@ -25,7 +25,8 @@ const BLOCK: usize = 64;
 pub struct MixInput {
     pub file: PathBuf,
     pub tempo_map: TempoMap,
-    /// Only if the stems are to sound different from the original.
+    /// Only needed if the stems sound different from the original, in the song or
+    /// in a transition.
     pub stems: Option<(StemFiles, StemPlay)>,
 }
 
@@ -166,12 +167,13 @@ impl MixReader {
             let input = &inputs[part];
             let beat = from - starts[part] + mix.parts[part].from_beat;
             let position = input.tempo_map.time_at(beat) * f64::from(RATE);
-            self.voices.push(Voice::open(part, input, position)?);
+            self.voices.push(Voice::open(part, mix, input, position)?);
         }
         self.voices.retain(|voice| ends[voice.part] > from);
         let mut out = [[0.0; 2]; BLOCK];
         for voice in &mut self.voices {
             let part = voice.part;
+            let has_stems = voice.stems.is_some();
             let state = |beat: f64| {
                 let into = beat - starts[part];
                 let source = into + mix.parts[part].from_beat;
@@ -181,7 +183,14 @@ impl MixReader {
                     bass: 0.0,
                     rest: 0.0,
                 };
-                (frame, if inside { mix.gain(part, into) } else { silent })
+                (
+                    frame,
+                    if inside {
+                        mix.gain(part, into, has_stems)
+                    } else {
+                        silent
+                    },
+                )
             };
             voice.add(&self.sinc, state(from), state(to), &mut out)?;
         }
@@ -204,7 +213,7 @@ struct Voice {
 }
 
 impl Voice {
-    fn open(part: usize, input: &MixInput, position: f64) -> Result<Self, AudioError> {
+    fn open(part: usize, mix: &Mix, input: &MixInput, position: f64) -> Result<Self, AudioError> {
         // Some sound before, for the filters to settle.
         let first = (position.floor() as i64 - 4096).max(0);
         let sound = Sound::Song {
@@ -213,7 +222,16 @@ impl Voice {
         };
         let source = LayerSource::open(&sound, RATE, first as f64 / f64::from(RATE))?;
         let stems = input.stems.as_ref().filter(|_| source.has_stems());
-        let stems = stems.map(|(_, play)| (play.clone(), Mixer::new(play, RATE, first as u64)));
+        let stems = stems.map(|(_, play)| {
+            let from = mix.parts[part].from_beat;
+            let fades = mix.stem_fades(part).map(|fade| {
+                let seconds = |(beat, gain)| (input.tempo_map.time_at(from + beat), gain);
+                fade.into_iter().map(seconds).collect()
+            });
+            let play = play.clone().with_fades(fades);
+            let mixer = Mixer::new(&play, RATE, first as u64);
+            (play, mixer)
+        });
         Ok(Self {
             part,
             source,
@@ -420,7 +438,7 @@ fn failed(error: std::io::Error) -> AudioError {
 
 #[cfg(test)]
 mod tests {
-    use core_model::{CurvePoint, Song, Stem, StemCurve, StemMix, StemParam};
+    use core_model::{CurvePoint, Song, Stem, StemCurve, StemLevel, StemMix, StemParam};
     use std::f64::consts::TAU;
 
     use super::*;
@@ -550,6 +568,45 @@ mod tests {
         assert!(loudest(28.1, 50.0) < 0.001);
         // The second song has kept its sound.
         assert!(loudest(90.0, 100.0) > 0.5);
+
+        // Drums change over in the first quarter of a transition by stems.
+        let mut inputs = [a.1.clone(), a.1.clone()];
+        for input in &mut inputs {
+            input.stems.as_mut().unwrap().1 = StemPlay::default();
+        }
+        // Different, to tell them apart.
+        inputs[1].stems.as_mut().unwrap().1 = StemPlay::new(
+            StemMix {
+                drums: StemLevel {
+                    mute: true,
+                    ..StemLevel::default()
+                },
+                ..StemMix::default()
+            },
+            &[],
+            None,
+        );
+        let mut mix = Mix::of_whole_songs(&[&a.0, &a.0], 4).unwrap();
+        mix.parts[1].by_stems = true;
+        let maps = [&a.1.tempo_map; 2];
+        let map = mix.tempo_map(&maps).unwrap();
+        let start = mix.starts(&maps)[1];
+        let sound = Arc::new(MixSound {
+            mix,
+            inputs: inputs.into(),
+            tempo_map: map.clone(),
+        });
+        let mut mixed = Vec::new();
+        let mut source = Source::mix(&sound, RATE, 0.0).unwrap();
+        while source.read(&mut mixed).unwrap() {}
+        let loudest = |from: f64, to: f64| {
+            let frame = |beat: f64| (map.time_at(beat) * f64::from(RATE)) as usize;
+            let part = mixed[frame(from)..frame(to)].iter();
+            part.fold(0.0f32, |max, f| max.max(f[0].abs()))
+        };
+        assert!(loudest(start - 4.0, start - 0.5) > 0.5);
+        assert!((0.3..0.45).contains(&loudest(start + 1.5, start + 2.5)));
+        assert!(loudest(start + 4.1, start + 16.0) < 0.001);
     }
 
     #[test]

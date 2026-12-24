@@ -183,8 +183,8 @@ impl App {
                 return;
             };
             ui.toggle_value(&mut self.timeline.editing, "Raster bearbeiten");
-            // Rounded down as little as possible, or beat 4 shows as 3 for a moment.
-            let at = map.bar_at(map.beat_at(position_s) + 1e-3);
+            // A hair in front of a beat counts as the beat, also at the very beginning.
+            let at = map.bar_at(map.beat_at(position_s) + 0.02);
             let at = at.map_or("Auftakt".to_owned(), |at| {
                 format!("Takt {}.{}", at.bar + 1, at.beat_in_bar as u32 + 1)
             });

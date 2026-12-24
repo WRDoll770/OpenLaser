@@ -95,6 +95,8 @@ pub struct StemPlay {
     mix: StemMix,
     /// Volume and filter of every stem over the time in seconds.
     curves: [[Vec<(f64, f32)>; 2]; 4],
+    /// Volume on top of that, for transitions.
+    fades: [Vec<(f64, f32)>; 4],
 }
 
 impl StemPlay {
@@ -109,11 +111,17 @@ impl StemPlay {
                 [StemParam::Volume, StemParam::Filter]
                     .map(|param| find(stem, param).unwrap_or_default())
             }),
+            fades: Default::default(),
         }
     }
 
     pub fn of(song: &Song) -> Self {
         Self::new(song.stem_mix, &song.stem_curves, song.tempo_map.as_ref())
+    }
+
+    /// Fades the stems on top of that. Pairs of seconds and volume.
+    pub(crate) fn with_fades(self, fades: [Vec<(f64, f32)>; 4]) -> Self {
+        Self { fades, ..self }
     }
 
     /// Sounds like the original.
@@ -122,7 +130,8 @@ impl StemPlay {
     }
 
     fn has_curves(&self) -> bool {
-        self.curves.as_flattened().iter().any(|c| !c.is_empty())
+        let mut all = self.curves.as_flattened().iter().chain(&self.fades);
+        all.any(|c| !c.is_empty())
     }
 
     /// Volume and filter of every stem.
@@ -131,9 +140,10 @@ impl StemPlay {
             let stem = Stem::ALL[n];
             let [volume, filter] = &self.curves[n];
             let volume = curve_at(volume, time_s).unwrap_or(1.0);
+            let fade = curve_at(&self.fades[n], time_s).unwrap_or(1.0);
             let filter = curve_at(filter, time_s).unwrap_or(0.0);
             (
-                self.mix.gain(stem) * volume,
+                self.mix.gain(stem) * volume * fade,
                 (self.mix.get(stem).filter + filter).clamp(-1.0, 1.0),
             )
         })
