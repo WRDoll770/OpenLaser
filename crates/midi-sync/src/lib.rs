@@ -9,7 +9,7 @@ mod outputs;
 mod sequencer;
 mod timecode;
 
-pub use inputs::{Event, InputInfo, MidiInputs};
+pub use inputs::{Event, InputInfo, MidiInputs, NAME};
 pub use message::Message;
 pub use outputs::{MidiOutputs, Thru};
 pub use sequencer::{Note, Song};

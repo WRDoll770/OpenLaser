@@ -1,7 +1,7 @@
 //! Song list and player bar.
 
 use audio_engine::{DeckState, PlayerStatus, PreloadState};
-use core_model::{Command, ShowAction};
+use core_model::{Command, ShowAction, SongId};
 use eframe::egui::{
     Align, Button, Layout, Response, RichText, Role, Shape, Slider, Stroke, Ui, Vec2, WidgetInfo,
 };
@@ -79,24 +79,10 @@ impl App {
         let (mut remove, mut export, mut edit, mut separate) = (None, None, None, None);
         let mut edit_song = None;
         for (title, id, is_mix) in songs {
-            let preload = match status.preload {
-                PreloadState::Loading(song) if song == id => "Lädt",
-                PreloadState::Ready(song) if song == id => "Bereit",
-                _ => "Vorladen",
-            };
             // From the right, so that the title gets exactly what is left.
             let row = Vec2::new(ui.available_width(), 28.0);
             ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                let button = Button::new(preload)
-                    .selected(preload != "Vorladen")
-                    .min_size(Vec2::new(76.0, 28.0));
-                if ui
-                    .add(button)
-                    .on_hover_text("Im Hintergrund laden, damit der Song sofort starten kann")
-                    .clicked()
-                {
-                    self.session.act(&ShowAction::Preload { song: id });
-                }
+                self.preload_button(ui, id, &status, 28.0);
                 if pencil(ui, &title, self.is_editing(id)).clicked() {
                     edit_song = Some(id);
                 }
@@ -182,6 +168,30 @@ impl App {
         }
     }
 
+    pub(crate) fn preload_button(
+        &mut self,
+        ui: &mut Ui,
+        id: SongId,
+        status: &PlayerStatus,
+        height: f32,
+    ) {
+        let preload = match status.preload {
+            PreloadState::Loading(song) if song == id => "Lädt",
+            PreloadState::Ready(song) if song == id => "Bereit",
+            _ => "Vorladen",
+        };
+        let button = Button::new(preload)
+            .selected(preload != "Vorladen")
+            .min_size(Vec2::new(76.0, height));
+        if ui
+            .add(button)
+            .on_hover_text("Im Hintergrund laden, damit der Song sofort starten kann")
+            .clicked()
+        {
+            self.session.act(&ShowAction::Preload { song: id });
+        }
+    }
+
     pub(crate) fn player_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         let problem = self.session.control().rig.sound_problem.clone();
@@ -224,7 +234,9 @@ impl App {
             let time = ui.label(format!("{} / {}", clock(position), clock(end)));
             ui.spacing_mut().slider_width = (ui.available_width() - 190.0).max(60.0);
             let slider = Slider::new(&mut position, 0.0..=end.max(0.001)).show_value(false);
-            let response = ui.add_enabled(loaded, slider).labelled_by(time.id);
+            // A stray click must not make the song jump during a show.
+            let may_jump = loaded && !self.session.show_mode();
+            let response = ui.add_enabled(may_jump, slider).labelled_by(time.id);
             // The jump happens when the slider is let go, not on the way there.
             if response.dragged() || response.changed() {
                 self.seeking = Some(position);
@@ -261,7 +273,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use audio_engine::{AudioPlayer, ManualOutput};
-    use core_model::{CueId, LaserCue, MidiBinding, Song, SongId, Targets, TempoMap};
+    use core_model::{CueId, LaserCue, MidiBinding, Song, Targets, TempoMap};
     use egui_kittest::{Harness, kittest::Queryable};
 
     use midi_sync::{Event, Message};

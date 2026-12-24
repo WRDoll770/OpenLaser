@@ -75,6 +75,13 @@ impl Session {
     }
 
     fn carry_out(&mut self, step: Step) -> Result<Value, String> {
+        if self.show_mode() && !matches!(step, Step::Answer(_) | Step::Blackout) {
+            return Err(
+                "The app is in show mode. The user has locked everything but playback; \
+                        only reading and blackout work until they leave it."
+                    .into(),
+            );
+        }
         match step {
             Step::Answer(answer) => Ok(answer),
             Step::Edit(command, answer) => {
@@ -259,10 +266,15 @@ mod tests {
         session.undo();
         assert!(!named(&session));
 
+        session.set_show_mode(true);
+        let refused = call(&mut session, &file, "create_shape", new.clone());
+        assert!(refused.unwrap_err().contains("show mode"));
+        assert!(call(&mut session, &file, "list_shapes", json!({})).is_ok());
         session.control().rig.engine.arm();
         call(&mut session, &file, "blackout", json!({})).unwrap();
         assert!(!session.control().rig.engine.is_armed());
         assert_eq!(session.error, None);
+        session.set_show_mode(false);
 
         session.execute(Command::AllowAssistant(false));
         session.poll();

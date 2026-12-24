@@ -109,6 +109,7 @@ impl App {
         };
         // Every interface has its own cues, and with them the timeline grows.
         let interfaces = self.interfaces();
+        let locked = self.session.show_mode();
         let more = 32.0 * interfaces.len().saturating_sub(1).min(4) as f32;
         Panel::bottom((id, interfaces.len()))
             .resizable(true)
@@ -118,10 +119,10 @@ impl App {
                 ui.add_space(4.0);
                 let map = song.tempo_map.clone();
                 self.grid_row(ui, &song, map.as_ref(), status.position_s);
-                if self.timeline.editing {
+                if self.timeline.editing && !locked {
                     self.song_tools(ui, &song, map.as_ref(), status.position_s);
                 }
-                if map.is_some() {
+                if map.is_some() && !locked {
                     self.cue_row(ui, &song);
                 }
                 let loudness = self.session.loudness(song.id).unwrap_or_default();
@@ -137,7 +138,12 @@ impl App {
                         .max(all.top() + 50.0)
                         .min(all.bottom()),
                 );
-                let sense = Sense::click_and_drag();
+                // Without clicks nothing can be edited, nor can the song jump.
+                let sense = if locked {
+                    Sense::hover()
+                } else {
+                    Sense::click_and_drag()
+                };
                 let sound = ui.interact(rect, ui.scope_id().with("sound"), sense);
                 let cues = ui.interact(lane, ui.scope_id().with("cues"), sense);
                 let view = self.timeline.view(rect, status.position_s);
@@ -199,7 +205,11 @@ impl App {
             {
                 ui.colored_label(ui.visuals().warn_fg_color, reason);
             }
+            let locked = self.session.show_mode();
             let Some(map) = map else {
+                if locked {
+                    return;
+                }
                 self.edit_toggle(ui);
                 let hint = "Beginnt an der aktuellen Stelle, danach lässt es sich anpassen";
                 if ui
@@ -213,7 +223,9 @@ impl App {
                 }
                 return;
             };
-            self.edit_toggle(ui);
+            if !locked {
+                self.edit_toggle(ui);
+            }
             // A hair in front of a beat counts as the beat, also at the very beginning.
             let at = map.bar_at(map.beat_at(position_s) + 0.02);
             let at = at.map_or("Auftakt".to_owned(), |at| {
@@ -236,7 +248,7 @@ impl App {
                 self.timeline.centre_s = None;
             }
             let loudness = self.session.loudness(song.id);
-            if loudness.is_some_and(|l| l.has_stems()) {
+            if !locked && loudness.is_some_and(|l| l.has_stems()) {
                 ui.separator();
                 stems::legend(ui);
                 self.stem_lane_tools(ui);

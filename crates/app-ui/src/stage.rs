@@ -359,12 +359,12 @@ impl ShowThread {
             let _ = inputs.send(Input::Midi(event));
         };
         let mut control = self.control.lock();
-        let out = MidiOutputs::start(control.rig.engine.epoch(), report.clone())?;
+        let out = MidiOutputs::start(midi_sync::NAME, control.rig.engine.epoch(), report.clone())?;
         let thru = out.thru();
         let project = control.project().clone();
         control.rig.send_midi(out, &project);
         drop(control);
-        self.midi = Some(MidiInputs::start(report, Some(thru))?);
+        self.midi = Some(MidiInputs::start(midi_sync::NAME, report, Some(thru))?);
         Ok(())
     }
 }

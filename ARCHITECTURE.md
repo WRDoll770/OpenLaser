@@ -123,6 +123,8 @@ Im Projekt steht pro Interface nur `driver.id` mit freien Optionen wie `address`
 
 Ab zwei Interfaces hat die Timeline eine Spur „Alle Laser“ und je eine pro Interface. Das ist nur eine Ansicht von `Targets`: Ein Cue für zwei Laser steht in beiden Spuren. „Alle Laser“ gilt auch für Interfaces, die später dazukommen.
 
+**Show-Modus** (`show_mode.rs`): Nur Laden, Vorladen, Play/Pause, „Zum Anfang“, Lautstärke, Blackout und Scharfschalten. Gesperrt wird in `Session` (`try_run`, Undo, Interface-Entwürfe), nicht nur in der Oberfläche; auch der KI-Zugang kann dann nur lesen und dunkel schalten. Fertige Importe, Mixe und Analysen warten, bis der Modus endet. MIDI und Timecode laufen in eigenen Threads und merken davon nichts. Zum Verlassen muss die Maustaste 1,5 s gehalten werden.
+
 Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewertet. So kann die Leertaste nie „Scharf schalten“ auslösen.
 
 ## Datenmodell

@@ -22,7 +22,7 @@ use storage::{
     file_name, read_backup, write_backup,
 };
 
-use crate::analysis::{Analyzer, Job, Loudness};
+use crate::analysis::{Analyzer, Done, Job, Loudness};
 use crate::assistant::Assistant;
 use crate::separation::{Separation, StemFolder};
 use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
@@ -141,6 +141,10 @@ pub struct Session {
     /// `None` if the library could not be opened; the file is then not touched.
     autosave: Option<Autosave>,
     save_failed: Option<String>,
+    /// Nothing that is stored can be changed.
+    show_mode: bool,
+    /// Tempo found again during a show, applied after it.
+    postponed: Vec<Done>,
 }
 
 /// How the files of rendered mixes end.
@@ -260,6 +264,8 @@ impl Session {
             error: None,
             autosave: None,
             save_failed: None,
+            show_mode: false,
+            postponed: Vec::new(),
         };
         session.project_changed();
         session
@@ -615,7 +621,38 @@ impl Session {
     }
 
     /// Takes in whatever happened in the background. Call it in every frame.
+    pub fn show_mode(&self) -> bool {
+        self.show_mode
+    }
+
+    /// Locks or unlocks everything that is stored. Shapes switched on by hand go
+    /// out, because their buttons are gone. MIDI and timecode go on.
+    pub fn set_show_mode(&mut self, on: bool) {
+        self.commit_draft();
+        self.show_mode = on;
+        if on {
+            let shapes: Vec<_> = self.project().shapes.keys().copied().collect();
+            for shape in shapes {
+                self.control().release(Trigger::Button(shape));
+            }
+        }
+    }
+
     pub fn poll(&mut self) {
+        // What becomes ready during a show waits, because it changes the library.
+        if !self.show_mode {
+            self.poll_results();
+        }
+        self.poll_analysis();
+        self.poll_assistant();
+        let mut control = self.control.lock();
+        control.rig.poll();
+        if let Some(error) = control.rig.error.take() {
+            self.error = Some(error);
+        }
+    }
+
+    fn poll_results(&mut self) {
         while let Ok((file, result)) = self.imports.1.try_recv() {
             self.importing -= 1;
             match result {
@@ -642,17 +679,20 @@ impl Session {
         self.poll_mix();
         self.poll_backup();
         self.poll_separation();
-        self.poll_analysis();
-        self.poll_assistant();
-        let mut control = self.control.lock();
-        control.rig.poll();
-        if let Some(error) = control.rig.error.take() {
-            self.error = Some(error);
-        }
     }
 
     fn poll_analysis(&mut self) {
-        while let Some(done) = self.analyzer.poll() {
+        let postponed = match self.show_mode {
+            true => Vec::new(),
+            false => std::mem::take(&mut self.postponed),
+        };
+        let ready = std::iter::from_fn(|| self.analyzer.poll()).collect::<Vec<_>>();
+        for done in postponed.into_iter().chain(ready) {
+            if self.show_mode && done.replace {
+                self.analyzing.remove(&done.song);
+                self.postponed.push(done);
+                continue;
+            }
             let id = done.song;
             self.analyzing.remove(&id);
             let Some(song) = self.project().songs.get(&id).cloned() else {
@@ -797,6 +837,10 @@ impl Session {
     fn run(&mut self, command: Command) {
         // Beforehand, because the lasers may turn down what the project allows.
         self.error = None;
+        if self.show_mode {
+            self.error = Some("Im Show-Modus ist alles gesperrt, was gespeichert wird.".into());
+            return;
+        }
         if let Err(e) = self.try_run(command) {
             self.error = Some(e.to_string());
         }
@@ -804,6 +848,12 @@ impl Session {
 
     /// Leaves it to the caller to tell somebody about the error.
     pub fn try_run(&mut self, command: Command) -> Result<(), ModelError> {
+        if self.show_mode {
+            return Err(ModelError::Invalid {
+                what: "edit",
+                why: "locked in show mode",
+            });
+        }
         let result = self.history.execute(command);
         if result.is_ok() {
             self.save();
@@ -814,7 +864,7 @@ impl Session {
 
     pub fn undo(&mut self) {
         self.commit_draft();
-        if self.history.undo() {
+        if !self.show_mode && self.history.undo() {
             self.save();
         }
         self.project_changed();
@@ -822,7 +872,7 @@ impl Session {
 
     pub fn redo(&mut self) {
         self.commit_draft();
-        if self.history.redo() {
+        if !self.show_mode && self.history.redo() {
             self.save();
         }
         self.project_changed();
@@ -839,6 +889,9 @@ impl Session {
     /// Applies an edit to the laser at once. A whole slider movement becomes one
     /// undo step through [`Self::commit_draft`].
     pub fn edit_interface(&mut self, config: InterfaceConfig) {
+        if self.show_mode {
+            return;
+        }
         if self.draft.as_ref().is_some_and(|d| d.id != config.id) {
             self.commit_draft();
         }

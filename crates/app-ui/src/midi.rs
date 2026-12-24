@@ -85,7 +85,7 @@ impl App {
         }
     }
 
-    fn learn(&mut self, action: Option<ShowAction>) {
+    pub(crate) fn learn(&mut self, action: Option<ShowAction>) {
         if action == self.midi.learning {
             return;
         }
