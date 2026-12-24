@@ -9,6 +9,7 @@ use eframe::egui::{
     Sense, Slider, Ui, Vec2,
 };
 
+use crate::cues::CueEditor;
 use crate::drawing::Drawing;
 use crate::file_dialog::FileDialog;
 use crate::midi::MidiWindow;
@@ -29,6 +30,7 @@ pub struct App {
     drawing: Option<Drawing>,
     pub(crate) midi: MidiWindow,
     pub(crate) timeline: Timeline,
+    pub(crate) cues: CueEditor,
 }
 
 impl App {
@@ -43,6 +45,7 @@ impl App {
             drawing: None,
             midi: MidiWindow::default(),
             timeline: Timeline::default(),
+            cues: CueEditor::default(),
         }
     }
 
@@ -191,31 +194,44 @@ impl App {
         ui.heading("Formen");
         let mut shapes: Vec<_> = self.session.project().shapes.values().cloned().collect();
         shapes.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut remove = None;
+        let (mut remove, mut add) = (None, None);
+        let takes_cues = self.takes_cues();
         for shape in shapes {
             let id = shape.id;
             let on = self.session.is_live(id);
             let response = ui
                 .horizontal(|ui| {
-                    let (rect, picture) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                    let (rect, picture) =
+                        ui.allocate_exact_size(Vec2::splat(44.0), Sense::click_and_drag());
                     preview::thumbnail(ui.painter(), rect, &shape);
-                    let button = Button::new(&shape.name).selected(on).truncate();
+                    let button = Button::new(&shape.name)
+                        .selected(on)
+                        .truncate()
+                        .sense(Sense::click_and_drag());
                     picture | ui.add_sized(ui.available_size(), button)
                 })
                 .inner;
             if response.clicked() {
                 self.session.toggle_live(id);
             }
+            response.dnd_set_drag_payload(id);
             response.context_menu(|ui| {
+                let cue = Button::new("Als Cue an der Wiedergabestelle einsetzen");
+                if ui.add_enabled(takes_cues, cue).clicked() {
+                    add = Some(id);
+                }
                 if ui.button("Form löschen").clicked() {
                     remove = Some(id);
                 }
             });
         }
+        if let Some(id) = add {
+            self.add_cue_at_playhead(id);
+        }
         if let Some(id) = remove {
             self.session.execute(Command::RemoveShape(id));
         }
-        ui.weak("Rechtsklick zum Löschen");
+        ui.weak("Ziehen: in die Timeline. Rechtsklick: mehr.");
         if ui
             .add_enabled(self.drawing.is_none(), Button::new("+ Form zeichnen"))
             .clicked()
@@ -336,7 +352,7 @@ impl App {
     }
 
     /// All interfaces in the order they are shown.
-    fn interfaces(&self) -> Vec<(InterfaceId, String)> {
+    pub(crate) fn interfaces(&self) -> Vec<(InterfaceId, String)> {
         let all = self.session.project().interfaces.values();
         let mut list: Vec<_> = all.map(|i| (i.id, i.name.clone())).collect();
         list.sort_by_cached_key(|(id, name)| (name.to_lowercase(), *id));
