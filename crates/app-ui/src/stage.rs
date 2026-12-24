@@ -12,6 +12,7 @@ use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
 use midi_sync::{Event, InputInfo, Message, MidiInputs, MidiOutputs, Note};
 use show_control::{Rig, ShowControl, ShowError, Trigger};
 
+use crate::file_dialog::escape_in_dialog;
 use crate::timecode::{TimecodeInput, follow_timecode};
 
 /// Slot of the shape that is being drawn; the others belong to the show control.
@@ -361,6 +362,9 @@ fn run(control: &SharedControl, incoming: &Receiver<Input>) {
         let mut control = control.lock();
         control.rig.poll();
         let now_s = control.rig.engine.epoch().elapsed().as_secs_f64();
+        if escape_in_dialog() {
+            control.rig.engine.blackout();
+        }
         end_timed(&mut control, now_s);
         follow_timecode(&mut control, now_s);
     }
