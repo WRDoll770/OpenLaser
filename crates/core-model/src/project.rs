@@ -16,6 +16,8 @@ pub struct Project {
     pub interfaces: BTreeMap<InterfaceId, InterfaceConfig>,
     pub midi_bindings: Vec<MidiBinding>,
     pub midi: MidiSettings,
+    /// AI assistants on this computer may look at everything and edit it.
+    pub assistant_access: bool,
 }
 
 /// The song that belongs to a timecode, and the one after it.
@@ -54,6 +56,7 @@ pub enum Command {
         note: u8,
     },
     PutMidiSettings(MidiSettings),
+    AllowAssistant(bool),
     /// All or nothing, and a single undo step.
     Batch(Vec<Command>),
 }
@@ -194,6 +197,9 @@ impl Project {
             Command::PutMidiSettings(settings) => {
                 Command::PutMidiSettings(std::mem::replace(&mut self.midi, settings))
             }
+            Command::AllowAssistant(on) => {
+                Command::AllowAssistant(std::mem::replace(&mut self.assistant_access, on))
+            }
             Command::Batch(commands) => {
                 let mut undo = Vec::with_capacity(commands.len());
                 for command in commands {
@@ -214,7 +220,8 @@ impl Project {
         })
     }
 
-    /// Everything in it, in an order in which it can be added.
+    /// Everything in it, in an order in which it can be added. Without the access
+    /// for assistants: a backup from elsewhere must not switch that on.
     pub fn into_commands(self) -> Vec<Command> {
         let shapes = self.shapes.into_values().map(Command::PutShape);
         let songs = self.songs.into_values();

@@ -182,13 +182,16 @@ fn parse(rows: &Rows) -> Result<Project, StorageError> {
     let mut commands = Vec::with_capacity(rows.len());
     // Shapes first, because songs refer to them; MIDI notes last.
     for wanted in ["shapes", "songs", "interfaces", "midi_bindings", "settings"] {
-        for ((table, _), (_, data)) in rows {
+        for ((table, id), (_, data)) in rows {
             if *table == wanted {
                 commands.push(match wanted {
                     "shapes" => Command::PutShape(serde_json::from_str(data)?),
                     "songs" => Command::PutSong(serde_json::from_str(data)?),
                     "interfaces" => Command::PutInterface(serde_json::from_str(data)?),
-                    "settings" => Command::PutMidiSettings(serde_json::from_str(data)?),
+                    "settings" if id == "midi" => {
+                        Command::PutMidiSettings(serde_json::from_str(data)?)
+                    }
+                    "settings" => Command::AllowAssistant(serde_json::from_str(data)?),
                     _ => Command::PutMidiBinding(serde_json::from_str(data)?),
                 });
             }
@@ -227,6 +230,9 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
     }
     let data = serde_json::to_string(&project.midi)?;
     let id = "midi".to_string();
+    rows.insert(("settings", id.clone()), (id, data));
+    let id = "assistant".to_string();
+    let data = serde_json::to_string(&project.assistant_access)?;
     rows.insert(("settings", id.clone()), (id, data));
     Ok(rows)
 }
@@ -292,6 +298,7 @@ mod tests {
                     follow: true,
                     ..Default::default()
                 }),
+                Command::AllowAssistant(true),
             ]))
             .unwrap();
         history.project().clone()

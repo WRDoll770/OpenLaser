@@ -1,0 +1,764 @@
+//! The tools: what they are called, what they take and what they mean. Pure
+//! functions of the project.
+
+use core_model::{
+    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, Mix, Project, Shape, ShapeId, Song,
+    SongId, Targets, TempoMap, VectorPath,
+};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
+use serde_json::{Value, json};
+
+/// Longest time for which a shape may be shown live. It goes out by itself, even
+/// if the assistant is never heard of again.
+pub const MAX_LIGHT_S: f64 = 30.0;
+
+/// What the app has to do for a call.
+#[derive(Debug, PartialEq)]
+pub enum Step {
+    /// Nothing but answer.
+    Answer(Value),
+    /// Carry out the edit and then answer.
+    Edit(Command, Value),
+    /// Show a shape for some seconds. Stays dark unless the user has armed the
+    /// lasers.
+    Light {
+        shape: ShapeId,
+        effects: Effects,
+        targets: Targets,
+        seconds: f64,
+    },
+    Blackout,
+    /// Render a mix again.
+    Render {
+        song: SongId,
+        mix: Mix,
+        tempo_map: TempoMap,
+    },
+}
+
+pub(crate) struct Tool {
+    pub name: &'static str,
+    pub description: &'static str,
+    pub schema: Value,
+    pub read_only: bool,
+}
+
+const BEATS: &str = "Positions are beats (quarter notes) of the song, not seconds. \
+    get_song_analysis tells where the bars are.";
+
+pub(crate) fn tools() -> Vec<Tool> {
+    let id = |what: &str| json!({"type": "string", "format": "uuid", "description": what});
+    let object = |properties: Value, required: &[&str]| {
+        json!({
+            "type": "object",
+            "properties": properties,
+            "required": required,
+            "additionalProperties": false,
+        })
+    };
+    let cue = |mut more: Value| {
+        let fields = json!({
+            "start_beat": {"type": "number", "description": BEATS},
+            "length_beats": {"type": "number", "exclusiveMinimum": 0},
+            "effects": effects_schema(),
+            "interface_ids": {
+                "type": "array",
+                "items": {"type": "string", "format": "uuid"},
+                "description": "Lasers that show the cue. Without this: all of them.",
+            },
+            "midi_note": {
+                "type": "object",
+                "description": "MIDI note held for other devices while the cue lasts.",
+                "properties": {
+                    "channel": {"type": "integer", "minimum": 0, "maximum": 15},
+                    "note": {"type": "integer", "minimum": 0, "maximum": 127},
+                },
+                "required": ["channel", "note"],
+            },
+        });
+        if let (Some(more), Value::Object(fields)) = (more.as_object_mut(), fields) {
+            more.extend(fields);
+        }
+        more
+    };
+    let tool = |name, description, schema, read_only| Tool {
+        name,
+        description,
+        schema,
+        read_only,
+    };
+    vec![
+        tool(
+            "list_songs",
+            "All songs and mixes of the library.",
+            object(json!({}), &[]),
+            true,
+        ),
+        tool(
+            "get_song_analysis",
+            "Tempo, bars and laser cues of one song, and the parts if it is a mix.",
+            object(json!({"song_id": id("From list_songs")}), &["song_id"]),
+            true,
+        ),
+        tool(
+            "list_shapes",
+            "All laser shapes, optionally only those with a tag.",
+            object(json!({"tag": {"type": "string"}}), &[]),
+            true,
+        ),
+        tool(
+            "get_shape",
+            "One shape with its paths, in the form create_shape takes.",
+            object(json!({"shape_id": id("From list_shapes")}), &["shape_id"]),
+            true,
+        ),
+        tool(
+            "list_interfaces",
+            "The laser interfaces (projectors) of this show.",
+            object(json!({}), &[]),
+            true,
+        ),
+        tool(
+            "create_shape",
+            "Adds a shape to the library. Coordinates go from -1 to 1 with y up, colours from 0 \
+             to 1 per channel. Lasers draw lines, so few and short paths look brightest.",
+            object(
+                json!({
+                    "name": {"type": "string"},
+                    "tags": {"type": "array", "items": {"type": "string"}},
+                    "paths": {"type": "array", "minItems": 1, "items": path_schema()},
+                }),
+                &["name", "paths"],
+            ),
+            false,
+        ),
+        tool(
+            "add_laser_cue",
+            "Puts a shape on the timeline of a song. The song needs a tempo map.",
+            object(
+                cue(json!({"song_id": id("From list_songs"), "shape_id": id("From list_shapes")})),
+                &["song_id", "shape_id", "start_beat", "length_beats"],
+            ),
+            false,
+        ),
+        tool(
+            "update_laser_cue",
+            "Changes a cue. Whatever is left out stays as it is.",
+            object(
+                cue(json!({
+                    "song_id": id("From list_songs"),
+                    "cue_id": id("From get_song_analysis"),
+                    "shape_id": id("From list_shapes"),
+                })),
+                &["song_id", "cue_id"],
+            ),
+            false,
+        ),
+        tool(
+            "remove_laser_cue",
+            "Removes a cue from the timeline.",
+            object(
+                json!({
+                    "song_id": id("From list_songs"),
+                    "cue_id": id("From get_song_analysis"),
+                }),
+                &["song_id", "cue_id"],
+            ),
+            false,
+        ),
+        tool(
+            "modify_transition",
+            "Changes how long two songs of a mix play together, and renders the mix again in the \
+             background. Whole bars sound best.",
+            object(
+                json!({
+                    "song_id": id("The mix, from list_songs"),
+                    "transition": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "description": "1 is the one between the first and the second song.",
+                    },
+                    "overlap_beats": {"type": "number", "minimum": 0},
+                }),
+                &["song_id", "transition", "overlap_beats"],
+            ),
+            false,
+        ),
+        tool(
+            "trigger_live_shape",
+            "Shows a shape at once, for a limited time. If the lasers are not armed, only the \
+             preview in the app shows it. Only the user can arm them, by hand in the app.",
+            object(
+                json!({
+                    "shape_id": id("From list_shapes"),
+                    "seconds": {"type": "number", "exclusiveMinimum": 0, "maximum": MAX_LIGHT_S},
+                    "effects": effects_schema(),
+                    "interface_ids": {
+                        "type": "array",
+                        "items": {"type": "string", "format": "uuid"},
+                    },
+                }),
+                &["shape_id", "seconds"],
+            ),
+            false,
+        ),
+        tool(
+            "blackout",
+            "Turns all lasers off at once. Only the user can turn them on again.",
+            object(json!({}), &[]),
+            false,
+        ),
+    ]
+}
+
+fn path_schema() -> Value {
+    let point = json!({
+        "type": "object",
+        "properties": {
+            "x": {"type": "number", "minimum": -1, "maximum": 1},
+            "y": {"type": "number", "minimum": -1, "maximum": 1},
+        },
+        "required": ["x", "y"],
+    });
+    let channel = json!({"type": "number", "minimum": 0, "maximum": 1});
+    let kind = |name: &str, mut properties: Value, required: &[&str]| {
+        properties["type"] = json!({"const": name});
+        let required: Vec<_> = ["type"].iter().chain(required).collect();
+        json!({"type": "object", "properties": properties, "required": required})
+    };
+    json!({
+        "type": "object",
+        "properties": {
+            "color": {
+                "type": "object",
+                "properties": {"r": channel, "g": channel, "b": channel},
+                "required": ["r", "g", "b"],
+            },
+            "geometry": {"oneOf": [
+                kind("polyline", json!({"points": {"type": "array", "items": point, "minItems": 2}}), &["points"]),
+                kind("polygon", json!({"points": {"type": "array", "items": point, "minItems": 3}}), &["points"]),
+                kind("circle", json!({
+                    "center": point,
+                    "radius": {"type": "number", "exclusiveMinimum": 0, "maximum": 1},
+                }), &["center", "radius"]),
+                kind("beam_fan", json!({
+                    "from": point,
+                    "to": point,
+                    "count": {"type": "integer", "minimum": 1, "maximum": Shape::MAX_BEAMS},
+                }), &["from", "to", "count"]),
+            ]},
+        },
+        "required": ["color", "geometry"],
+    })
+}
+
+fn effects_schema() -> Value {
+    let param = |description: &str| {
+        json!({
+            "type": "object",
+            "description": description,
+            "properties": {
+                "base": {"type": "number"},
+                "lfo": {
+                    "type": "object",
+                    "description": "Moves the value with the beat. Use saw for steady rotation.",
+                    "properties": {
+                        "wave": {"enum": ["sine", "triangle", "saw", "square"]},
+                        "period_beats": {"type": "number", "exclusiveMinimum": 0},
+                        "amount": {"type": "number"},
+                        "phase": {"type": "number", "minimum": 0, "maximum": 1},
+                    },
+                    "required": ["wave", "period_beats", "amount"],
+                },
+            },
+            "required": ["base"],
+        })
+    };
+    json!({
+        "type": "object",
+        "description": "Whatever is left out has no effect.",
+        "properties": {
+            "rotation": param("In turns, counter-clockwise. Normally 0."),
+            "zoom": param("Normally 1."),
+            "offset_x": param("Normally 0."),
+            "offset_y": param("Normally 0."),
+            "hue_shift": param("In turns around the colour wheel. Normally 0."),
+            "intensity": param("Normally 1."),
+            "strobe": {
+                "type": "object",
+                "properties": {
+                    "period_beats": {"type": "number", "exclusiveMinimum": 0},
+                    "duty": {"type": "number", "minimum": 0, "maximum": 1},
+                },
+                "required": ["period_beats", "duty"],
+            },
+        },
+        "additionalProperties": false,
+    })
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Nothing {}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfSong {
+    song_id: SongId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfShape {
+    shape_id: ShapeId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Tag {
+    tag: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewShape {
+    name: String,
+    #[serde(default)]
+    tags: Vec<String>,
+    paths: Vec<VectorPath>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewCue {
+    song_id: SongId,
+    shape_id: ShapeId,
+    start_beat: f64,
+    length_beats: f64,
+    #[serde(default)]
+    effects: Effects,
+    interface_ids: Option<Vec<InterfaceId>>,
+    midi_note: Option<CueNote>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangedCue {
+    song_id: SongId,
+    cue_id: CueId,
+    shape_id: Option<ShapeId>,
+    start_beat: Option<f64>,
+    length_beats: Option<f64>,
+    effects: Option<Effects>,
+    interface_ids: Option<Vec<InterfaceId>>,
+    midi_note: Option<CueNote>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct OfCue {
+    song_id: SongId,
+    cue_id: CueId,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Transition {
+    song_id: SongId,
+    transition: usize,
+    overlap_beats: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Light {
+    shape_id: ShapeId,
+    seconds: f64,
+    #[serde(default)]
+    effects: Effects,
+    interface_ids: Option<Vec<InterfaceId>>,
+}
+
+/// Works out what a call means. The error text is for the assistant.
+pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, String> {
+    Ok(match tool {
+        "list_songs" => {
+            let Nothing {} = read(arguments)?;
+            let songs = project.songs.values().map(song_line);
+            Step::Answer(json!({"songs": songs.collect::<Vec<_>>()}))
+        }
+        "get_song_analysis" => {
+            let OfSong { song_id } = read(arguments)?;
+            Step::Answer(song_details(song(project, song_id)?))
+        }
+        "list_shapes" => {
+            let Tag { tag } = read(arguments)?;
+            let shapes = project.shapes.values();
+            let shapes = shapes.filter(|s| tag.as_ref().is_none_or(|t| s.tags.contains(t)));
+            let line = |s: &Shape| json!({"id": s.id, "name": s.name, "tags": s.tags});
+            Step::Answer(json!({"shapes": shapes.map(line).collect::<Vec<_>>()}))
+        }
+        "get_shape" => {
+            let OfShape { shape_id } = read(arguments)?;
+            Step::Answer(json!(shape(project, shape_id)?))
+        }
+        "list_interfaces" => {
+            let Nothing {} = read(arguments)?;
+            let interfaces = project.interfaces.values();
+            let line = interfaces.map(|i| json!({"id": i.id, "name": i.name}));
+            Step::Answer(json!({"interfaces": line.collect::<Vec<_>>()}))
+        }
+        "create_shape" => {
+            let NewShape { name, tags, paths } = read(arguments)?;
+            let shape = Shape {
+                tags,
+                ..Shape::new(name, paths)
+            };
+            let answer = json!({"shape_id": shape.id});
+            Step::Edit(Command::PutShape(shape), answer)
+        }
+        "add_laser_cue" => {
+            let new: NewCue = read(arguments)?;
+            song(project, new.song_id)?;
+            shape(project, new.shape_id)?;
+            let cue = LaserCue {
+                effects: new.effects,
+                targets: targets(project, new.interface_ids)?.unwrap_or_default(),
+                note: new.midi_note,
+                ..LaserCue::new(new.shape_id, new.start_beat, new.length_beats)
+            };
+            put_cue(new.song_id, cue)
+        }
+        "update_laser_cue" => {
+            let change: ChangedCue = read(arguments)?;
+            let mut cue = cue(project, change.song_id, change.cue_id)?.clone();
+            if let Some(id) = change.shape_id {
+                cue.shape = shape(project, id)?.id;
+            }
+            cue.start_beat = change.start_beat.unwrap_or(cue.start_beat);
+            cue.length_beats = change.length_beats.unwrap_or(cue.length_beats);
+            cue.effects = change.effects.unwrap_or(cue.effects);
+            cue.note = change.midi_note.or(cue.note);
+            if let Some(targets) = targets(project, change.interface_ids)? {
+                cue.targets = targets;
+            }
+            put_cue(change.song_id, cue)
+        }
+        "remove_laser_cue" => {
+            let OfCue { song_id, cue_id } = read(arguments)?;
+            let cue = cue(project, song_id, cue_id)?.id;
+            let command = Command::RemoveCue { song: song_id, cue };
+            Step::Edit(command, json!({"removed": cue_id}))
+        }
+        "modify_transition" => modify_transition(project, &read(arguments)?)?,
+        "trigger_live_shape" => {
+            let light: Light = read(arguments)?;
+            if !(light.seconds > 0.0 && light.seconds <= MAX_LIGHT_S) {
+                return Err(format!("seconds must be above 0 and at most {MAX_LIGHT_S}"));
+            }
+            light.effects.validate().map_err(|e| e.to_string())?;
+            Step::Light {
+                shape: shape(project, light.shape_id)?.id,
+                effects: light.effects,
+                targets: targets(project, light.interface_ids)?.unwrap_or_default(),
+                seconds: light.seconds,
+            }
+        }
+        "blackout" => {
+            let Nothing {} = read(arguments)?;
+            Step::Blackout
+        }
+        _ => return Err(format!("unknown tool {tool}")),
+    })
+}
+
+fn read<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
+    let arguments = match arguments {
+        Value::Null => json!({}),
+        given => given,
+    };
+    serde_json::from_value(arguments).map_err(|e| e.to_string())
+}
+
+fn song(project: &Project, id: SongId) -> Result<&Song, String> {
+    let song = project.songs.get(&id);
+    song.ok_or_else(|| "no song with this id, see list_songs".into())
+}
+
+fn shape(project: &Project, id: ShapeId) -> Result<&Shape, String> {
+    let shape = project.shapes.get(&id);
+    shape.ok_or_else(|| "no shape with this id, see list_shapes".into())
+}
+
+fn cue(project: &Project, song_id: SongId, id: CueId) -> Result<&LaserCue, String> {
+    let mut cues = song(project, song_id)?.cues.iter();
+    let cue = cues.find(|c| c.id == id);
+    cue.ok_or_else(|| "this song has no cue with this id, see get_song_analysis".into())
+}
+
+fn targets(project: &Project, ids: Option<Vec<InterfaceId>>) -> Result<Option<Targets>, String> {
+    if let Some(ids) = &ids
+        && !ids.iter().all(|id| project.interfaces.contains_key(id))
+    {
+        return Err("no interface with this id, see list_interfaces".into());
+    }
+    Ok(ids.map(Targets::Only))
+}
+
+fn put_cue(song: SongId, cue: LaserCue) -> Step {
+    let answer = json!({"cue": cue_line(&cue)});
+    Step::Edit(Command::PutCue { song, cue }, answer)
+}
+
+fn modify_transition(project: &Project, change: &Transition) -> Result<Step, String> {
+    let old = song(project, change.song_id)?;
+    let mut mix = old.mix.clone().ok_or("this song is not a mix")?;
+    let last = mix.parts.len().saturating_sub(1);
+    if !(1..=last).contains(&change.transition) {
+        return Err(format!("this mix has {last} transitions, counted from 1"));
+    }
+    mix.parts[change.transition].overlap_beats = change.overlap_beats;
+    mix.validate().map_err(|e| e.to_string())?;
+    let parts = mix.parts.iter().map(|p| project.songs.get(&p.song));
+    let maps = parts.map(|s| s?.tempo_map.as_ref());
+    let maps: Option<Vec<_>> = maps.collect();
+    let maps = maps.ok_or("a song of this mix is missing or has no tempo map any more")?;
+    let tempo_map = mix.tempo_map(&maps).map_err(|e| e.to_string())?;
+    Ok(Step::Render {
+        song: old.id,
+        mix,
+        tempo_map,
+    })
+}
+
+fn song_line(song: &Song) -> Value {
+    json!({
+        "id": song.id,
+        "title": song.title,
+        "artist": song.artist,
+        "duration_s": song.duration_s,
+        "bpm_at_start": song.tempo_map.as_ref().map(|m| m.bpm_at(0.0)),
+        "cues": song.cues.len(),
+        "is_mix": song.mix.is_some(),
+        "analysis": song.analysis,
+    })
+}
+
+fn cue_line(cue: &LaserCue) -> Value {
+    json!({
+        "id": cue.id,
+        "shape_id": cue.shape,
+        "start_beat": cue.start_beat,
+        "length_beats": cue.length_beats,
+        "effects": cue.effects,
+        "interface_ids": match &cue.targets {
+            Targets::All => json!("all"),
+            Targets::Only(ids) => json!(ids),
+        },
+        "midi_note": cue.note,
+        "taken_from_song": cue.origin.map(|o| o.song),
+    })
+}
+
+fn song_details(song: &Song) -> Value {
+    let mut answer = song_line(song);
+    if let Some(map) = &song.tempo_map {
+        let bars = map.meters().iter();
+        let bars = bars.map(|m| {
+            json!({
+                "from_beat": m.beat,
+                "beats_per_bar": m.beats_per_bar(),
+                "signature": format!("{}/{}", m.numerator, m.denominator),
+            })
+        });
+        // The tempo between two markers is constant.
+        let markers = map.markers().iter();
+        let tempo = markers.map(
+            |m| json!({"beat": m.beat, "time_s": m.time_s, "bpm_after": map.bpm_at(m.time_s)}),
+        );
+        answer["bars"] = bars.collect();
+        answer["tempo"] = tempo.collect();
+        answer["last_beat"] = json!(map.beat_at(song.duration_s));
+    }
+    answer["cues"] = song.cues.iter().map(cue_line).collect();
+    if let Some(mix) = &song.mix {
+        answer["parts"] = json!(mix.parts);
+    }
+    answer
+}
+
+#[cfg(test)]
+mod tests {
+    use core_model::{Geometry, History, InterfaceConfig, Point};
+
+    use super::*;
+
+    fn project() -> History {
+        let mut history = History::default();
+        let shape = Shape::new(
+            "Kreis",
+            vec![VectorPath {
+                color: core_model::Color::WHITE,
+                geometry: Geometry::Circle {
+                    center: Point::default(),
+                    radius: 0.5,
+                },
+            }],
+        );
+        let mut songs = [Song::new("A", "a.wav", 60.0), Song::new("B", "b.wav", 60.0)];
+        for song in &mut songs {
+            song.tempo_map = Some(TempoMap::constant(120.0, 0.0).unwrap());
+        }
+        let mut mixed = Song::new("M", "m.wav", 100.0);
+        mixed.mix = Some(Mix::of_whole_songs(&[&songs[0], &songs[1]], 4).unwrap());
+        let mut commands = vec![
+            Command::PutShape(shape),
+            Command::PutInterface(InterfaceConfig::new("Links")),
+            Command::PutSong(Box::new(mixed)),
+        ];
+        commands.extend(songs.map(|s| Command::PutSong(Box::new(s))));
+        history.execute(Command::Batch(commands)).unwrap();
+        history
+    }
+
+    fn song_id(history: &History, title: &str) -> SongId {
+        let mut songs = history.project().songs.values();
+        songs.find(|s| s.title == title).unwrap().id
+    }
+
+    fn call(history: &mut History, tool: &str, arguments: Value) -> Result<Value, String> {
+        match plan(history.project(), tool, arguments)? {
+            Step::Answer(answer) => Ok(answer),
+            Step::Edit(command, answer) => {
+                history.execute(command).map_err(|e| e.to_string())?;
+                Ok(answer)
+            }
+            step => Err(format!("{step:?}")),
+        }
+    }
+
+    #[test]
+    fn a_show_can_be_built_and_changed() {
+        let mut h = project();
+        let song = song_id(&h, "A");
+        let path =
+            |geometry: Value| json!({"color": {"r": 1, "g": 0, "b": 0}, "geometry": geometry});
+        let star = call(
+            &mut h,
+            "create_shape",
+            json!({"name": "Strich", "tags": ["neu"], "paths": [path(
+                json!({"type": "polyline", "points": [{"x": -1, "y": 0}, {"x": 1, "y": 0}]})
+            )]}),
+        );
+        let shape = star.unwrap()["shape_id"].clone();
+        let found = call(&mut h, "list_shapes", json!({"tag": "neu"})).unwrap();
+        assert_eq!(found["shapes"].as_array().unwrap().len(), 1);
+        assert_eq!(found["shapes"][0]["id"], shape);
+
+        let added = call(
+            &mut h,
+            "add_laser_cue",
+            json!({"song_id": song, "shape_id": shape, "start_beat": 8, "length_beats": 4,
+                   "effects": {"rotation": {"base": 0, "lfo":
+                       {"wave": "saw", "period_beats": 4, "amount": 1}}}}),
+        );
+        let cue = added.unwrap()["cue"]["id"].clone();
+        let changed = json!({"song_id": song, "cue_id": cue, "start_beat": 16});
+        call(&mut h, "update_laser_cue", changed).unwrap();
+        let details = call(&mut h, "get_song_analysis", json!({"song_id": song})).unwrap();
+        assert_eq!(details["cues"][0]["start_beat"], 16.0);
+        assert_eq!(details["cues"][0]["length_beats"], 4.0);
+        assert_eq!(
+            details["cues"][0]["effects"]["rotation"]["lfo"]["wave"],
+            "saw"
+        );
+        assert_eq!(details["bars"][0]["beats_per_bar"], 4.0);
+        assert_eq!(details["tempo"][0]["bpm_after"], 120.0);
+
+        let removed = json!({"song_id": song, "cue_id": cue});
+        call(&mut h, "remove_laser_cue", removed.clone()).unwrap();
+        assert!(call(&mut h, "remove_laser_cue", removed).is_err());
+        assert!(h.undo(), "undo works for the assistant's edits, too");
+        assert_eq!(h.project().songs[&song].cues.len(), 1);
+    }
+
+    #[test]
+    fn nonsense_is_turned_down_with_a_reason() {
+        let mut h = project();
+        let song = song_id(&h, "A");
+        let shape = *h.project().shapes.keys().next().unwrap();
+        let unknown = SongId::new();
+        for (tool, arguments, reason) in [
+            ("arm", json!({}), "unknown tool"),
+            ("get_song_analysis", json!({"song_id": unknown}), "no song"),
+            ("get_song_analysis", json!({"song_id": "x"}), "UUID"),
+            ("get_song_analysis", json!({}), "song_id"),
+            ("list_songs", json!({"tag": 1}), "unknown field"),
+            (
+                "create_shape",
+                json!({"name": "x", "paths": []}),
+                "no paths",
+            ),
+            (
+                "create_shape",
+                json!({"name": "x", "paths": [{"color": {"r": 1, "g": 1, "b": 1}, "geometry":
+                    {"type": "circle", "center": {"x": 0, "y": 0}, "radius": 5}}]}),
+                "radius",
+            ),
+            (
+                "add_laser_cue",
+                json!({"song_id": song, "shape_id": shape, "start_beat": 0, "length_beats": -1}),
+                "length",
+            ),
+            (
+                "add_laser_cue",
+                json!({"song_id": song, "shape_id": shape, "start_beat": 0, "length_beats": 1,
+                       "interface_ids": [unknown]}),
+                "no interface",
+            ),
+            (
+                "trigger_live_shape",
+                json!({"shape_id": shape, "seconds": 1000}),
+                "seconds",
+            ),
+            (
+                "modify_transition",
+                json!({"song_id": song, "transition": 1, "overlap_beats": 4}),
+                "not a mix",
+            ),
+        ] {
+            let error = call(&mut h, tool, arguments.clone()).unwrap_err();
+            assert!(error.contains(reason), "{tool} {arguments}: {error}");
+        }
+    }
+
+    #[test]
+    fn transition_of_a_mix_is_changed() {
+        let h = project();
+        let song = song_id(&h, "M");
+        let step = |transition, beats| {
+            let arguments =
+                json!({"song_id": song, "transition": transition, "overlap_beats": beats});
+            plan(h.project(), "modify_transition", arguments)
+        };
+        let Ok(Step::Render { mix, .. }) = step(1, 8.0) else {
+            panic!("no mix");
+        };
+        assert_eq!(mix.parts[1].overlap_beats, 8.0);
+        assert!(step(0, 8.0).is_err());
+        assert!(step(2, 8.0).is_err());
+        assert!(step(1, 1e6).is_err(), "longer than the songs");
+    }
+
+    #[test]
+    fn schemas_name_every_argument() {
+        for tool in tools() {
+            assert_eq!(tool.schema["type"], "object", "{}", tool.name);
+            for name in tool.schema["required"].as_array().unwrap() {
+                let known = tool.schema["properties"].get(name.as_str().unwrap());
+                assert!(known.is_some(), "{} {name}", tool.name);
+            }
+        }
+    }
+}

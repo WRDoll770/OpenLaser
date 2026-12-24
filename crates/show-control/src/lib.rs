@@ -31,6 +31,8 @@ pub enum Trigger {
     Note { channel: u8, note: u8 },
     /// Button of a shape in the app.
     Button(ShapeId),
+    /// Shown for a limited time; the number tells several apart.
+    Timed(u32),
     /// Anything else in the app.
     App,
 }
