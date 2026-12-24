@@ -2,12 +2,14 @@ use std::time::Duration;
 
 use core_model::{
     Command, InterfaceConfig, InterfaceId, MAX_SYNC_OFFSET_MS, Point, SafetyZone, ScannerProfile,
+    StrokeSmoothing,
 };
 use eframe::egui::{
     self, Button, Color32, ComboBox, DragValue, Event, Key, Modifiers, Panel, RichText, ScrollArea,
     Sense, Slider, Ui, Vec2,
 };
 
+use crate::drawing::Drawing;
 use crate::preview;
 use crate::session::Session;
 
@@ -17,12 +19,17 @@ const GREEN: Color32 = Color32::from_rgb(40, 140, 70);
 pub struct App {
     pub session: Session,
     selected: Option<InterfaceId>,
+    drawing: Option<Drawing>,
 }
 
 impl App {
     pub fn new(session: Session) -> Self {
         let selected = session.project().interfaces.keys().next().copied();
-        Self { session, selected }
+        Self {
+            session,
+            selected,
+            drawing: None,
+        }
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
@@ -40,6 +47,12 @@ impl App {
         Panel::right("settings").default_size(330.0).show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| self.settings(ui));
         });
+        if self.drawing.is_some() {
+            Panel::bottom("drawing")
+                .resizable(true)
+                .default_size(430.0)
+                .show(ui, |ui| self.draw_panel(ui));
+        }
         egui::CentralPanel::default().show(ui, |ui| self.previews(ui));
 
         // An edit ends when mouse and keyboard let go of the control.
@@ -88,7 +101,13 @@ impl App {
         if redo {
             self.session.redo();
         } else if ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Z)) {
-            self.session.undo();
+            match &mut self.drawing {
+                Some(drawing) if !drawing.is_empty() => {
+                    drawing.undo_stroke();
+                    self.show_drawing_live();
+                }
+                _ => self.session.undo(),
+            }
         }
     }
 
@@ -153,12 +172,29 @@ impl App {
             .map(|s| (s.id, s.name.clone()))
             .collect();
         shapes.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut remove = None;
         for (id, name) in shapes {
             let on = self.session.is_live(id);
             let size = Vec2::new(ui.available_width(), 34.0);
-            if ui.add_sized(size, Button::new(name).selected(on)).clicked() {
+            let response = ui.add_sized(size, Button::new(name).selected(on));
+            if response.clicked() {
                 self.session.toggle_live(id);
             }
+            response.context_menu(|ui| {
+                if ui.button("Form löschen").clicked() {
+                    remove = Some(id);
+                }
+            });
+        }
+        if let Some(id) = remove {
+            self.session.execute(Command::RemoveShape(id));
+        }
+        ui.weak("Rechtsklick zum Löschen");
+        if ui
+            .add_enabled(self.drawing.is_none(), Button::new("+ Form zeichnen"))
+            .clicked()
+        {
+            self.drawing = Some(Drawing::new(self.session.free_shape_name()));
         }
         ui.add_space(12.0);
         ui.heading("Effekte");
@@ -181,8 +217,103 @@ impl App {
         }
     }
 
+    fn draw_panel(&mut self, ui: &mut Ui) {
+        let Some(drawing) = &mut self.drawing else {
+            return;
+        };
+        let mut changed = false;
+        let (mut save, mut close) = (false, false);
+        ui.add_space(6.0);
+        ui.horizontal_top(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(250.0);
+                ui.heading("Form zeichnen");
+                ui.horizontal(|ui| {
+                    let label = ui.label("Titel");
+                    ui.text_edit_singleline(&mut drawing.name)
+                        .labelled_by(label.id);
+                });
+                ui.horizontal(|ui| {
+                    let label = ui.label("Farbe");
+                    ui.color_edit_button_rgb(&mut drawing.color)
+                        .labelled_by(label.id);
+                });
+                let mut smoothing = drawing.smoothing();
+                ui.add(
+                    Slider::new(&mut smoothing.tolerance, 0.004..=0.06)
+                        .show_value(false)
+                        .text("Glättung"),
+                );
+                let mut join = smoothing.close_within.is_some();
+                if ui.checkbox(&mut join, "Offene Enden verbinden").changed() {
+                    let default = StrokeSmoothing::default().close_within;
+                    smoothing.close_within = default.filter(|_| join);
+                }
+                if smoothing != drawing.smoothing() {
+                    drawing.set_smoothing(smoothing);
+                    changed = true;
+                }
+                changed |= ui
+                    .checkbox(&mut drawing.live, "Beim Zeichnen auf den Lasern zeigen")
+                    .changed();
+                ui.add_space(6.0);
+                ui.add_enabled_ui(!drawing.is_empty(), |ui| {
+                    ui.horizontal(|ui| {
+                        if ui.button("Letzten Strich löschen").clicked() {
+                            drawing.undo_stroke();
+                            changed = true;
+                        }
+                        if ui.button("Leeren").clicked() {
+                            drawing.clear();
+                            changed = true;
+                        }
+                    });
+                });
+                ui.horizontal(|ui| {
+                    let ready = !drawing.is_empty() && !drawing.name.trim().is_empty();
+                    save = ui
+                        .add_enabled(ready, Button::new("Form speichern"))
+                        .clicked();
+                    close = ui.button("Schließen").clicked();
+                });
+                ui.weak("Ziehen malt eine Linie, ein Klick setzt einen einzelnen Strahl.");
+                if drawing.is_full() {
+                    ui.weak("Mehr Striche passen nicht in eine Form.");
+                }
+            });
+            changed |= drawing.canvas(ui);
+        });
+        if save && let Some(shape) = drawing.shape() {
+            self.session.execute(Command::PutShape(shape));
+            close = self.session.error.is_none();
+        }
+        if close {
+            self.drawing = None;
+        }
+        if changed || close {
+            self.show_drawing_live();
+        }
+    }
+
+    fn show_drawing_live(&mut self) {
+        let shape = self
+            .drawing
+            .as_ref()
+            .filter(|d| d.live && !d.name.trim().is_empty())
+            .and_then(Drawing::shape);
+        self.session.show_drawing(shape);
+    }
+
+    /// All interfaces in the order they are shown.
+    fn interfaces(&self) -> Vec<(InterfaceId, String)> {
+        let all = self.session.project().interfaces.values();
+        let mut list: Vec<_> = all.map(|i| (i.id, i.name.clone())).collect();
+        list.sort_by_cached_key(|(id, name)| (name.to_lowercase(), *id));
+        list
+    }
+
     fn previews(&mut self, ui: &mut Ui) {
-        let ids: Vec<_> = self.session.project().interfaces.keys().copied().collect();
+        let ids: Vec<_> = self.interfaces().into_iter().map(|(id, _)| id).collect();
         if ids.is_empty() {
             ui.centered_and_justified(|ui| ui.label("Noch kein Interface angelegt."));
             return;
@@ -246,13 +377,7 @@ impl App {
                 self.selected = Some(self.session.add_interface());
             }
         });
-        let interfaces: Vec<_> = self
-            .session
-            .project()
-            .interfaces
-            .values()
-            .map(|i| (i.id, i.name.clone()))
-            .collect();
+        let interfaces = self.interfaces();
         if !interfaces.iter().any(|(id, _)| Some(*id) == self.selected) {
             self.selected = interfaces.first().map(|(id, _)| *id);
         }
@@ -590,6 +715,53 @@ mod tests {
         );
     }
 
+    /// Draws a circle somewhere on the canvas.
+    fn draw_circle(h: &mut Harness<'_, App>, radius: f32) {
+        // The canvas starts right of the controls, level with the heading.
+        let heading = h.get_by_label("Form zeichnen").rect();
+        let center = heading.left_top() + Vec2::new(270.0 + 200.0, 200.0);
+        let at = |i: usize| {
+            let angle = i as f32 / 40.0 * std::f32::consts::TAU;
+            center + radius * Vec2::angled(angle)
+        };
+        h.drag_at(at(0));
+        h.step();
+        for i in 1..=40 {
+            h.hover_at(at(i));
+            h.step();
+        }
+        h.drop_at(at(40));
+        h.run_steps(2);
+    }
+
+    #[test]
+    fn drawn_shape_is_saved_and_reaches_the_lasers() {
+        let mut h = harness();
+        click(&mut h, "Scharf schalten");
+        click(&mut h, "+ Form zeichnen");
+        draw_circle(&mut h, 120.0);
+        assert_eq!(lit(&mut h), [false], "only when asked for");
+        click(&mut h, "Beim Zeichnen auf den Lasern zeigen");
+        assert_eq!(lit(&mut h), [true]);
+
+        // A second stroke, taken back with the keyboard; the first one stays.
+        draw_circle(&mut h, 60.0);
+        h.key_press_modifiers(Modifiers::COMMAND, Key::Z);
+        h.run_steps(2);
+        click(&mut h, "Form speichern");
+        assert_eq!(lit(&mut h), [false], "drawing is over");
+
+        let shapes = &h.state().session.project().shapes;
+        let shape = shapes.values().find(|s| s.name == "Zeichnung 1").unwrap();
+        assert_eq!(shape.paths.len(), 1);
+        assert!(matches!(
+            shape.paths[0].geometry,
+            core_model::Geometry::Polygon { .. }
+        ));
+        click(&mut h, "Zeichnung 1");
+        assert_eq!(lit(&mut h), [true]);
+    }
+
     #[test]
     fn tiles_fill_the_space() {
         assert_eq!(tile_layout(Vec2::new(800.0, 400.0), 2).1, 2);
@@ -604,17 +776,16 @@ mod tests {
     #[ignore = "needs a graphics driver"]
     fn screenshot() {
         let path = std::env::var("OPENLASER_SCREENSHOT").expect("OPENLASER_SCREENSHOT is set");
+        let dir = tempfile::tempdir().unwrap();
+        let app = App::new(Session::open(&dir.path().join("library.sqlite")));
         let mut h = Harness::builder()
             .with_size(Vec2::new(1280.0, 800.0))
             .wgpu()
-            .build_ui_state(
-                |ui, app: &mut App| app.show(ui),
-                App::new(Session::unsaved("Test.")),
-            );
+            .build_ui_state(|ui, app: &mut App| app.show(ui), app);
         click(&mut h, "+ Neues Interface");
+        let second = h.state().interfaces()[1].0;
         let session = &mut h.state_mut().session;
-        let ids: Vec<_> = session.project().interfaces.keys().copied().collect();
-        let mut config = session.interface(ids[1]).unwrap().clone();
+        let mut config = session.interface(second).unwrap().clone();
         config.sync_offset_ms = 120.0;
         config.safety.zones.push(SafetyZone {
             name: "Publikum".into(),
@@ -626,6 +797,10 @@ mod tests {
         for label in ["Tunnel", "Quadrat", "Drehen", "Scharf schalten"] {
             click(&mut h, label);
         }
+        click(&mut h, "+ Form zeichnen");
+        draw_circle(&mut h, 150.0);
+        draw_circle(&mut h, 60.0);
+        click(&mut h, "Beim Zeichnen auf den Lasern zeigen");
         // Previews only keep a few frames, so they have to be read all the time.
         for _ in 0..40 {
             sleep(Duration::from_millis(16));

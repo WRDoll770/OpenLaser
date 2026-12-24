@@ -1,6 +1,6 @@
 //! Draws what an interface really sends to its laser.
 
-use core_model::{Point, SafetyZone};
+use core_model::{Color, Geometry, Point, SafetyZone, VectorPath};
 use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind};
 use laser_engine::LaserPoint;
 
@@ -38,9 +38,7 @@ pub fn draw(
         if !color.is_lit() {
             continue;
         }
-        // Dim light stays visible on a monitor.
-        let channel = |v: f32| (v.sqrt() * 255.0) as u8;
-        let color = Color32::from_rgb(channel(color.r), channel(color.g), channel(color.b));
+        let color = on_screen(color);
         let (from, to) = (place(pair[0].pos), place(pair[1].pos));
         if from == to {
             painter.circle_filled(to, 2.5, color);
@@ -64,4 +62,35 @@ pub fn draw(
         Stroke::new(1.0, Color32::from_gray(70))
     };
     painter.rect_stroke(rect, 4.0, border, StrokeKind::Inside);
+}
+
+/// Dim light stays visible on a monitor.
+fn on_screen(color: Color) -> Color32 {
+    let channel = |v: f32| (v.sqrt() * 255.0) as u8;
+    Color32::from_rgb(channel(color.r), channel(color.g), channel(color.b))
+}
+
+/// Draws a path as stored, without going through the laser engine. Covers what
+/// hand drawing produces.
+pub fn draw_path(painter: &Painter, path: &VectorPath, place: impl Fn(&Point) -> Pos2) {
+    let color = on_screen(path.color);
+    let stroke = Stroke::new(2.0, color);
+    match &path.geometry {
+        Geometry::Polyline { points } => {
+            painter.line(points.iter().map(place).collect(), stroke);
+        }
+        Geometry::Polygon { points } => {
+            painter.add(Shape::closed_line(
+                points.iter().map(place).collect(),
+                stroke,
+            ));
+        }
+        Geometry::BeamFan { from, .. } => {
+            painter.circle_filled(place(from), 4.0, color);
+        }
+        Geometry::Circle { center, radius } => {
+            let edge = place(&Point::new(center.x + radius, center.y));
+            painter.circle_stroke(place(center), place(center).distance(edge), stroke);
+        }
+    }
 }

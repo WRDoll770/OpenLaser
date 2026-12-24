@@ -94,6 +94,7 @@ Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewert
 ## Datenmodell
 
 - **`Shape`:** Vektoren im Bereich -1 bis 1, bei jeder Quelle gleich geprüft.
+- **Gezeichnete Striche:** `StrokeSmoothing` entfernt Zittern, erhält Ecken, rundet Kurven und schließt fast geschlossene Linien. Ein Klick wird ein einzelner Strahl.
 - **`Song`:** `analysis` und `stems` sind zwei getrennte Zustände. **(geändert)** Keiner davon sperrt die Wiedergabe: Ohne Analyse ist der Song reiner Player, Cues brauchen eine Tempo-Map.
 - **`TempoMap`:** Warp-Marker (Beat und Zeit) plus Taktwechsel. Ein Beat ist immer eine Viertelnote.
 - **Mix (Phase 3):** wird als `Song` mit eigener `SongId` gespeichert, dazu die Herkunft: enthaltene Songs, Beat-Offsets und Übergänge. Dadurch gelten Laden, Preload und Cues ohne Sonderfälle. Übernommene Cues merken sich ihre Original-`CueId`, damit Änderungen gezielt in ausgewählte Mixes übertragen werden können.

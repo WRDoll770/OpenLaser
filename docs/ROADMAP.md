@@ -10,7 +10,7 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 - [x] App-Fenster mit Vorschau, Interface-Einstellungen, Scharf und Blackout
 - [x] Reihenfolge der Pfade
 - [x] Farbverzögerung
-- [ ] Freihand-Zeichnen mit Glättung
+- [x] Freihand-Zeichnen mit Glättung
 
 **Fertig, wenn** man in der App eine Form zeichnet, speichert und auf zwei simulierten Interfaces sieht.
 

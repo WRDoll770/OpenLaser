@@ -11,6 +11,9 @@ use core_model::{
 use laser_engine::{DriverRegistry, EngineError, LIVE_SLOTS, LaserEngine};
 use storage::{Autosave, StorageError, Store};
 
+/// Slot of the shape that is being drawn; the others are for the library.
+const DRAWING_SLOT: usize = LIVE_SLOTS - 1;
+
 /// Quick effects for all live shapes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct LiveLook {
@@ -62,7 +65,9 @@ pub struct Session {
     running: BTreeMap<InterfaceId, InterfaceConfig>,
     /// Interface being edited. Already active on the laser, but not yet an undo step.
     draft: Option<InterfaceConfig>,
-    live: [Option<ShapeId>; LIVE_SLOTS],
+    live: [Option<ShapeId>; DRAWING_SLOT],
+    /// Unfinished drawing that is already shown on the lasers.
+    drawing: Option<Shape>,
     look: LiveLook,
     /// Last problem, for display.
     pub error: Option<String>,
@@ -103,7 +108,8 @@ impl Session {
             drivers: DriverRegistry::with_builtin(),
             running: BTreeMap::new(),
             draft: None,
-            live: [None; LIVE_SLOTS],
+            live: [None; DRAWING_SLOT],
+            drawing: None,
             look: LiveLook {
                 bpm: 120.0,
                 rotate: false,
@@ -226,7 +232,7 @@ impl Session {
             self.show_live(slot);
         } else {
             self.error = Some(format!(
-                "Mehr als {LIVE_SLOTS} Formen gleichzeitig gehen nicht."
+                "Mehr als {DRAWING_SLOT} Formen gleichzeitig gehen nicht."
             ));
         }
     }
@@ -246,10 +252,38 @@ impl Session {
         } != look;
         self.look = look;
         if effects_changed {
-            for slot in 0..LIVE_SLOTS {
+            for slot in 0..DRAWING_SLOT {
                 self.show_live(slot);
             }
+            if let Some(shape) = self.drawing.take() {
+                self.show_drawing(Some(shape));
+            }
         }
+    }
+
+    /// Shows an unfinished drawing on the lasers, or takes it off again.
+    pub fn show_drawing(&mut self, shape: Option<Shape>) {
+        let result = match &shape {
+            Some(shape) => self.engine.live_on(
+                DRAWING_SLOT,
+                shape.clone(),
+                self.look.effects(),
+                &Targets::All,
+            ),
+            None if self.drawing.is_some() => self.engine.live_off(DRAWING_SLOT),
+            None => Ok(()),
+        };
+        self.drawing = shape;
+        self.report(result);
+    }
+
+    /// A name that no shape has yet.
+    pub fn free_shape_name(&self) -> String {
+        let taken = |name: &str| self.project().shapes.values().any(|s| s.name == name);
+        (1..)
+            .map(|n| format!("Zeichnung {n}"))
+            .find(|name| !taken(name))
+            .expect("an unused number always exists")
     }
 
     fn show_live(&mut self, slot: usize) {
@@ -295,7 +329,7 @@ impl Session {
             }
             self.report(result);
         }
-        for slot in 0..LIVE_SLOTS {
+        for slot in 0..DRAWING_SLOT {
             if self.live[slot].is_some_and(|id| !self.project().shapes.contains_key(&id)) {
                 self.live[slot] = None;
                 let result = self.engine.live_off(slot);
