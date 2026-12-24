@@ -9,9 +9,11 @@ use eframe::egui::{
     Sense, Slider, Ui, Vec2,
 };
 
+use storage::BACKUP_EXTENSION;
+
 use crate::cues::CueEditor;
 use crate::drawing::Drawing;
-use crate::file_dialog::FileDialog;
+use crate::file_dialog::{FileDialog, Question};
 use crate::midi::MidiWindow;
 use crate::mixes::MixWindow;
 use crate::preview;
@@ -26,6 +28,7 @@ pub struct App {
     pub(crate) files: FileDialog,
     /// Asks where to put this song.
     pub(crate) export: (FileDialog, Option<SongId>),
+    pub(crate) backup: (FileDialog, Question),
     /// Position while the slider is being dragged.
     pub(crate) seeking: Option<f64>,
     pub(crate) volume: f32,
@@ -44,6 +47,7 @@ impl App {
             session,
             files: FileDialog::default(),
             export: Default::default(),
+            backup: (FileDialog::default(), Question::SaveBackup),
             seeking: None,
             volume: 1.0,
             selected,
@@ -186,6 +190,7 @@ impl App {
                 self.session.redo();
             }
             self.midi_button(ui);
+            self.library_menu(ui);
             if let Some(error) = self.session.error.clone() {
                 ui.separator();
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -195,6 +200,28 @@ impl App {
             }
         });
         ui.add_space(4.0);
+    }
+
+    fn library_menu(&mut self, ui: &mut Ui) {
+        if self.session.is_saving_backup() || self.backup.0.is_open() {
+            ui.weak("Backup läuft");
+            return;
+        }
+        ui.menu_button("Library", |ui| {
+            let hint = "Alle Songs mit Audio, Mixe, Formen, Interfaces und MIDI-Noten";
+            let save = ui.button("Backup sichern").on_hover_text(hint);
+            if save.clicked() {
+                self.backup.1 = Question::SaveBackup;
+                let name = format!("OpenLaser.{BACKUP_EXTENSION}");
+                self.backup.0.save(Question::SaveBackup, &name);
+            }
+            let hint = "Ersetzt den ganzen Inhalt und schaltet die Laser dunkel. „Rückgängig“ holt den alten Stand zurück.";
+            let open = ui.button("Backup einspielen").on_hover_text(hint);
+            if open.clicked() {
+                self.backup.1 = Question::OpenBackup;
+                self.backup.0.open(Question::OpenBackup);
+            }
+        });
     }
 
     fn shapes(&mut self, ui: &mut Ui) {

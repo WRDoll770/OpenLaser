@@ -533,6 +533,28 @@ mod tests {
     }
 
     #[test]
+    fn backup_brings_everything_back() {
+        let (mut h, _dir) = with_song();
+        let dir = tempfile::tempdir().unwrap();
+        let before = h.state().session.project().clone();
+        h.state_mut().session.save_backup(dir.path().join("alles"));
+        wait(&mut h, |app| !app.session.is_saving_backup());
+        assert_eq!(h.state().session.error, None);
+
+        h.state_mut().session = Session::open(&dir.path().join("neu/library.sqlite"));
+        let other = h.state().session.project().clone();
+        click(&mut h, "Scharf schalten");
+        let file = dir.path().join("alles.olbackup");
+        h.state_mut().session.restore_backup(file);
+        wait(&mut h, |app| !app.session.is_saving_backup());
+        assert_eq!(h.state().session.error, None);
+        assert_eq!(h.state().session.project(), &before);
+        assert!(!h.state().session.control().rig.engine.is_armed());
+        click(&mut h, "Rückgängig");
+        assert_eq!(h.state().session.project(), &other);
+    }
+
+    #[test]
     fn overlapping_cues_are_drawn_below_each_other() {
         let cue = |start, length| LaserCue::new(ShapeId::new(), start, length);
         let cues = [cue(0.0, 4.0), cue(2.0, 4.0), cue(4.0, 1.0), cue(6.0, 1.0)];

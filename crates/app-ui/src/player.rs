@@ -6,6 +6,7 @@ use eframe::egui::{Align, Button, Layout, RichText, Slider, Ui, Vec2};
 
 use storage::{PACKAGE_EXTENSION, file_name};
 
+use crate::file_dialog::Question;
 use crate::ui::App;
 
 impl App {
@@ -25,6 +26,12 @@ impl App {
         self.session.import(files);
         if let (Some(file), Some(song)) = (self.export.0.take().pop(), self.export.1) {
             self.session.export(song, file);
+        }
+        if let Some(file) = self.backup.0.take().pop() {
+            match self.backup.1 {
+                Question::OpenBackup => self.session.restore_backup(file),
+                _ => self.session.save_backup(file),
+            }
         }
     }
 
@@ -93,7 +100,7 @@ impl App {
         if let Some((id, title)) = export {
             let name = format!("{}.{}", file_name(&title), PACKAGE_EXTENSION);
             self.export.1 = Some(id);
-            self.export.0.save(&name);
+            self.export.0.save(Question::ExportSong, &name);
         }
         if self.session.exporting() > 0 {
             ui.weak("Song wird exportiert");
@@ -120,7 +127,7 @@ impl App {
             .on_hover_text("Oder Dateien ins Fenster ziehen")
             .clicked()
         {
-            self.files.open();
+            self.files.open(Question::ImportSongs);
         }
     }
 

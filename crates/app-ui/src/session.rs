@@ -16,7 +16,8 @@ use core_model::{
 use laser_engine::{DriverRegistry, EngineError};
 use show_control::Trigger;
 use storage::{
-    Autosave, PACKAGE_EXTENSION, PackageError, SongPackage, StorageError, Store, file_name,
+    Autosave, BACKUP_EXTENSION, PACKAGE_EXTENSION, PackageError, SongPackage, StorageError, Store,
+    file_name, read_backup, write_backup,
 };
 
 use crate::analysis::{Analyzer, Job, Loudness};
@@ -122,6 +123,7 @@ pub struct Session {
     exports: (Sender<Exported>, Receiver<Exported>),
     exporting: usize,
     mix: Option<MixJob>,
+    backup: Option<Receiver<Result<Backup, PackageError>>>,
     analyzer: Analyzer,
     analyzing: BTreeSet<SongId>,
     /// Songs read since the program was started.
@@ -155,6 +157,12 @@ impl Drop for MixJob {
     fn drop(&mut self) {
         self.cancel.store(true, Relaxed);
     }
+}
+
+enum Backup {
+    /// With the titles of the songs whose audio is missing.
+    Saved(Vec<String>),
+    Read(Box<Project>),
 }
 
 enum Found {
@@ -229,6 +237,7 @@ impl Session {
             exports: channel(),
             exporting: 0,
             mix: None,
+            backup: None,
             analyzer: Analyzer::new(),
             analyzing: BTreeSet::new(),
             loudness: BTreeMap::new(),
@@ -297,15 +306,8 @@ impl Session {
 
     /// Writes a song with its audio and cues into one file, in the background.
     pub fn export(&mut self, song: SongId, mut file: PathBuf) {
-        let extension = file.extension().unwrap_or_default();
-        if !extension.eq_ignore_ascii_case(PACKAGE_EXTENSION) {
-            // Without it nobody could import the file again.
-            file.as_mut_os_string()
-                .push(format!(".{PACKAGE_EXTENSION}"));
-            if file.exists() {
-                self.error = Some(format!("{} gibt es schon.", file.display()));
-                return;
-            }
+        if !self.complete_name(&mut file, PACKAGE_EXTENSION) {
+            return;
         }
         let Some(package) = SongPackage::new(self.project(), song) else {
             return;
@@ -317,6 +319,76 @@ impl Session {
             // The program may be closed already.
             let _ = results.send((package.song.title, result));
         });
+    }
+
+    /// Without its extension nobody could open the file again. `false` if the
+    /// complete name is taken, about which the dialog did not ask.
+    fn complete_name(&mut self, file: &mut PathBuf, wanted: &str) -> bool {
+        let extension = file.extension().unwrap_or_default();
+        if extension.eq_ignore_ascii_case(wanted) {
+            return true;
+        }
+        file.as_mut_os_string().push(format!(".{wanted}"));
+        if file.exists() {
+            self.error = Some(format!("{} gibt es schon.", file.display()));
+            return false;
+        }
+        true
+    }
+
+    /// Writes the whole library into one file, in the background.
+    pub fn save_backup(&mut self, mut file: PathBuf) {
+        if !self.complete_name(&mut file, BACKUP_EXTENSION) {
+            return;
+        }
+        let (sender, result) = channel();
+        self.backup = Some(result);
+        let project = self.project().clone();
+        std::thread::spawn(move || {
+            let result = write_backup(project, &file);
+            // The program may be closed already.
+            let _ = sender.send(result.map(Backup::Saved));
+        });
+    }
+
+    /// Replaces everything by a backup, once it has been read completely.
+    pub fn restore_backup(&mut self, file: PathBuf) {
+        let Some(dir) = self.audio_dir.clone() else {
+            self.error = Some("Ohne Library lässt sich kein Backup einspielen.".into());
+            return;
+        };
+        let (sender, result) = channel();
+        self.backup = Some(result);
+        std::thread::spawn(move || {
+            let result = read_backup(&file, &dir).map(|p| Backup::Read(Box::new(p)));
+            let _ = sender.send(result);
+        });
+    }
+
+    pub fn is_saving_backup(&self) -> bool {
+        self.backup.is_some()
+    }
+
+    fn poll_backup(&mut self) {
+        let Some(result) = self.backup.as_ref().and_then(|b| b.try_recv().ok()) else {
+            return;
+        };
+        self.backup = None;
+        match result {
+            Ok(Backup::Saved(missing)) if missing.is_empty() => {}
+            Ok(Backup::Saved(missing)) => {
+                let titles = missing.join(", ");
+                let text =
+                    format!("Backup gesichert, aber ohne die fehlenden Audiodateien: {titles}");
+                self.error = Some(text);
+            }
+            Ok(Backup::Read(project)) => {
+                // Nobody has seen yet what the backup would show.
+                self.control().rig.engine.blackout();
+                self.execute(self.project().replaced_by(*project));
+            }
+            Err(error) => self.error = Some(format!("Backup: {error}")),
+        }
     }
 
     /// Number of songs still being exported.
@@ -465,6 +537,7 @@ impl Session {
             }
         }
         self.poll_mix();
+        self.poll_backup();
         self.poll_analysis();
         let mut control = self.control.lock();
         control.rig.poll();

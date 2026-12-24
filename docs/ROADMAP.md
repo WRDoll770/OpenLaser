@@ -31,7 +31,7 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 - [ ] Stem-Spuren mit Mute, Solo, Lautstärke, Filter und Automation
 - [x] Mixes als neue Songs, vorgerendert
 - [x] Cue-Vererbung vom Song in ausgewählte Mixes
-- [ ] Backup der ganzen Library
+- [x] Backup der ganzen Library
 
 ## Phase 4: Übergänge, Timecode und MCP
 

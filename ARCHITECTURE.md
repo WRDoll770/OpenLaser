@@ -122,6 +122,8 @@ Eine beschädigte, fremde oder zu neue Datei wird nicht angefasst: Das Programm 
 
 Der Export eines Songs (`.olsong`) ist ein ZIP mit demselben JSON, den benutzten Formen und der unveränderten Audiodatei. Beim Import entsteht immer ein neuer Song. Gleiche Formen werden wiederverwendet, inzwischen geänderte bringt der Song als eigene mit. Laser werden über ihre ID und sonst über ihren Namen zugeordnet. Das Audio landet im Ordner `Songs` neben der Library.
 
+Das Backup (`.olbackup`) enthält ebenso die ganze Library. Einspielen ersetzt alles in einem Undo-Schritt und schaltet die Laser vorher dunkel.
+
 ## Automatische Show **(neu)**
 
 MIDI-Noten lösen `ShowAction` aus: `Load`, `Preload`, `Play`, `Pause`, `TogglePlay`, `ReturnToStart`, `HoldShape`, `Blackout`.

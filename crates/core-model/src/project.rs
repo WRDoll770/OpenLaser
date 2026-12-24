@@ -202,6 +202,37 @@ impl Project {
         })
     }
 
+    /// Everything in it, in an order in which it can be added.
+    pub fn into_commands(self) -> Vec<Command> {
+        let shapes = self.shapes.into_values().map(Command::PutShape);
+        let songs = self.songs.into_values();
+        let songs = songs.map(|s| Command::PutSong(Box::new(s)));
+        let interfaces = self.interfaces.into_values().map(Command::PutInterface);
+        let bindings = self.midi_bindings.into_iter().map(Command::PutMidiBinding);
+        shapes
+            .chain(songs)
+            .chain(interfaces)
+            .chain(bindings)
+            .collect()
+    }
+
+    /// Exchanges the whole content, as a single undo step.
+    pub fn replaced_by(&self, new: Project) -> Command {
+        let bindings = self.midi_bindings.iter();
+        let mut commands: Vec<_> = bindings
+            .map(|b| Command::RemoveMidiBinding {
+                channel: b.channel,
+                note: b.note,
+            })
+            .collect();
+        commands.extend(self.songs.keys().map(|id| Command::RemoveSong(*id)));
+        commands.extend(self.shapes.keys().map(|id| Command::RemoveShape(*id)));
+        let interfaces = self.interfaces.keys();
+        commands.extend(interfaces.map(|id| Command::RemoveInterface(*id)));
+        commands.extend(new.into_commands());
+        Command::Batch(commands)
+    }
+
     fn require_shape(&self, id: ShapeId) -> Result<(), ModelError> {
         if self.shapes.contains_key(&id) {
             Ok(())
@@ -448,5 +479,17 @@ mod tests {
         assert_eq!(h.project().songs[&id].tempo_map, own);
         assert!(h.undo());
         assert_eq!(h.project().songs[&id].tempo_map, Some(found));
+    }
+
+    #[test]
+    fn whole_project_is_replaced_in_one_undo_step() {
+        let (mut h, ..) = sample();
+        let (other, ..) = sample();
+        let before = h.project().clone();
+        let new = other.project().clone();
+        h.execute(before.replaced_by(new.clone())).unwrap();
+        assert_eq!(h.project(), &new);
+        assert!(h.undo());
+        assert_eq!(h.project(), &before);
     }
 }
