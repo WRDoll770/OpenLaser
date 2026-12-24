@@ -172,7 +172,8 @@ impl Worker {
         if self.device.send(&frame).is_err() {
             return self.connection_lost(now_s);
         }
-        self.preview.publish(&frame);
+        self.preview
+            .publish(&frame, self.config.scanner.color_delay_points());
         self.counters.frames.fetch_add(1, Relaxed);
         self.stream_s = Some(end_s);
         (end_s - now_s - BUFFER_S).max(0.0)

@@ -1,7 +1,8 @@
 use std::time::Duration;
 
 use core_model::{
-    Command, InterfaceConfig, InterfaceId, MAX_SYNC_OFFSET_MS, Point, SafetyZone, StrokeSmoothing,
+    Command, InterfaceConfig, InterfaceId, MAX_SYNC_OFFSET_MS, Point, SafetyZone, ScannerProfile,
+    StrokeSmoothing,
 };
 use eframe::egui::{
     self, Button, Color32, ComboBox, DragValue, Event, Key, Modifiers, Panel, RichText, ScrollArea,
@@ -458,6 +459,19 @@ impl App {
             correction.rotation_turns = degrees / 360.0;
         }
         ui.weak("Negative Breite oder Höhe spiegelt das Bild.");
+
+        ui.add_space(8.0);
+        ui.strong("Scanner");
+        ui.add(
+            Slider::new(
+                &mut config.scanner.color_delay_us,
+                0.0..=ScannerProfile::MAX_COLOR_DELAY_US,
+            )
+            .step_by(10.0)
+            .suffix(" µs")
+            .text("Farbverzögerung"),
+        );
+        ui.weak("Höher stellen, wenn Linien zu früh beginnen und Enden fehlen.");
 
         ui.add_space(8.0);
         ui.strong("Sicherheit");

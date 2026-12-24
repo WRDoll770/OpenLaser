@@ -1,6 +1,7 @@
+use core_model::Point;
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::frame::{LaserPoint, MAX_FRAME_POINTS};
+use crate::frame::{DelayLine, LaserPoint, MAX_FRAME_POINTS};
 use crate::safety::SafeFrame;
 
 const BUFFERS: usize = 4;
@@ -18,7 +19,11 @@ pub(crate) fn channel() -> (PreviewWriter, PreviewReader) {
             .expect("ring holds all buffers");
     }
     (
-        PreviewWriter { filled, empty },
+        PreviewWriter {
+            filled,
+            empty,
+            positions: DelayLine::new(Point::default()),
+        },
         PreviewReader {
             incoming,
             returned,
@@ -30,13 +35,27 @@ pub(crate) fn channel() -> (PreviewWriter, PreviewReader) {
 pub(crate) struct PreviewWriter {
     filled: Producer<Vec<LaserPoint>>,
     empty: Consumer<Vec<LaserPoint>>,
+    positions: DelayLine<Point>,
 }
 
 impl PreviewWriter {
-    pub fn publish(&mut self, frame: &SafeFrame<'_>) {
-        if let Ok(mut buffer) = self.empty.pop() {
+    /// Shows colours where they really appear: `color_delay` points behind the
+    /// commanded position.
+    pub fn publish(&mut self, frame: &SafeFrame<'_>, color_delay: usize) {
+        let mut buffer = self.empty.pop().ok();
+        if let Some(buffer) = &mut buffer {
             buffer.clear();
-            buffer.extend_from_slice(frame.points());
+        }
+        for p in frame.points() {
+            let pos = self.positions.push(p.pos, color_delay);
+            if let Some(buffer) = &mut buffer {
+                buffer.push(LaserPoint {
+                    pos,
+                    color: p.color,
+                });
+            }
+        }
+        if let Some(buffer) = buffer {
             let _ = self.filled.push(buffer);
         }
     }
