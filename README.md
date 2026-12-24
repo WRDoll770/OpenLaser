@@ -2,7 +2,7 @@
 
 Lasershow-Steuerung, DJ-Mix und Timecode-Player in Rust für macOS, Windows und Linux.
 
-**Stand:** Im Programmfenster lassen sich Formen zeichnen und live auf mehreren simulierten Lasern zeigen. Songs lassen sich importieren, vorladen und abspielen. Alles wird automatisch gespeichert. Die Timeline für Cues, MIDI und Treiber für echte Hardware fehlen noch, siehe [Roadmap](docs/ROADMAP.md).
+**Stand:** Im Programmfenster lassen sich Formen zeichnen und live auf mehreren simulierten Lasern zeigen. Songs lassen sich importieren, vorladen und abspielen. Alles wird automatisch gespeichert. MIDI-Noten steuern Songs und Formen. Die Timeline für Cues, MIDI-Timecode und Treiber für echte Hardware fehlen noch, siehe [Roadmap](docs/ROADMAP.md).
 
 Mit installiertem [Rust](https://rustup.rs) startet das Programm so:
 

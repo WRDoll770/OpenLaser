@@ -18,6 +18,7 @@ core-model = { version = "0.1.0", path = "../core-model" }
 directories = "6.0.0"
 eframe = "0.38.1"
 laser-engine = { version = "0.1.0", path = "../laser-engine" }
+midi-sync = { version = "0.1.0", path = "../midi-sync" }
 show-control = { version = "0.1.0", path = "../show-control" }
 storage = { version = "0.1.0", path = "../storage" }
 

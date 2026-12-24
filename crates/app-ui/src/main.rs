@@ -2,6 +2,7 @@
 
 mod drawing;
 mod file_dialog;
+mod midi;
 mod player;
 mod preview;
 mod session;

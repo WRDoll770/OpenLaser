@@ -163,13 +163,14 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use audio_engine::{AudioPlayer, ManualOutput};
-    use core_model::{CueId, LaserCue, Song, SongId, Targets, TempoMap};
+    use core_model::{CueId, LaserCue, MidiBinding, Song, SongId, Targets, TempoMap};
     use egui_kittest::{Harness, kittest::Queryable};
 
+    use midi_sync::{Event, Message};
     use show_control::Trigger;
 
     use super::*;
-    use crate::stage::ShowThread;
+    use crate::stage::{SharedControl, ShowThread, handle_midi};
     use crate::ui::tests::{click, harness, lit};
 
     /// Steps the window until something has happened in the background.
@@ -287,6 +288,47 @@ mod tests {
             let sound = output.render(48_000 * 3, 0.0);
             assert!(sound.iter().any(|f| f[0] > 0.5));
             wait(&mut h, |app| state(app) == DeckState::Finished);
+        }
+        assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn midi_notes_alone_run_the_show() {
+        let (mut h, mut output, song) = with_song();
+        let actions = [
+            ShowAction::Load { song },
+            ShowAction::Preload { song },
+            ShowAction::Play,
+        ];
+        for (note, action) in (1..).zip(actions) {
+            let binding = MidiBinding {
+                channel: 0,
+                note,
+                action,
+            };
+            let session = &mut h.state_mut().session;
+            session.execute(Command::PutMidiBinding(binding));
+        }
+        let mut control = h.state().session.shared_control();
+        let play = |control: &mut SharedControl, note| {
+            for bytes in [[0x90, note, 100], [0x80, note, 0]] {
+                let message = Message::parse(&bytes).unwrap();
+                handle_midi(&mut control.lock(), Event::Message(message));
+            }
+        };
+        let (load, preload, start) = (1, 2, 3);
+        for _ in 0..3 {
+            play(&mut control, load);
+            play(&mut control, start);
+            wait(&mut h, |app| state(app) == DeckState::Playing);
+            output.render(48_000, 0.0);
+            play(&mut control, preload);
+            output.render(48_000 * 2, 1.0);
+            wait(&mut h, |app| {
+                let status = app.player_status();
+                let ready = status.preload == PreloadState::Ready(song);
+                ready && status.state == DeckState::Finished
+            });
         }
         assert_eq!(h.state().session.error, None);
     }

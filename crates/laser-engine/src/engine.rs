@@ -310,8 +310,9 @@ impl LaserEngine {
         self.outputs.get(&id).map(|o| o.counters.snapshot())
     }
 
-    /// Newest frame sent to an interface, as it left the safety guard. Empty if
-    /// nothing has been sent yet.
+    /// Newest frame of an interface, as it left the safety guard. During a
+    /// blackout this is what would come out if armed, while the laser itself gets
+    /// darkness. Empty if nothing has been sent yet.
     pub fn preview(&mut self, id: InterfaceId) -> &[LaserPoint] {
         self.outputs
             .get_mut(&id)
