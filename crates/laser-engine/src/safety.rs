@@ -1,6 +1,6 @@
 use core_model::{Color, InterfaceConfig, Point, SafetyZone};
 
-use crate::frame::{LaserPoint, MAX_FRAME_POINTS};
+use crate::frame::{DelayLine, LaserPoint, MAX_FRAME_POINTS};
 
 /// Points that have passed the safety guard. Cannot be built anywhere else.
 #[derive(Debug, Clone, Copy)]
@@ -39,6 +39,8 @@ pub(crate) struct SafetyGuard {
     exposure: Vec<f32>,
     /// Allowed brightness factor per cell.
     allowance: Vec<f32>,
+    /// Checked colours still waiting for the mirrors.
+    pending: DelayLine<Color>,
     last: Point,
 }
 
@@ -48,6 +50,7 @@ impl SafetyGuard {
             points: Vec::with_capacity(MAX_FRAME_POINTS),
             exposure: vec![0.0; GRID * GRID],
             allowance: vec![1.0; GRID * GRID],
+            pending: DelayLine::new(Color::BLACK),
             last: Point::default(),
         }
     }
@@ -68,6 +71,10 @@ impl SafetyGuard {
     ) -> (SafeFrame<'a>, bool) {
         let fault = !self.is_drivable(raw, config);
         self.points.clear();
+        if fault || dark {
+            // Nothing held back may light up later.
+            self.pending = DelayLine::new(Color::BLACK);
+        }
         if fault {
             // Rest in the dark for as long as the frame would have lasted.
             let count = raw.len().clamp(1, MAX_FRAME_POINTS);
@@ -88,6 +95,7 @@ impl SafetyGuard {
                     self.limit_zone(zone);
                 }
                 self.limit_exposure(config.safety.max_spot_exposure);
+                self.delay_colors(config);
             }
             self.last = self.points[self.points.len() - 1].pos;
         }
@@ -114,6 +122,21 @@ impl SafetyGuard {
                     && [c.r, c.g, c.b].iter().all(|v| (0.0..=1.0).contains(v))
                     && step <= if c.is_lit() { lit_limit } else { any_limit }
             })
+    }
+
+    /// Until here every colour was judged at the place where it should appear,
+    /// which is where the mirrors are once they have caught up. Zones are applied
+    /// a second time at the commanded place, in case the delay is set wrong.
+    fn delay_colors(&mut self, config: &InterfaceConfig) {
+        let delay = config.scanner.color_delay_points();
+        for p in &mut self.points {
+            p.color = self.pending.push(p.color, delay);
+        }
+        if delay > 0 {
+            for zone in &config.safety.zones {
+                self.limit_zone(zone);
+            }
+        }
     }
 
     fn limit_master(&mut self, max: f32) {
@@ -326,6 +349,72 @@ mod tests {
         let mut guard = SafetyGuard::new();
         let (frame, _) = guard.check(&line(), &c, false, 0.0);
         assert!(frame.points().iter().all(|p| p.color.level() <= 0.2001));
+    }
+
+    #[test]
+    fn light_follows_the_mirrors_across_frames() {
+        let mut c = config();
+        c.scanner.color_delay_us = 200.0; // 6 points at 30 kpps
+        let mut guard = SafetyGuard::new();
+        let mut raw = line();
+        for p in &mut raw[..20] {
+            p.color = Color::BLACK;
+        }
+        let first_lit = |points: &[LaserPoint]| points.iter().position(|p| p.color.is_lit());
+        let (frame, _) = guard.check(&raw, &c, false, 0.0);
+        assert_eq!(first_lit(frame.points()), Some(26));
+
+        // The last six colours come with the next frame, and then it is dark.
+        let end = LaserPoint {
+            pos: raw[50].pos,
+            color: Color::BLACK,
+        };
+        let (frame, _) = guard.check(&[end; 20], &c, false, 0.0);
+        let lit: Vec<_> = frame.points().iter().map(|p| p.color.is_lit()).collect();
+        assert_eq!(lit.iter().filter(|l| **l).count(), 6);
+        assert!(lit[..6].iter().all(|l| *l));
+    }
+
+    #[test]
+    fn blackout_also_drops_delayed_light() {
+        let mut c = config();
+        c.scanner.color_delay_us = 500.0;
+        let mut guard = SafetyGuard::new();
+        guard.check(&line(), &c, false, 0.0);
+        let rest = [LaserPoint {
+            pos: Point::new(1.0, 0.0),
+            color: Color::BLACK,
+        }; 30];
+        for dark in [true, false] {
+            let (frame, fault) = guard.check(&rest, &c, dark, 0.0);
+            assert!(!fault);
+            assert!(frame.points().iter().all(|p| !p.color.is_lit()));
+        }
+    }
+
+    #[test]
+    fn delayed_light_stays_out_of_zones() {
+        let mut c = config();
+        c.scanner.color_delay_us = 200.0;
+        c.safety.zones.push(SafetyZone {
+            name: "right".into(),
+            outline: vec![
+                Point::new(0.5, -1.0),
+                Point::new(1.0, -1.0),
+                Point::new(1.0, 1.0),
+                Point::new(0.5, 1.0),
+            ],
+            max_intensity: 0.0,
+            margin: 0.0,
+        });
+        let mut guard = SafetyGuard::new();
+        let (frame, _) = guard.check(&line(), &c, false, 0.0);
+        let points = frame.points();
+        for (i, p) in points.iter().enumerate().filter(|(_, p)| p.color.is_lit()) {
+            assert!(p.pos.x < 0.5, "commanded place {:?}", p.pos);
+            assert!(points[i - 6].pos.x < 0.5, "real place");
+        }
+        assert!(points.iter().any(|p| p.color.is_lit()));
     }
 
     #[test]

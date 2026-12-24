@@ -124,6 +124,9 @@ pub struct ScannerProfile {
     pub corner_dwell: u16,
     /// Dark points to let the galvos settle before switching the light on.
     pub settle_points: u16,
+    /// How much later the light follows the mirrors, in microseconds. Makes up for
+    /// galvos lagging behind their commands while laser diodes react at once.
+    pub color_delay_us: f32,
     /// Points a single beam rests in place.
     pub beam_dwell: u16,
     /// Frames are padded with dark points so that they never repeat faster.
@@ -142,6 +145,7 @@ impl Default for ScannerProfile {
             blank_step: 0.06,
             corner_dwell: 8,
             settle_points: 6,
+            color_delay_us: 0.0,
             beam_dwell: 10,
             max_fps: 100,
             min_fps: 30,
@@ -150,6 +154,13 @@ impl Default for ScannerProfile {
 }
 
 impl ScannerProfile {
+    pub const MAX_COLOR_DELAY_US: f32 = 500.0;
+
+    /// [`Self::color_delay_us`] in points.
+    pub fn color_delay_points(&self) -> usize {
+        (self.color_delay_us * self.points_per_second as f32 / 1e6).round() as usize
+    }
+
     pub fn validate(&self) -> Result<(), ModelError> {
         let check = |ok, why| ensure(ok, "scanner profile", why);
         check(
@@ -168,6 +179,10 @@ impl ScannerProfile {
         check(
             self.corner_dwell <= 100 && self.settle_points <= 100,
             "more than 100 dwell points",
+        )?;
+        check(
+            (0.0..=Self::MAX_COLOR_DELAY_US).contains(&self.color_delay_us),
+            "colour delay outside 0..500 microseconds",
         )?;
         check(
             (1..=100).contains(&self.beam_dwell),

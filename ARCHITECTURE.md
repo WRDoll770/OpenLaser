@@ -67,6 +67,7 @@ Szene → Effekte → Geometrie-Korrektur → PointOptimizer → SafetyGuard →
   - Ungültige Zahlen oder zu große Sprünge: Das ganze Bild wird dunkel.
   - Zonen begrenzen die Helligkeit, auch für Linien, die eine Zone nur zwischen zwei Punkten kreuzen.
   - Kein Fleck bekommt mehr als `max_spot_exposure` der Bilddauer an Licht. Das dimmt stehende Strahlen.
+- **Farbverzögerung:** Galvos sind träger als Laserdioden. Der Guard prüft jede Farbe dort, wo sie erscheinen soll, und verzögert sie erst danach. Zonen gelten zusätzlich am angesteuerten Ort, falls die Verzögerung falsch eingestellt ist.
 - **`SafeFrame`** kann nur der Guard erzeugen, und Treiber nehmen nichts anderes an.
 - **Start im Dunkeln:** Licht gibt es erst nach `arm()`. Pause schaltet die Song-Cues dunkel, damit kein Strahl stehen bleibt.
 
