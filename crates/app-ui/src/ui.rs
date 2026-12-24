@@ -667,6 +667,7 @@ fn tile_layout(space: Vec2, count: usize) -> (f32, usize) {
 #[cfg(test)]
 pub(crate) mod tests {
     use std::thread::sleep;
+    use std::time::Instant;
 
     use egui_kittest::{Harness, kittest::Queryable};
 
@@ -686,19 +687,32 @@ pub(crate) mod tests {
         h.run_steps(3);
     }
 
+    /// Which interfaces shine, once everything done so far has reached them.
     pub(crate) fn lit(h: &mut Harness<'_, App>) -> Vec<bool> {
-        sleep(Duration::from_millis(120));
         let session = &mut h.state_mut().session;
         let ids: Vec<_> = session.project().interfaces.keys().copied().collect();
-        ids.iter()
-            .map(|id| {
-                let mut control = session.control();
-                // Without this the preview would show what is not really there.
-                let armed = control.rig.engine.is_armed();
-                let points = control.rig.engine.preview(*id);
-                armed && points.iter().any(|p| p.color.is_lit())
-            })
-            .collect()
+        ids.iter().map(|id| is_lit(session, *id)).collect()
+    }
+
+    fn is_lit(session: &Session, id: InterfaceId) -> bool {
+        // Frames that nobody has fetched yet may be older than the last change.
+        const FRAMES: u64 = 6;
+        let start = Instant::now();
+        let mut first = None;
+        loop {
+            let mut control = session.control();
+            let engine = &mut control.rig.engine;
+            // Without this the preview would show what is not really there.
+            let armed = engine.is_armed();
+            let lit = engine.preview(id).iter().any(|p| p.color.is_lit());
+            let frames = engine.stats(id).unwrap().frames;
+            if frames >= *first.get_or_insert(frames) + FRAMES {
+                return armed && lit;
+            }
+            drop(control);
+            assert!(start.elapsed() < Duration::from_secs(20), "no frames");
+            sleep(Duration::from_millis(1));
+        }
     }
 
     #[test]
