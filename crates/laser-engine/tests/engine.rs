@@ -1,0 +1,81 @@
+//! Runs the engine with real threads and several interfaces.
+
+use std::thread::sleep;
+use std::time::Duration;
+
+use core_model::{
+    Color, DriverSettings, Effects, Geometry, InterfaceConfig, Point, Shape, Targets, VectorPath,
+};
+use laser_engine::{DriverRegistry, EngineError, LaserEngine, SimulatedDevice};
+
+fn beam_fan() -> Shape {
+    Shape::new(
+        "fan",
+        vec![VectorPath {
+            color: Color::new(0.0, 1.0, 0.0),
+            geometry: Geometry::BeamFan {
+                from: Point::new(-0.8, 0.2),
+                to: Point::new(0.8, 0.2),
+                count: 8,
+            },
+        }],
+    )
+}
+
+fn lit_frames(device: &SimulatedDevice) -> usize {
+    let lit = |f: &laser_engine::SimulatedFrame| f.points.iter().any(|p| p.color.is_lit());
+    device.frames().iter().filter(|f| lit(f)).count()
+}
+
+#[test]
+fn several_interfaces_run_independently_and_need_arming() {
+    let mut engine = LaserEngine::new();
+    let devices = [(); 3].map(|()| SimulatedDevice::default());
+    let configs = ["left", "middle", "right"].map(InterfaceConfig::new);
+    for (config, device) in configs.iter().zip(&devices) {
+        engine
+            .add_interface(config.clone(), Box::new(device.clone()))
+            .unwrap();
+    }
+    assert_eq!(
+        engine.add_interface(configs[0].clone(), Box::new(SimulatedDevice::default())),
+        Err(EngineError::AlreadyRunning)
+    );
+
+    let only_outer = Targets::Only(vec![configs[0].id, configs[2].id]);
+    engine
+        .live_on(0, beam_fan(), Effects::default(), &only_outer)
+        .unwrap();
+    sleep(Duration::from_millis(100));
+    assert!(
+        devices.iter().all(|d| lit_frames(d) == 0),
+        "dark until armed"
+    );
+
+    // The outage of one interface must not affect the others.
+    devices[2].set_offline(true);
+    engine.arm();
+    sleep(Duration::from_millis(200));
+    assert!(lit_frames(&devices[0]) > 5);
+    assert_eq!(lit_frames(&devices[1]), 0);
+    assert_eq!(lit_frames(&devices[2]), 0);
+    assert!(engine.stats(configs[0].id).unwrap().connected);
+    assert!(!engine.stats(configs[2].id).unwrap().connected);
+
+    engine.remove_interface(configs[0].id).unwrap();
+    assert!(devices[0].stop_count() >= 1, "removed interface goes dark");
+    assert!(engine.stats(configs[0].id).is_none());
+    assert!(engine.stats(configs[1].id).is_some());
+}
+
+#[test]
+fn drivers_are_chosen_per_interface() {
+    let registry = DriverRegistry::with_builtin();
+    assert_eq!(registry.ids().collect::<Vec<_>>(), ["simulated"]);
+    assert!(registry.open(&DriverSettings::default()).is_ok());
+    let unknown = DriverSettings {
+        id: "does-not-exist".into(),
+        ..DriverSettings::default()
+    };
+    assert!(registry.open(&unknown).is_err());
+}

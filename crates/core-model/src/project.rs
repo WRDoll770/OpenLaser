@@ -1,0 +1,413 @@
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    CueId, InterfaceConfig, InterfaceId, LaserCue, MidiBinding, ModelError, Shape, ShapeId, Song,
+    SongId, TempoMap,
+};
+
+/// The complete editable state. Changed only through [`History::execute`].
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Project {
+    pub shapes: BTreeMap<ShapeId, Shape>,
+    pub songs: BTreeMap<SongId, Song>,
+    pub interfaces: BTreeMap<InterfaceId, InterfaceConfig>,
+    pub midi_bindings: Vec<MidiBinding>,
+}
+
+/// Every edit, whether from the UI, MIDI learn or the MCP server.
+/// `Put…` creates or replaces.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "command", content = "args", rename_all = "snake_case")]
+pub enum Command {
+    PutShape(Shape),
+    RemoveShape(ShapeId),
+    PutSong(Box<Song>),
+    RemoveSong(SongId),
+    SetTempoMap {
+        song: SongId,
+        tempo_map: Option<TempoMap>,
+    },
+    PutCue {
+        song: SongId,
+        cue: LaserCue,
+    },
+    RemoveCue {
+        song: SongId,
+        cue: CueId,
+    },
+    PutInterface(InterfaceConfig),
+    RemoveInterface(InterfaceId),
+    PutMidiBinding(MidiBinding),
+    RemoveMidiBinding {
+        channel: u8,
+        note: u8,
+    },
+    /// All or nothing, and a single undo step.
+    Batch(Vec<Command>),
+}
+
+impl Project {
+    /// Applies `command` and returns the command that reverts it. On error the
+    /// project is unchanged.
+    fn apply(&mut self, command: Command) -> Result<Command, ModelError> {
+        Ok(match command {
+            Command::PutShape(shape) => {
+                shape.validate()?;
+                let id = shape.id;
+                match self.shapes.insert(id, shape) {
+                    Some(old) => Command::PutShape(old),
+                    None => Command::RemoveShape(id),
+                }
+            }
+            Command::RemoveShape(id) => {
+                let in_cue = self
+                    .songs
+                    .values()
+                    .any(|s| s.cues.iter().any(|c| c.shape == id));
+                if in_cue {
+                    return Err(in_use("shape", "a cue"));
+                }
+                if self.midi_bindings.iter().any(|b| b.uses_shape(id)) {
+                    return Err(in_use("shape", "a MIDI note"));
+                }
+                Command::PutShape(self.shapes.remove(&id).ok_or(missing("shape"))?)
+            }
+            Command::PutSong(song) => {
+                song.validate()?;
+                for cue in &song.cues {
+                    self.require_shape(cue.shape)?;
+                }
+                let id = song.id;
+                match self.songs.insert(id, *song) {
+                    Some(old) => Command::PutSong(Box::new(old)),
+                    None => Command::RemoveSong(id),
+                }
+            }
+            Command::RemoveSong(id) => {
+                if self.midi_bindings.iter().any(|b| b.uses_song(id)) {
+                    return Err(in_use("song", "a MIDI note"));
+                }
+                Command::PutSong(Box::new(self.songs.remove(&id).ok_or(missing("song"))?))
+            }
+            Command::SetTempoMap {
+                song: id,
+                tempo_map,
+            } => {
+                let song = self.songs.get_mut(&id).ok_or(missing("song"))?;
+                if tempo_map.is_none() && !song.cues.is_empty() {
+                    return Err(in_use("tempo map", "a cue"));
+                }
+                Command::SetTempoMap {
+                    song: id,
+                    tempo_map: std::mem::replace(&mut song.tempo_map, tempo_map),
+                }
+            }
+            Command::PutCue { song: id, cue } => {
+                cue.validate()?;
+                self.require_shape(cue.shape)?;
+                let song = self.songs.get_mut(&id).ok_or(missing("song"))?;
+                crate::ensure(song.tempo_map.is_some(), "cue", "song has no tempo map yet")?;
+                match song.cues.iter_mut().find(|c| c.id == cue.id) {
+                    Some(slot) => Command::PutCue {
+                        song: id,
+                        cue: std::mem::replace(slot, cue),
+                    },
+                    None => {
+                        let cue_id = cue.id;
+                        song.cues.push(cue);
+                        Command::RemoveCue {
+                            song: id,
+                            cue: cue_id,
+                        }
+                    }
+                }
+            }
+            Command::RemoveCue { song: id, cue } => {
+                let song = self.songs.get_mut(&id).ok_or(missing("song"))?;
+                let at = song
+                    .cues
+                    .iter()
+                    .position(|c| c.id == cue)
+                    .ok_or(missing("cue"))?;
+                Command::PutCue {
+                    song: id,
+                    cue: song.cues.remove(at),
+                }
+            }
+            Command::PutInterface(config) => {
+                config.validate()?;
+                let id = config.id;
+                match self.interfaces.insert(id, config) {
+                    Some(old) => Command::PutInterface(old),
+                    None => Command::RemoveInterface(id),
+                }
+            }
+            Command::RemoveInterface(id) => Command::PutInterface(
+                self.interfaces
+                    .remove(&id)
+                    .ok_or(missing("laser interface"))?,
+            ),
+            Command::PutMidiBinding(binding) => {
+                binding.validate()?;
+                match &binding.action {
+                    crate::ShowAction::Load { song } | crate::ShowAction::Preload { song } => {
+                        if !self.songs.contains_key(song) {
+                            return Err(missing("song"));
+                        }
+                    }
+                    crate::ShowAction::HoldShape { shape, .. } => self.require_shape(*shape)?,
+                    _ => {}
+                }
+                let (channel, note) = (binding.channel, binding.note);
+                match self
+                    .midi_bindings
+                    .iter_mut()
+                    .find(|b| (b.channel, b.note) == (channel, note))
+                {
+                    Some(slot) => Command::PutMidiBinding(std::mem::replace(slot, binding)),
+                    None => {
+                        self.midi_bindings.push(binding);
+                        Command::RemoveMidiBinding { channel, note }
+                    }
+                }
+            }
+            Command::RemoveMidiBinding { channel, note } => {
+                let at = self
+                    .midi_bindings
+                    .iter()
+                    .position(|b| (b.channel, b.note) == (channel, note))
+                    .ok_or(missing("MIDI binding"))?;
+                Command::PutMidiBinding(self.midi_bindings.remove(at))
+            }
+            Command::Batch(commands) => {
+                let mut undo = Vec::with_capacity(commands.len());
+                for command in commands {
+                    match self.apply(command) {
+                        Ok(inverse) => undo.push(inverse),
+                        Err(error) => {
+                            for inverse in undo.into_iter().rev() {
+                                self.apply(inverse)
+                                    .expect("inverse of an applied command always applies");
+                            }
+                            return Err(error);
+                        }
+                    }
+                }
+                undo.reverse();
+                Command::Batch(undo)
+            }
+        })
+    }
+
+    fn require_shape(&self, id: ShapeId) -> Result<(), ModelError> {
+        if self.shapes.contains_key(&id) {
+            Ok(())
+        } else {
+            Err(missing("shape"))
+        }
+    }
+}
+
+fn missing(what: &'static str) -> ModelError {
+    ModelError::NotFound(what)
+}
+
+fn in_use(what: &'static str, by: &'static str) -> ModelError {
+    ModelError::InUse { what, by }
+}
+
+/// Owns the project together with its undo and redo stacks.
+#[derive(Debug, Default)]
+pub struct History {
+    project: Project,
+    undo: Vec<Command>,
+    redo: Vec<Command>,
+}
+
+impl History {
+    pub fn new(project: Project) -> Self {
+        Self {
+            project,
+            ..Self::default()
+        }
+    }
+
+    pub fn project(&self) -> &Project {
+        &self.project
+    }
+
+    pub fn execute(&mut self, command: Command) -> Result<(), ModelError> {
+        let inverse = self.project.apply(command)?;
+        self.undo.push(inverse);
+        self.redo.clear();
+        Ok(())
+    }
+
+    /// Returns `false` when there is nothing to undo.
+    pub fn undo(&mut self) -> bool {
+        Self::shift(&mut self.project, &mut self.undo, &mut self.redo)
+    }
+
+    /// Returns `false` when there is nothing to redo.
+    pub fn redo(&mut self) -> bool {
+        Self::shift(&mut self.project, &mut self.redo, &mut self.undo)
+    }
+
+    fn shift(project: &mut Project, from: &mut Vec<Command>, to: &mut Vec<Command>) -> bool {
+        let Some(command) = from.pop() else {
+            return false;
+        };
+        to.push(
+            project
+                .apply(command)
+                .expect("inverse of an applied command always applies"),
+        );
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Color, Geometry, Point, ShowAction, VectorPath};
+
+    fn circle() -> Shape {
+        Shape::new(
+            "Kreis",
+            vec![VectorPath {
+                color: Color::WHITE,
+                geometry: Geometry::Circle {
+                    center: Point::default(),
+                    radius: 0.5,
+                },
+            }],
+        )
+    }
+
+    fn sample() -> (History, SongId, ShapeId, CueId) {
+        let mut h = History::default();
+        let shape = circle();
+        let mut song = Song::new("Test", "test.wav", 180.0);
+        song.tempo_map = Some(TempoMap::constant(120.0, 0.0).unwrap());
+        let cue = LaserCue::new(shape.id, 16.0, 4.0);
+        let ids = (song.id, shape.id, cue.id);
+        h.execute(Command::PutShape(shape)).unwrap();
+        h.execute(Command::PutSong(Box::new(song))).unwrap();
+        h.execute(Command::PutCue { song: ids.0, cue }).unwrap();
+        (h, ids.0, ids.1, ids.2)
+    }
+
+    #[test]
+    fn undo_and_redo_restore_every_step() {
+        let (mut h, song, shape, cue) = sample();
+        h.execute(Command::PutInterface(InterfaceConfig::new("Links")))
+            .unwrap();
+        h.execute(Command::PutMidiBinding(MidiBinding {
+            channel: 0,
+            note: 60,
+            action: ShowAction::Load { song },
+        }))
+        .unwrap();
+        h.execute(Command::Batch(vec![
+            Command::RemoveCue { song, cue },
+            Command::RemoveShape(shape),
+        ]))
+        .unwrap();
+        let end = h.project().clone();
+        let mut steps = 0;
+        while h.undo() {
+            steps += 1;
+        }
+        assert_eq!(steps, 6);
+        assert_eq!(h.project(), &Project::default());
+        while h.redo() {}
+        assert_eq!(h.project(), &end);
+    }
+
+    #[test]
+    fn failed_batch_changes_nothing() {
+        let (mut h, song, shape, cue) = sample();
+        let before = h.project().clone();
+        let result = h.execute(Command::Batch(vec![
+            Command::RemoveCue { song, cue },
+            Command::RemoveShape(shape),
+            Command::RemoveShape(shape),
+        ]));
+        assert_eq!(result, Err(ModelError::NotFound("shape")));
+        assert_eq!(h.project(), &before);
+    }
+
+    #[test]
+    fn references_cannot_be_broken() {
+        let (mut h, song, shape, _) = sample();
+        assert!(matches!(
+            h.execute(Command::RemoveShape(shape)),
+            Err(ModelError::InUse { .. })
+        ));
+        assert!(
+            h.execute(Command::PutCue {
+                song,
+                cue: LaserCue::new(ShapeId::new(), 0.0, 1.0)
+            })
+            .is_err()
+        );
+        h.execute(Command::PutMidiBinding(MidiBinding {
+            channel: 0,
+            note: 1,
+            action: ShowAction::Preload { song },
+        }))
+        .unwrap();
+        assert!(matches!(
+            h.execute(Command::RemoveSong(song)),
+            Err(ModelError::InUse { .. })
+        ));
+    }
+
+    #[test]
+    fn unanalysed_song_is_accepted_but_takes_no_cues() {
+        let (mut h, _, shape, _) = sample();
+        let song = Song::new("Roh", "roh.mp3", 60.0);
+        let id = song.id;
+        h.execute(Command::PutSong(Box::new(song))).unwrap();
+        h.execute(Command::PutMidiBinding(MidiBinding {
+            channel: 0,
+            note: 2,
+            action: ShowAction::Load { song: id },
+        }))
+        .unwrap();
+        assert!(
+            h.execute(Command::PutCue {
+                song: id,
+                cue: LaserCue::new(shape, 0.0, 1.0)
+            })
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn sync_offset_is_limited_to_half_a_second() {
+        let mut config = InterfaceConfig::new("Rechts");
+        for (ms, ok) in [
+            (500.0, true),
+            (-500.0, true),
+            (501.0, false),
+            (f32::NAN, false),
+        ] {
+            config.sync_offset_ms = ms;
+            assert_eq!(config.validate().is_ok(), ok, "{ms}");
+        }
+    }
+
+    #[test]
+    fn project_survives_json() {
+        let (h, ..) = sample();
+        let json = serde_json::to_string(h.project()).unwrap();
+        assert_eq!(
+            &serde_json::from_str::<Project>(&json).unwrap(),
+            h.project()
+        );
+    }
+}

@@ -1,0 +1,53 @@
+//! Shared data model of the laser show application.
+//!
+//! This crate is pure data and logic: no threads, no I/O, no platform code.
+//! Everything that changes a project goes through [`Command`] so that undo/redo
+//! covers the UI, MIDI and the MCP server alike.
+
+mod control;
+mod cue;
+mod effects;
+mod geometry;
+mod ids;
+mod interface;
+mod project;
+mod song;
+mod tempo;
+
+pub use control::{MidiBinding, ShowAction};
+pub use cue::{LaserCue, Targets};
+pub use effects::{Effects, Lfo, Param, ResolvedEffects, Strobe, Waveform};
+pub use geometry::{Color, Geometry, Point, Shape, VectorPath};
+pub use ids::{CueId, InterfaceId, ShapeId, SongId};
+pub use interface::{
+    DriverSettings, GeometricCorrection, InterfaceConfig, MAX_SYNC_OFFSET_MS, SafetyConfig,
+    SafetyZone, ScannerProfile,
+};
+pub use project::{Command, History, Project};
+pub use song::{AnalysisState, Song, StemState};
+pub use tempo::{BarPosition, MeterChange, TempoMap, WarpMarker};
+
+/// Why a value was rejected by the model.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+pub enum ModelError {
+    #[error("invalid {what}: {why}")]
+    Invalid {
+        what: &'static str,
+        why: &'static str,
+    },
+    #[error("{0} not found")]
+    NotFound(&'static str),
+    #[error("{what} is still used by {by}")]
+    InUse {
+        what: &'static str,
+        by: &'static str,
+    },
+}
+
+pub(crate) fn ensure(ok: bool, what: &'static str, why: &'static str) -> Result<(), ModelError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(ModelError::Invalid { what, why })
+    }
+}

@@ -1,0 +1,103 @@
+# Architektur
+
+Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spätere Aussage. Diese Stellen sind mit **(geändert)** markiert.
+
+## Grundregeln
+
+1. **Live und offline sind getrennt.** Audio- und Laser-Ausgabe reservieren keinen Speicher, sperren nichts und warten auf nichts. Analyse, Stems und Rendern laufen in eigenen Threads mit niedriger Priorität.
+2. **Änderungen am Projekt laufen über `Command`.** Oberfläche und MCP-Server benutzen denselben Weg, dadurch funktionieren Undo und Redo überall.
+3. **Kein Punkt erreicht einen Laser ohne Safety-Guard.** Der Compiler erzwingt das (siehe unten).
+4. **Cues stehen in Beats, nie in Millisekunden.** Wird das Beatgrid korrigiert, wandern die Cues mit.
+
+## Crates
+
+| Crate | Aufgabe | Hängt ab von | Stand |
+|---|---|---|---|
+| `core-model` | Datenmodell, Tempo-Map, Commands, Undo/Redo. Kein I/O, keine Threads. | – | vorhanden |
+| `laser-engine` | Effekte, Point-Optimizer, Safety-Guard, Treiber-Schnittstelle, ein Ausgabe-Thread pro Interface | `core-model` | vorhanden |
+| `storage` | SQLite-Library, Autosave, Export und Import | `core-model` | Phase 1 |
+| `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Phase 1 |
+| `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload | `core-model` | Phase 2 |
+| `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang | `core-model` | Phase 2 |
+| `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | Phase 2 (Noten), 4 (MTC) |
+| `analysis-offline` | Tempo-Map, Stems über ONNX (`ort`), Übergänge | `core-model` | Phase 2 bis 4 |
+| `mcp-server` | MCP über stdio oder lokales HTTP, abschaltbar | `core-model` | Phase 4 |
+
+Crates werden angelegt, sobald ihr Arbeitspaket beginnt. `show-control` kommt gegenüber dem Briefing dazu, damit der automatische Show-Ablauf ohne Audio- und MIDI-Hardware testbar ist. Außer `app-ui` kennt kein Crate ein anderes als `core-model`.
+
+## Threads und Kanäle
+
+```text
+ Oberfläche ─┐
+ MCP-Server ─┴─ Command (mpsc) ──> Projekt-Thread: History ──> Autosave (storage)
+                                        │ Show-Snapshot (Arc)
+ MIDI-Eingang ── ShowAction ──> show-control ──> Audio-Thread (cpal-Callback)
+                                        │              │ Position
+                                        ▼              ▼
+                                   LaserEngine <── Transport
+                                    │     │     │   (eine rtrb-Queue pro Interface)
+                                    ▼     ▼     ▼
+                                Thread  Thread  Thread
+                                Laser 1 Laser 2 Laser n ──> Treiber
+```
+
+- **Warteschlangen in Live-Threads:** `rtrb`, lock-frei, feste Größe.
+- **Speicherfreigabe:** Die Steuerseite behält eine Referenz auf alles, was sie an einen Live-Thread gibt, und gibt es erst frei, wenn der Thread es losgelassen hat. Ein Test zählt Speicheroperationen im Laser-Pfad und verlangt null.
+- **Blackout** ist ein atomares Flag. Es wirkt auch bei voller Warteschlange und verwirft beim Gerät, was noch gepuffert ist.
+
+## Zeit
+
+Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songposition ist eine Funktion dieser Uhr: `Transport` sagt „zu Zeit X war Position Y hörbar, Tempo Z“. Führend ist die Audio-Hardware, bei externem Sync der MTC. Eine neue Verankerung schickt der führende Teil bei Play, Pause, Sprung und Drift-Korrektur.
+
+### Sync-Offset pro Interface
+
+`sync_offset_ms` reicht von -500 bis +500. Positiv heißt, dieser Laser kommt später. Der Thread zeichnet einfach den Showzeitpunkt `jetzt - offset`. Bei Cues geht das in beide Richtungen, weil die Zukunft bekannt ist. Live-Eingaben lassen sich nur verzögern: Ein negativer Offset wirkt dort nicht.
+
+Neue Cues beginnen an der nächsten Bildgrenze, das sind bei einfachen Bildern 10 ms, bei sehr vollen mehr. Live-Eingaben kommen zusätzlich bis zu 30 ms später, so weit wird vorgepuffert.
+
+## Laser-Engine
+
+```text
+Szene → Effekte → Geometrie-Korrektur → PointOptimizer → SafetyGuard → LaserDevice
+```
+
+- **Mehrere Interfaces:** Jedes hat einen eigenen Thread, eigene Einstellungen und einen eigenen Treiber. Fällt eines aus, laufen die anderen weiter, und das ausgefallene verbindet sich selbst neu. Cues und Live-Formen wählen über `Targets`, wo sie laufen.
+- **PointOptimizer:** Gleichmäßige Punktabstände, dunkle Wege zwischen Pfaden, Verweilen an Ecken. Volle Bilder bekommen gröbere Abstände, aber nie über dem Galvo-Limit. Was außerhalb des Felds liegt, ist dunkel und wird nicht an den Rand gequetscht.
+- **SafetyGuard:** prüft jedes Bild nach dem Optimizer.
+  - Ungültige Zahlen oder zu große Sprünge: Das ganze Bild wird dunkel.
+  - Zonen begrenzen die Helligkeit, auch für Linien, die eine Zone nur zwischen zwei Punkten kreuzen.
+  - Kein Fleck bekommt mehr als `max_spot_exposure` der Bilddauer an Licht. Das dimmt stehende Strahlen.
+- **`SafeFrame`** kann nur der Guard erzeugen, und Treiber nehmen nichts anderes an.
+- **Start im Dunkeln:** Licht gibt es erst nach `arm()`. Pause schaltet die Song-Cues dunkel, damit kein Strahl stehen bleibt.
+
+### Treiber
+
+Hardware gibt es noch keine, mehrere Treiber sollen folgen. Ein neuer Treiber besteht aus:
+
+1. `LaserDevice`: `connect`, `send`, `stop`, maximale Punktrate
+2. `LaserDriver`: feste `id` und `open(options)`
+3. einem Aufruf von `DriverRegistry::register`
+
+Im Projekt steht pro Interface nur `driver.id` mit freien Optionen wie `address`. Kandidaten sind das eigene Interface, Ether Dream und IDN.
+
+## Datenmodell
+
+- **`Shape`:** Vektoren im Bereich -1 bis 1, bei jeder Quelle gleich geprüft.
+- **`Song`:** `analysis` und `stems` sind zwei getrennte Zustände. **(geändert)** Keiner davon sperrt die Wiedergabe: Ohne Analyse ist der Song reiner Player, Cues brauchen eine Tempo-Map.
+- **`TempoMap`:** Warp-Marker (Beat und Zeit) plus Taktwechsel. Ein Beat ist immer eine Viertelnote.
+- **Mix (Phase 3):** wird als `Song` mit eigener `SongId` gespeichert, dazu die Herkunft: enthaltene Songs, Beat-Offsets und Übergänge. Dadurch gelten Laden, Preload und Cues ohne Sonderfälle. Übernommene Cues merken sich ihre Original-`CueId`, damit Änderungen gezielt in ausgewählte Mixes übertragen werden können.
+- **`MidiBinding`:** höchstens eine Aktion pro Kanal und Note.
+- Verwendete Formen und Songs lassen sich nicht löschen, damit keine Show ins Leere läuft.
+
+### Speicherung
+
+SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `midi_bindings`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Der Export ist ein ZIP mit demselben JSON plus Audio.
+
+## Automatische Show **(neu)**
+
+MIDI-Noten lösen `ShowAction` aus: `Load`, `Preload`, `Play`, `Pause`, `TogglePlay`, `ReturnToStart`, `HoldShape`, `Blackout`.
+
+- `Preload` macht den nächsten Song im Hintergrund bereit, der laufende spielt ungestört weiter. `Load` desselben Songs geht danach sofort.
+- `Play`, bevor `Load` fertig ist, wird gemerkt und ausgeführt, sobald der Song bereit ist.
+- Nach dem Songende bleibt das Programm bereit für das nächste `Load`.
+- `Blackout` lässt sich nicht per MIDI aufheben, nur in der App.

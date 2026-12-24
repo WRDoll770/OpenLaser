@@ -1,0 +1,43 @@
+# Roadmap
+
+Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4`.
+
+## Phase 1: Core-Model und Laser
+
+- [x] Workspace, Datenmodell, Commands mit Undo/Redo, Tempo-Map
+- [x] Laser-Engine mit mehreren Interfaces, Sync-Offset, Safety-Guard und simuliertem Gerät
+- [ ] Library in SQLite
+- [ ] App-Fenster mit Vorschau, Interface-Einstellungen, Scharf und Blackout
+- [ ] Reihenfolge der Pfade und Farbverzögerung
+- [ ] Freihand-Zeichnen mit Glättung
+
+**Fertig, wenn** man in der App eine Form zeichnet, speichert und auf zwei simulierten Interfaces sieht.
+
+## Phase 2: Audio, automatische Show und Analyse
+
+- [ ] Audio-Player mit Preload
+- [ ] Show-Steuerung: Laden, Preload, Play, Pause, zurück zum Anfang
+- [ ] MIDI-Noten als Eingang
+- [ ] Tempo-Map aus dem ganzen Song, Beatgrid von Hand korrigieren
+- [ ] Timeline für Laser-Cues
+- [ ] Song-Export und -Import
+
+**Fertig, wenn** eine Show aus mehreren Songs allein über MIDI-Noten durchläuft und die Laser dazu passen.
+
+## Phase 3: Stems und Mixes
+
+- [ ] Stem-Separation offline über ONNX, Multi-Threading abschaltbar
+- [ ] Stem-Spuren mit Mute, Solo, Lautstärke, Filter und Automation
+- [ ] Mixes als neue Songs, auf Wunsch vorgerendert
+- [ ] Cue-Vererbung vom Song in ausgewählte Mixes
+- [ ] Backup der ganzen Library
+
+## Phase 4: Übergänge, Timecode und MCP
+
+- [ ] Automatische, editierbare Übergänge
+- [ ] MTC-Eingang mit Drift-Korrektur, MTC-Ausgang (Thru oder selbst erzeugt), MIDI-Noten als Ausgang
+- [ ] MCP-Server, abschaltbar
+
+## Unabhängig von den Phasen: Treiber
+
+Das eigene Interface ist noch nicht gebaut. Die Treiber-Schnittstelle steht, echte Treiber folgen mit der Hardware. Vor dem ersten Einsatz mit echtem Laser gehören ein Test des Safety-Guards am Gerät und ein Hardware-Not-Aus dazu.

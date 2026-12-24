@@ -1,0 +1,17 @@
+[package]
+name = "core-model"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde = { version = "1.0.230", features = ["derive"] }
+thiserror = "2.0.24"
+uuid = { version = "1.30.0", features = ["v4", "serde"] }
+
+[dev-dependencies]
+serde_json = "1.0.157"
