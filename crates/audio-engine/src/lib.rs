@@ -13,13 +13,16 @@
 
 mod clock;
 mod decode;
+mod flac;
 mod mixdown;
 mod output;
 mod player;
 mod renderer;
 mod sinc;
+mod stems;
 mod track;
 
-pub use decode::{AudioError, AudioInfo, probe, read_mono};
+pub use decode::{AudioError, AudioInfo, probe, read_mono, read_stereo};
 pub use mixdown::{MixInput, render_mix};
 pub use player::{AudioPlayer, DeckState, ManualOutput, PlayerEvent, PlayerStatus, PreloadState};
+pub use stems::{Sound, StemFiles, StemWriter};

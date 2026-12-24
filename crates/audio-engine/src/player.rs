@@ -1,13 +1,13 @@
-use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-use core_model::{SongId, Transport};
+use core_model::{SongId, StemMix, Transport};
 
 use crate::clock::TransportTracker;
 use crate::decode::AudioError;
 use crate::output::{OutputEvent, SoundCard};
 use crate::renderer::{Command, Renderer, RendererLink, Report};
+use crate::stems::Sound;
 use crate::track::Track;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -51,6 +51,8 @@ pub struct PlayerStatus {
     pub state: DeckState,
     pub position_s: f64,
     pub duration_s: Option<f64>,
+    /// The stems of the song can be mixed.
+    pub has_stems: bool,
     pub preload: PreloadState,
     pub has_sound_card: bool,
     /// Samples missing because the disk was too slow.
@@ -77,7 +79,8 @@ type Channel<T> = (Sender<T>, Receiver<T>);
 
 struct Deck {
     song: SongId,
-    path: PathBuf,
+    sound: Sound,
+    stem_mix: StemMix,
     /// Ready to play from the very start.
     from_start: Option<Track>,
     /// Running load for this deck; results of older ones are ignored.
@@ -175,17 +178,18 @@ impl AudioPlayer {
 
     /// Makes a song the current one, waiting at its start. Immediate if it was
     /// preloaded. Whatever was playing stops.
-    pub fn load(&mut self, song: SongId, path: &Path) {
+    pub fn load(&mut self, song: SongId, sound: impl Into<Sound>) {
+        let sound = sound.into();
         self.wants_play = false;
         self.send(Command::Playing(false));
         // At once, so that the new song's cues never run at the old position.
         self.events
             .extend(self.tracker.stop().map(PlayerEvent::Transport));
-        let same = |deck: &Deck| deck.song == song && deck.path == path;
+        let same = |deck: &Deck| deck.song == song && deck.sound == sound;
         if self.next.as_ref().is_some_and(same) {
             self.current = self.next.take();
         } else if !self.current.as_ref().is_some_and(same) {
-            let mut deck = Deck::new(song, path);
+            let mut deck = Deck::new(song, sound);
             self.start_loading(&mut deck, 0.0);
             self.current = Some(deck);
         }
@@ -200,15 +204,16 @@ impl AudioPlayer {
     }
 
     /// Gets a song ready in the background. Only the latest one is kept.
-    pub fn preload(&mut self, song: SongId, path: &Path) {
+    pub fn preload(&mut self, song: SongId, sound: impl Into<Sound>) {
+        let sound = sound.into();
         if self
             .next
             .as_ref()
-            .is_some_and(|d| d.song == song && d.path == path)
+            .is_some_and(|d| d.song == song && d.sound == sound)
         {
             return;
         }
-        let mut deck = Deck::new(song, path);
+        let mut deck = Deck::new(song, sound);
         self.start_loading(&mut deck, 0.0);
         self.next = Some(deck);
     }
@@ -268,6 +273,19 @@ impl AudioPlayer {
         if volume.is_finite() {
             self.volume = volume.clamp(0.0, 1.0);
             self.send(Command::Volume(self.volume));
+        }
+    }
+
+    /// How the stems of a loaded or preloaded song are played.
+    pub fn set_stem_mix(&mut self, song: SongId, mix: StemMix) {
+        if let Some(deck) = self.next.as_mut().filter(|d| d.song == song) {
+            deck.stem_mix = mix;
+        }
+        if let Some(deck) = self.current.as_mut().filter(|d| d.song == song)
+            && deck.stem_mix != mix
+        {
+            deck.stem_mix = mix;
+            self.send(Command::Stems(mix));
         }
     }
 
@@ -377,6 +395,9 @@ impl AudioPlayer {
             duration_s: current
                 .and_then(|d| d.from_start.as_ref())
                 .and_then(|t| t.duration_s),
+            has_stems: current
+                .and_then(|d| d.from_start.as_ref())
+                .is_some_and(|t| t.has_stems),
             preload: match &self.next {
                 None => PreloadState::None,
                 Some(d) if d.from_start.is_some() => PreloadState::Ready(d.song),
@@ -454,12 +475,12 @@ impl AudioPlayer {
         let Some(rate) = self.rate else {
             return; // Follows as soon as the sound card is known.
         };
-        let path = deck.path.clone();
+        let sound = deck.sound.clone();
         let results = self.loads.0.clone();
         let spawned = std::thread::Builder::new()
             .name("audio loader".into())
             .spawn(move || {
-                let result = Track::load(&path, rate, start_s);
+                let result = Track::load(&sound, rate, start_s);
                 // The player may be gone already.
                 let _ = results.send(LoadResult { job, result });
             });
@@ -542,7 +563,9 @@ impl AudioPlayer {
         self.counter = self.counter.wrapping_add(1);
         let id = self.counter;
         self.stream = track.map(|_| id);
-        let stream = track.map(|t| t.stream(id, skip_s, self.read_errors.0.clone()));
+        let mix = self.current.as_ref().map(|d| d.stem_mix);
+        let mix = mix.unwrap_or_default();
+        let stream = track.map(|t| t.stream(id, skip_s, mix, self.read_errors.0.clone()));
         self.send(Command::Switch(stream));
     }
 
@@ -594,10 +617,11 @@ impl AudioPlayer {
 }
 
 impl Deck {
-    fn new(song: SongId, path: &Path) -> Self {
+    fn new(song: SongId, sound: Sound) -> Self {
         Self {
             song,
-            path: path.to_owned(),
+            sound,
+            stem_mix: StemMix::default(),
             from_start: None,
             job: None,
         }

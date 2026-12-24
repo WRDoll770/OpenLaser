@@ -1,12 +1,13 @@
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
+use core_model::StemMix;
 use rtrb::{Consumer, Producer, RingBuffer};
 
-use crate::decode::{AudioError, Frame, Source};
+use crate::decode::AudioError;
+use crate::stems::{LayerSource, Layers, Sound};
 
 /// Kept in memory for an instant start.
 const HEAD_S: f64 = 3.0;
@@ -16,25 +17,27 @@ const AHEAD_S: f64 = 5.0;
 /// A song that is ready to play from `start_s`.
 #[derive(Clone)]
 pub(crate) struct Track {
-    path: PathBuf,
+    sound: Sound,
     pub rate: u32,
     pub start_s: f64,
     pub duration_s: Option<f64>,
-    head: Arc<[Frame]>,
+    pub has_stems: bool,
+    head: Arc<[Layers]>,
 }
 
 impl Track {
     /// Reads the beginning. Takes a moment, so not for the main thread.
-    pub fn load(path: &Path, rate: u32, start_s: f64) -> Result<Self, AudioError> {
-        let mut source = Source::open(path, rate, start_s)?;
+    pub fn load(sound: &Sound, rate: u32, start_s: f64) -> Result<Self, AudioError> {
+        let mut source = LayerSource::open(sound, rate, start_s)?;
         let wanted = (HEAD_S * f64::from(rate)) as usize;
         let mut head = Vec::new();
         while head.len() < wanted && source.read(&mut head)? {}
         Ok(Self {
-            path: path.to_owned(),
+            sound: sound.clone(),
             rate,
             start_s,
-            duration_s: source.duration_s,
+            duration_s: source.duration_s(),
+            has_stems: source.has_stems(),
             head: head.into(),
         })
     }
@@ -42,7 +45,13 @@ impl Track {
     /// A fresh playback, `skip_s` after the beginning of the track but no further
     /// than what is in memory. Returns at once: while the head plays, a new thread
     /// catches up with the rest of the file.
-    pub fn stream(&self, id: u32, skip_s: f64, errors: Sender<(u32, AudioError)>) -> Box<Stream> {
+    pub fn stream(
+        &self,
+        id: u32,
+        skip_s: f64,
+        mix: StemMix,
+        errors: Sender<(u32, AudioError)>,
+    ) -> Box<Stream> {
         let (tx, rx) = RingBuffer::new((AHEAD_S * f64::from(self.rate)) as usize);
         let ended = Arc::new(AtomicBool::new(false));
         let feeder = Feeder {
@@ -68,6 +77,8 @@ impl Track {
         }
         Box::new(Stream {
             id,
+            rate: self.rate,
+            mix: self.has_stems.then_some(mix),
             first_frame: (self.start_s * f64::from(self.rate)).round() as u64,
             head: self.head.clone(),
             position: ((skip_s * f64::from(self.rate)).round() as usize).min(self.head.len()),
@@ -79,7 +90,7 @@ impl Track {
 
 struct Feeder {
     track: Track,
-    tx: Producer<Frame>,
+    tx: Producer<Layers>,
     ended: Arc<AtomicBool>,
 }
 
@@ -93,7 +104,7 @@ impl Feeder {
 
     fn feed(&mut self) -> Result<(), AudioError> {
         let track = &self.track;
-        let mut source = Source::open(&track.path, track.rate, track.start_s)?;
+        let mut source = LayerSource::open(&track.sound, track.rate, track.start_s)?;
         // Decoding the head again makes the seam behind it exact to the sample.
         let mut skip = track.head.len();
         let mut chunk = Vec::new();
@@ -120,7 +131,7 @@ impl Feeder {
 }
 
 pub(crate) enum Next {
-    Frame(Frame),
+    Frame(Layers),
     /// The decoder has fallen behind.
     NotReady,
     End,
@@ -129,10 +140,13 @@ pub(crate) enum Next {
 /// One playback of a track. Used inside the sound card callback.
 pub(crate) struct Stream {
     pub id: u32,
+    pub rate: u32,
+    /// At the beginning of the playback. `None` without stems.
+    pub mix: Option<StemMix>,
     first_frame: u64,
-    head: Arc<[Frame]>,
+    head: Arc<[Layers]>,
     position: usize,
-    rest: Consumer<Frame>,
+    rest: Consumer<Layers>,
     ended: Arc<AtomicBool>,
 }
 
