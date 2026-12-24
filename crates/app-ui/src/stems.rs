@@ -1,7 +1,8 @@
 //! Window for the parts of the loaded song: separating them, and mixing them
 //! while it plays.
 
-use core_model::{Command, Song, SongId, Stem, StemMix};
+use audio_engine::StemPlay;
+use core_model::{Command, Song, SongId, Stem, StemCurve, StemMix};
 use eframe::egui::{self, Button, Color32, Grid, Painter, ProgressBar, Slider, Stroke, Ui};
 
 use crate::analysis::Loudness;
@@ -12,7 +13,23 @@ use crate::ui::App;
 pub struct StemWindow {
     open: bool,
     /// Already heard, but not yet an undo step.
-    draft: Option<(SongId, StemMix)>,
+    draft: Option<(SongId, StemEdit)>,
+}
+
+/// What can be changed about the stems of a song.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StemEdit {
+    pub mix: StemMix,
+    pub curves: Vec<StemCurve>,
+}
+
+impl StemEdit {
+    fn of(song: &Song) -> Self {
+        Self {
+            mix: song.stem_mix,
+            curves: song.stem_curves.clone(),
+        }
+    }
 }
 
 /// Drums, vocals and instruments as on the players that show rekordbox stems; the
@@ -64,7 +81,7 @@ pub fn legend(ui: &mut Ui) {
     }
 }
 
-fn name(stem: Stem) -> &'static str {
+pub fn name(stem: Stem) -> &'static str {
     match stem {
         Stem::Drums => "Drums",
         Stem::Bass => "Bass",
@@ -175,16 +192,26 @@ impl App {
     }
 
     /// As it is heard at the moment.
-    pub(crate) fn stem_mix(&self, song: &Song) -> StemMix {
-        match self.stems.draft {
-            Some((id, mix)) if id == song.id => mix,
-            _ => song.stem_mix,
+    pub(crate) fn stem_edit(&self, song: &Song) -> StemEdit {
+        match &self.stems.draft {
+            Some((id, edit)) if *id == song.id => edit.clone(),
+            _ => StemEdit::of(song),
         }
     }
 
+    /// Heard at once. An undo step follows when mouse and keyboard let go.
+    pub(crate) fn set_stem_edit(&mut self, song: &Song, edit: StemEdit) {
+        let play = StemPlay::new(edit.mix, &edit.curves, song.tempo_map.as_ref());
+        if let Some(player) = &mut self.session.control().rig.player {
+            player.set_stems(song.id, &play);
+        }
+        self.stems.draft = Some((song.id, edit));
+    }
+
     fn strips(&mut self, ui: &mut Ui, song: &Song) {
-        let before = self.stem_mix(song);
-        let mut mix = before;
+        let before = self.stem_edit(song);
+        let mut edit = before.clone();
+        let mix = &mut edit.mix;
         Grid::new("stems").striped(true).show(ui, |ui| {
             for head in ["", "", "", "Lautstärke", "Filter"] {
                 ui.strong(head);
@@ -213,28 +240,32 @@ impl App {
                 ui.end_row();
             }
         });
-        let changed = song.stem_mix != StemMix::default() || mix != StemMix::default();
-        let reset = Button::new("Alles wie im Original");
-        if ui.add_enabled(changed, reset).clicked() {
-            mix = StemMix::default();
+        let original = StemEdit {
+            mix: StemMix::default(),
+            curves: Vec::new(),
+        };
+        if !edit.curves.is_empty() {
+            ui.weak("Dazu kommen die Kurven aus der Timeline.");
         }
-        if mix != before {
-            self.stems.draft = Some((song.id, mix));
-            if let Some(player) = &mut self.session.control().rig.player {
-                player.set_stem_mix(song.id, mix);
-            }
+        let reset = Button::new("Alles wie im Original");
+        if ui.add_enabled(edit != original, reset).clicked() {
+            edit = original;
+        }
+        if edit != before {
+            self.set_stem_edit(song, edit);
         }
     }
 
     /// Makes an undo step of what was changed.
     pub(crate) fn commit_stems(&mut self) {
-        let Some((id, mix)) = self.stems.draft.take() else {
+        let Some((id, edit)) = self.stems.draft.take() else {
             return;
         };
         let song = self.session.project().songs.get(&id);
-        if let Some(song) = song.filter(|s| s.stem_mix != mix) {
+        if let Some(song) = song.filter(|s| StemEdit::of(s) != edit) {
             let song = Song {
-                stem_mix: mix,
+                stem_mix: edit.mix,
+                stem_curves: edit.curves,
                 ..song.clone()
             };
             self.session.execute(Command::PutSong(Box::new(song)));
@@ -245,7 +276,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use audio_engine::DeckState;
-    use core_model::ShowAction;
+    use core_model::{ShowAction, TempoMap};
+    use eframe::egui::Vec2;
     use egui_kittest::kittest::Queryable;
 
     use super::*;
@@ -295,6 +327,90 @@ mod tests {
         assert!(loudest(h.state_mut()) < 0.001);
         click(&mut h, "Alles wie im Original");
         assert_eq!(mix(h.state()), StemMix::default());
+    }
+
+    #[test]
+    fn curve_is_drawn_into_the_timeline() {
+        let (mut h, mut output, id) = with_song();
+        let dir = tempfile::tempdir().unwrap();
+        let session = &mut h.state_mut().session;
+        session.keep_stems_beside(&dir.path().join("library.sqlite"));
+        session.separation.work = pretend;
+        let map = TempoMap::constant(120.0, 0.0).unwrap();
+        session.execute(Command::SetTempoMap {
+            song: id,
+            tempo_map: Some(map),
+        });
+        session.act(&ShowAction::Load { song: id });
+        wait(&mut h, |app| app.player_status().state == DeckState::Paused);
+        click(&mut h, "Stems");
+        click(&mut h, "Song in Stems trennen");
+        wait(&mut h, |app| app.player_status().has_stems);
+        wait(&mut h, |app| {
+            app.session.loudness(id).is_some_and(|l| l.has_stems())
+        });
+        // The window has the same name as the button that closes it.
+        h.get_all_by_label("Stems").next().unwrap().click();
+        h.run_steps(3);
+        click(&mut h, "Stems einzeln");
+
+        // The picture spans 12 s with position 0 at a fifth, a beat lasts 0.5 s.
+        let area = h.state().stem_lanes.area;
+        let place = |beat: f32, value: f32| {
+            let drums = crate::stem_lanes::lane(area, 0).shrink2(Vec2::new(0.0, 5.0));
+            let x = drums.left() + drums.width() * (0.2 + beat * 0.5 / 12.0);
+            egui::pos2(x, drums.bottom() - drums.height() * value)
+        };
+        let curve = |app: &App| {
+            let curves = &app.session.project().songs[&id].stem_curves;
+            let points = curves.first().map(|c| c.points.clone());
+            let points = points.unwrap_or_default().into_iter();
+            points.map(|p| (p.beat, p.value)).collect::<Vec<_>>()
+        };
+        // Every step of the test takes a quarter of a second.
+        h.ctx
+            .options_mut(|o| o.input_options.max_double_click_delay = 1.0);
+        for at in [place(0.0, 1.0), place(1.1, 0.0)] {
+            for _ in 0..2 {
+                h.drag_at(at);
+                h.drop_at(at);
+            }
+            h.run_steps(10);
+        }
+        assert_eq!(curve(h.state()), [(0.0, 1.0), (1.0, 0.0)]);
+        assert_eq!(h.state().player_status().position_s, 0.0);
+
+        // The click of the song comes at beat 2, where nothing is left now.
+        let mut loudest = |app: &mut App| {
+            app.session.act(&ShowAction::Pause);
+            output.render(4800, 0.0);
+            app.session.act(&ShowAction::ReturnToStart);
+            app.session.act(&ShowAction::Play);
+            let sound = output.render(60_000, 0.0);
+            app.session.act(&ShowAction::Pause);
+            output.render(4800, 0.0);
+            app.session.act(&ShowAction::ReturnToStart);
+            output.render(10, 0.0);
+            let samples = sound.as_flattened().iter();
+            samples.fold(0.0f32, |max, s| max.max(s.abs()))
+        };
+        assert!(loudest(h.state_mut()) < 0.001);
+        h.run_steps(3);
+
+        let (from, to) = (place(1.0, 0.0), place(4.0, 0.0));
+        h.drag_at(from);
+        h.step();
+        for i in 1..=4 {
+            h.hover_at(from + (to - from) * (i as f32 / 4.0));
+            h.step();
+        }
+        h.drop_at(to);
+        h.run_steps(3);
+        assert_eq!(curve(h.state()), [(0.0, 1.0), (4.0, 0.0)]);
+        let half = loudest(h.state_mut());
+        assert!((0.2..0.6).contains(&half), "{half}");
+        click(&mut h, "Rückgängig");
+        assert_eq!(curve(h.state()), [(0.0, 1.0), (1.0, 0.0)]);
     }
 
     #[test]

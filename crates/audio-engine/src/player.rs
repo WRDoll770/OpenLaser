@@ -1,13 +1,13 @@
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Instant;
 
-use core_model::{SongId, StemMix, Transport};
+use core_model::{SongId, Transport};
 
 use crate::clock::TransportTracker;
 use crate::decode::AudioError;
 use crate::output::{OutputEvent, SoundCard};
 use crate::renderer::{Command, Renderer, RendererLink, Report};
-use crate::stems::Sound;
+use crate::stems::{Sound, StemPlay};
 use crate::track::Track;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -80,7 +80,7 @@ type Channel<T> = (Sender<T>, Receiver<T>);
 struct Deck {
     song: SongId,
     sound: Sound,
-    stem_mix: StemMix,
+    stems: StemPlay,
     /// Ready to play from the very start.
     from_start: Option<Track>,
     /// Running load for this deck; results of older ones are ignored.
@@ -292,15 +292,15 @@ impl AudioPlayer {
     }
 
     /// How the stems of a loaded or preloaded song are played.
-    pub fn set_stem_mix(&mut self, song: SongId, mix: StemMix) {
+    pub fn set_stems(&mut self, song: SongId, stems: &StemPlay) {
         if let Some(deck) = self.next.as_mut().filter(|d| d.song == song) {
-            deck.stem_mix = mix;
+            deck.stems.clone_from(stems);
         }
         if let Some(deck) = self.current.as_mut().filter(|d| d.song == song)
-            && deck.stem_mix != mix
+            && deck.stems != *stems
         {
-            deck.stem_mix = mix;
-            self.send(Command::Stems(mix));
+            deck.stems.clone_from(stems);
+            self.send(Command::Stems(Box::new(stems.clone())));
         }
     }
 
@@ -578,9 +578,9 @@ impl AudioPlayer {
         self.counter = self.counter.wrapping_add(1);
         let id = self.counter;
         self.stream = track.map(|_| id);
-        let mix = self.current.as_ref().map(|d| d.stem_mix);
-        let mix = mix.unwrap_or_default();
-        let stream = track.map(|t| t.stream(id, skip_s, mix, self.read_errors.0.clone()));
+        let stems = self.current.as_ref().map(|d| d.stems.clone());
+        let stems = stems.unwrap_or_default();
+        let stream = track.map(|t| t.stream(id, skip_s, stems, self.read_errors.0.clone()));
         self.send(Command::Switch(stream));
     }
 
@@ -636,7 +636,7 @@ impl Deck {
         Self {
             song,
             sound,
-            stem_mix: StemMix::default(),
+            stems: StemPlay::default(),
             from_start: None,
             job: None,
         }

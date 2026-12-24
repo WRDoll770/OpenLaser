@@ -56,6 +56,10 @@ impl Timeline {
         }
     }
 
+    pub(crate) fn stand_still(&mut self, view: &View) {
+        self.centre_s = Some((view.from_s + view.to_s) / 2.0);
+    }
+
     fn view(&self, rect: Rect, position_s: f64) -> View {
         let from_s = self.left_s(position_s);
         View {
@@ -84,10 +88,16 @@ impl App {
             Some(song.clone())
         });
         let Some(song) = song else { return };
-        Panel::bottom("timeline")
+        // The stems below each other need more height, which is remembered apart.
+        let has_stems = |song| self.session.loudness(song).is_some_and(|l| l.has_stems());
+        let (id, height, range) = match self.stem_lanes.open && has_stems(song.id) {
+            true => ("stem timeline", 360.0, 260.0..=600.0),
+            false => ("timeline", 190.0, 130.0..=500.0),
+        };
+        Panel::bottom(id)
             .resizable(true)
-            .default_size(190.0)
-            .size_range(130.0..=500.0)
+            .default_size(height)
+            .size_range(range)
             .show(ui, |ui| {
                 ui.add_space(4.0);
                 let map = self.timeline.draft.clone().or(song.tempo_map.clone());
@@ -109,7 +119,14 @@ impl App {
                 let sound = ui.interact(rect, ui.scope_id().with("sound"), sense);
                 let cues = ui.interact(lane, ui.scope_id().with("cues"), sense);
                 let view = self.timeline.view(rect, status.position_s);
-                self.point(ui, &sound, &view, map.as_ref());
+                let lanes = map
+                    .as_ref()
+                    .filter(|_| self.stem_lanes.open && loudness.has_stems());
+                let taken =
+                    lanes.is_some_and(|map| self.edit_curves(ui, &sound, &view, &song, map));
+                if !taken {
+                    self.point(ui, &sound, &view, map.as_ref());
+                }
                 if let Some(map) = &map {
                     self.cue_lane(ui, &cues, &view, &song, map);
                     let area = sound.union(cues.clone());
@@ -124,8 +141,15 @@ impl App {
                 let map = self.timeline.draft.as_ref().or(map.as_ref());
                 let painter = ui.painter_at(all);
                 painter.rect_filled(all, 0.0, Color32::BLACK);
-                let mix = self.stem_mix(&song);
-                draw(&painter, &view, &loudness, &mix, map, song.duration_s);
+                let mix = self.stem_edit(&song).mix;
+                match lanes.is_some() {
+                    true => {
+                        let map = map.expect("lanes need a tempo map");
+                        self.draw_stem_lanes(&painter, rect, &view, &song, map, &loudness);
+                        draw_bars(&painter, &view, map, song.duration_s);
+                    }
+                    false => draw(&painter, &view, &loudness, &mix, map, song.duration_s),
+                }
                 if let Some(map) = map {
                     painter.hline(lane.x_range(), lane.top(), Stroke::new(1.0, BEAT));
                     self.draw_cues(&painter, lane, &view, &song, map);
@@ -177,6 +201,7 @@ impl App {
             if loudness.is_some_and(|l| l.has_stems()) {
                 ui.separator();
                 stems::legend(ui);
+                self.stem_lane_tools(ui);
             }
         });
     }
@@ -267,6 +292,7 @@ impl App {
             self.commit_cue(song);
         }
         self.timeline.held = None;
+        self.stem_lanes.let_go();
         if let Some(map) = self.timeline.draft.take()
             && let Some(song) = self.timeline.song
             && self.session.project().songs.contains_key(&song)
@@ -278,7 +304,8 @@ impl App {
     /// Scrolling and zooming.
     fn navigate(&mut self, response: &Response, position_s: f64, duration_s: f64, playing: bool) {
         let rect = response.rect;
-        let holding = self.timeline.held.is_some() || self.cues.is_holding();
+        let holding =
+            self.timeline.held.is_some() || self.cues.is_holding() || self.stem_lanes.is_holding();
         let timeline = &mut self.timeline;
         let mut from_s = timeline.left_s(position_s);
         let mut moved = false;
@@ -312,7 +339,7 @@ impl App {
         if moved {
             let centre = from_s + timeline.span_s / 2.0;
             timeline.centre_s = Some(centre.clamp(0.0, duration_s));
-        } else if playing && response.double_clicked() {
+        } else if playing && !self.stem_lanes.open && response.double_clicked() {
             timeline.centre_s = None;
         }
     }
@@ -338,7 +365,7 @@ impl App {
             self.timeline.held = beat_near(origin.x);
             if self.timeline.held.is_some() {
                 // The lines must not run away from under the mouse.
-                self.timeline.centre_s = Some((view.from_s + view.to_s) / 2.0);
+                self.timeline.stand_still(view);
             }
         }
         if response.dragged()
