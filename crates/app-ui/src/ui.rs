@@ -154,6 +154,7 @@ impl App {
                     drawing.undo_stroke();
                     self.show_drawing_live();
                 }
+                _ if self.mixes.undo() => {}
                 _ => self.session.undo(),
             }
         }

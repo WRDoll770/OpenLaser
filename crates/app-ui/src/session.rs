@@ -699,6 +699,13 @@ impl Session {
         self.analyzing.len()
     }
 
+    /// Reads the sound of a song for drawing, unless that has been done already.
+    pub fn want_loudness(&mut self, id: SongId) {
+        if !self.loudness.contains_key(&id) && !self.analyzing.contains(&id) {
+            self.analyze(id, true);
+        }
+    }
+
     pub fn loudness(&self, id: SongId) -> Option<Arc<Loudness>> {
         self.loudness.get(&id).cloned()
     }

@@ -403,6 +403,18 @@ fn draw(
     }
 }
 
+/// Only the numbers of the bars and thin lines, to lie over several tracks.
+pub(crate) fn draw_bars(painter: &Painter, view: &View, map: &TempoMap, duration_s: f64) {
+    let bottom = view.rect.bottom();
+    draw_beats(painter, view, map, duration_s, |x, top, stroke| {
+        let faint = stroke.color.gamma_multiply(0.25);
+        painter.line_segment(
+            [pos2(x, top), pos2(x, bottom)],
+            Stroke::new(stroke.width, faint),
+        );
+    });
+}
+
 fn draw_beats(
     painter: &Painter,
     view: &View,
