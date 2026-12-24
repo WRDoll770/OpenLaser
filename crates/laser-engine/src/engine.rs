@@ -4,14 +4,14 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use core_model::{Effects, InterfaceConfig, InterfaceId, ModelError, Shape, Targets};
+use core_model::{Effects, InterfaceConfig, InterfaceId, ModelError, Shape, Targets, Transport};
 use rtrb::{Producer, RingBuffer};
 use thread_priority::{ThreadPriority, set_current_thread_priority};
 
 use crate::device::{DeviceError, LaserDevice};
 use crate::frame::LaserPoint;
 use crate::preview::{self, PreviewReader};
-use crate::scene::{LiveShape, Show, Transport};
+use crate::scene::{LiveShape, Show};
 use crate::worker::{Counters, InterfaceStats, LIVE_SLOTS, Message, Worker};
 
 const QUEUE_LEN: usize = 256;

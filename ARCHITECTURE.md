@@ -17,7 +17,7 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 | `laser-engine` | Effekte, Point-Optimizer, Safety-Guard, Treiber-Schnittstelle, ein Ausgabe-Thread pro Interface | `core-model` | vorhanden |
 | `storage` | SQLite-Library, Autosave, Export und Import | `core-model` | Library vorhanden, Export in Phase 2 |
 | `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Fenster vorhanden, wächst mit |
-| `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload | `core-model` | Phase 2 |
+| `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload, Songposition für die Laser | `core-model` | vorhanden |
 | `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang | `core-model` | Phase 2 |
 | `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | Phase 2 (Noten), 4 (MTC) |
 | `analysis-offline` | Tempo-Map, Stems über ONNX (`ort`), Übergänge | `core-model` | Phase 2 bis 4 |
@@ -48,6 +48,14 @@ Crates werden angelegt, sobald ihr Arbeitspaket beginnt. `show-control` kommt ge
 ## Zeit
 
 Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songposition ist eine Funktion dieser Uhr: `Transport` sagt „zu Zeit X war Position Y hörbar, Tempo Z“. Führend ist die Audio-Hardware, bei externem Sync der MTC. Eine neue Verankerung schickt der führende Teil bei Play, Pause, Sprung und Drift-Korrektur.
+
+### Audio-Player
+
+- Ein Decoder-Thread pro Wiedergabe füllt einen Ringpuffer (5 s), der Callback der Soundkarte liest nur daraus. Die ersten 3 s jedes geladenen Songs bleiben im Speicher. Deshalb starten vorgeladene Songs und Sprünge an den Anfang sofort, auch bei langsamer Festplatte.
+- Der Callback meldet zu jedem Block, welcher Sample wann hörbar wird. Ein Filter gleicht die ungenauen Zeitstempel und das Weglaufen der Soundkarten-Uhr aus. Eine neue Verankerung bekommen die Laser erst ab 0,3 ms Abweichung.
+- Fehlt die Soundkarte, bleibt der Song stehen, die Cues sind dunkel, und jede Sekunde wird die Standardkarte neu geöffnet. Danach läuft er an derselben Stelle weiter.
+- Bei AAC in MP4 bleibt der Vorlauf des Encoders (meist 23 bis 48 ms) am Songanfang stehen. Er ist immer gleich lang und stört Cues deshalb nicht.
+- `AudioPlayer::poll` muss etwa alle 10 ms laufen. Zurzeit macht das die Oberfläche, mit `show-control` übernimmt es ein eigener Thread.
 
 ### Sync-Offset pro Interface
 

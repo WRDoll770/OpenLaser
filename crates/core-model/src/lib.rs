@@ -14,6 +14,7 @@ mod project;
 mod song;
 mod stroke;
 mod tempo;
+mod transport;
 
 pub use control::{MidiBinding, ShowAction};
 pub use cue::{LaserCue, Targets};
@@ -28,6 +29,7 @@ pub use project::{Command, History, Project};
 pub use song::{AnalysisState, Song, StemState};
 pub use stroke::StrokeSmoothing;
 pub use tempo::{BarPosition, MeterChange, TempoMap, WarpMarker};
+pub use transport::Transport;
 
 /// Why a value was rejected by the model.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]

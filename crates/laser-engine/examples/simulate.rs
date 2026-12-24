@@ -12,9 +12,9 @@ use std::time::Duration;
 
 use core_model::{
     Color, Command, Effects, Geometry, History, InterfaceConfig, LaserCue, Lfo, Param, Point,
-    SafetyZone, Shape, Song, TempoMap, VectorPath, Waveform,
+    SafetyZone, Shape, Song, TempoMap, Transport, VectorPath, Waveform,
 };
-use laser_engine::{DriverRegistry, LaserEngine, Show, SimulatedDevice, SimulatedFrame, Transport};
+use laser_engine::{DriverRegistry, LaserEngine, Show, SimulatedDevice, SimulatedFrame};
 
 const SIZE: f32 = 220.0;
 const MOMENTS_S: [f64; 5] = [0.4, 0.9, 1.05, 1.6, 2.6];

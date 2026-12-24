@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod drawing;
+mod player;
 mod preview;
 mod session;
 mod ui;
@@ -28,6 +29,10 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "OpenLaser",
         options,
-        Box::new(|_| Ok(Box::new(ui::App::new(open_session())))),
+        Box::new(|_| {
+            let mut session = open_session();
+            session.start_audio();
+            Ok(Box::new(ui::App::new(session)))
+        }),
     )
 }

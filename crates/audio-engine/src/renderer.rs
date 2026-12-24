@@ -1,0 +1,289 @@
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::decode::Frame;
+use crate::track::{Next, Stream};
+
+/// Short fade against clicks when the sound is interrupted.
+const FADE_S: f32 = 0.005;
+
+pub(crate) enum Command {
+    /// Replaces the current song, `None` for silence.
+    Switch(Option<Box<Stream>>),
+    Playing(bool),
+    Volume(f32),
+}
+
+/// State at the first frame of one callback.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Report {
+    /// Changes whenever the sound card is opened anew.
+    pub session: u32,
+    /// Frames sent to the sound card in this session.
+    pub device_frame: u64,
+    /// When the first frame becomes audible, on the common clock.
+    pub audible_s: f64,
+    /// Id of the current stream.
+    pub stream: Option<u32>,
+    pub song_frame: u64,
+    /// The song really advances in this block.
+    pub running: bool,
+    /// The song has played to its end.
+    pub ended: bool,
+    pub underruns: u32,
+}
+
+pub(crate) struct RendererLink {
+    pub commands: Producer<Command>,
+    pub reports: Consumer<Report>,
+    pub garbage: Consumer<Box<Stream>>,
+}
+
+struct Voice {
+    stream: Box<Stream>,
+    gain: f32,
+}
+
+/// Mixes the output inside the sound card callback.
+pub(crate) struct Renderer {
+    commands: Consumer<Command>,
+    reports: Producer<Report>,
+    /// Finished streams travel back, because freeing memory is not allowed here.
+    garbage: Producer<Box<Stream>>,
+    current: Option<Voice>,
+    /// Previous song while it fades out.
+    leaving: Option<Voice>,
+    playing: bool,
+    ended: bool,
+    volume: f32,
+    volume_now: f32,
+    session: u32,
+    device_frame: u64,
+    fade_step: f32,
+    underruns: u32,
+}
+
+impl Renderer {
+    pub fn new() -> (Self, RendererLink) {
+        let (commands_tx, commands) = RingBuffer::new(64);
+        let (reports, reports_rx) = RingBuffer::new(1024);
+        let (garbage, garbage_rx) = RingBuffer::new(64);
+        let renderer = Self {
+            commands,
+            reports,
+            garbage,
+            current: None,
+            leaving: None,
+            playing: false,
+            ended: false,
+            volume: 1.0,
+            volume_now: 1.0,
+            session: 0,
+            device_frame: 0,
+            fade_step: 1.0,
+            underruns: 0,
+        };
+        let link = RendererLink {
+            commands: commands_tx,
+            reports: reports_rx,
+            garbage: garbage_rx,
+        };
+        (renderer, link)
+    }
+
+    /// Called whenever a sound card has been opened.
+    pub fn begin_session(&mut self, rate: u32) {
+        self.session = self.session.wrapping_add(1);
+        self.device_frame = 0;
+        self.fade_step = 1.0 / (FADE_S * rate as f32);
+    }
+
+    /// Fills one block, the first frame of which is heard at `audible_s`.
+    pub fn render(&mut self, out: &mut [Frame], audible_s: f64) {
+        self.apply_commands();
+        let start = self.current.as_ref().map(|v| v.stream.song_frame());
+        for frame in out.iter_mut() {
+            *frame = self.next_frame();
+        }
+        let now = self.current.as_ref().map(|v| v.stream.song_frame());
+        // A full queue only means that nobody looks at the moment.
+        let _ = self.reports.push(Report {
+            session: self.session,
+            device_frame: self.device_frame,
+            audible_s,
+            stream: self.current.as_ref().map(|v| v.stream.id),
+            song_frame: start.unwrap_or(0),
+            running: self.playing && now != start,
+            ended: self.ended,
+            underruns: self.underruns,
+        });
+        self.device_frame += out.len() as u64;
+    }
+
+    fn apply_commands(&mut self) {
+        while let Ok(command) = self.commands.pop() {
+            self.apply(command);
+        }
+    }
+
+    /// The next `frames` frames can be played without a gap.
+    pub fn is_ready(&mut self, frames: usize) -> bool {
+        self.apply_commands();
+        let voices = [&self.current, &self.leaving];
+        voices
+            .into_iter()
+            .flatten()
+            .all(|voice| voice.stream.has(frames))
+    }
+
+    fn apply(&mut self, command: Command) {
+        match command {
+            Command::Switch(stream) => {
+                let old = std::mem::replace(
+                    &mut self.current,
+                    stream.map(|stream| Voice { stream, gain: 0.0 }),
+                );
+                if let Some(old) = old {
+                    let previous = self.leaving.replace(old);
+                    self.discard(previous);
+                }
+                self.ended = false;
+            }
+            Command::Playing(playing) => self.playing = playing,
+            Command::Volume(volume) => self.volume = volume,
+        }
+    }
+
+    fn next_frame(&mut self) -> Frame {
+        let step = self.fade_step;
+        let mut sum = [0.0; 2];
+
+        if let Some(voice) = &mut self.current
+            && !self.ended
+            && (self.playing || voice.gain > 0.0)
+        {
+            voice.gain = if !self.playing {
+                (voice.gain - step).max(0.0)
+            } else if voice.stream.song_frame() == 0 {
+                1.0 // The first beat keeps its full attack.
+            } else {
+                (voice.gain + step).min(1.0)
+            };
+            match voice.stream.next() {
+                Next::Frame(frame) => add(&mut sum, frame, voice.gain),
+                Next::NotReady => {
+                    self.underruns = self.underruns.saturating_add(1);
+                    voice.gain = 0.0;
+                }
+                Next::End => self.ended = true,
+            }
+        }
+
+        if let Some(voice) = &mut self.leaving {
+            voice.gain -= step;
+            let frame = if voice.gain > 0.0 {
+                voice.stream.next()
+            } else {
+                Next::End
+            };
+            if let Next::Frame(frame) = frame {
+                add(&mut sum, frame, voice.gain);
+            } else {
+                let done = self.leaving.take();
+                self.discard(done);
+            }
+        }
+
+        let change = (self.volume - self.volume_now).clamp(-step, step);
+        self.volume_now += change;
+        sum.map(|s| (s * self.volume_now).clamp(-1.0, 1.0))
+    }
+
+    fn discard(&mut self, voice: Option<Voice>) {
+        if let Some(voice) = voice
+            && let Err(rtrb::PushError::Full(stream)) = self.garbage.push(voice.stream)
+        {
+            // Only if the player has not looked for many song changes. Leaking a
+            // little is better than freeing memory during playback.
+            std::mem::forget(stream);
+        }
+    }
+}
+
+fn add(sum: &mut Frame, frame: Frame, gain: f32) {
+    sum[0] += frame[0] * gain;
+    sum[1] += frame[1] * gain;
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+    use std::time::{Duration, Instant};
+
+    use super::*;
+    use crate::track::Track;
+
+    #[test]
+    fn callback_neither_allocates_nor_frees() {
+        let click = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/click.flac");
+        let track = Track::load(click.as_ref(), 8000, 0.0).unwrap();
+        let (errors, _keep) = channel();
+        let (mut renderer, mut link) = Renderer::new();
+        renderer.begin_session(8000);
+        for id in 0..100 {
+            // More song changes than the way back can hold.
+            let stream = track.stream(id, errors.clone());
+            let commands = [
+                Command::Switch(Some(stream)),
+                Command::Playing(true),
+                Command::Volume(0.5),
+            ];
+            for command in commands {
+                assert!(link.commands.push(command).is_ok());
+            }
+            let mut block = [[0.0; 2]; 512];
+            let before = alloc_probe::count();
+            renderer.render(&mut block, 0.0);
+            assert_eq!(alloc_probe::count(), before);
+        }
+        // The end of the song as well.
+        let mut block = [[0.0; 2]; 512];
+        let start = Instant::now();
+        while !renderer.ended {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            let before = alloc_probe::count();
+            renderer.render(&mut block, 0.0);
+            assert_eq!(alloc_probe::count(), before);
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    /// Counts heap operations of the current thread.
+    #[allow(unsafe_code)]
+    mod alloc_probe {
+        use std::alloc::{GlobalAlloc, Layout, System};
+        use std::cell::Cell;
+
+        thread_local!(static COUNT: Cell<usize> = const { Cell::new(0) });
+
+        struct Probe;
+
+        // SAFETY: forwards everything unchanged to the system allocator.
+        unsafe impl GlobalAlloc for Probe {
+            unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+                unsafe { System.alloc(layout) }
+            }
+            unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+                let _ = COUNT.try_with(|c| c.set(c.get() + 1));
+                unsafe { System.dealloc(ptr, layout) }
+            }
+        }
+
+        #[global_allocator]
+        static PROBE: Probe = Probe;
+
+        pub fn count() -> usize {
+            COUNT.with(Cell::get)
+        }
+    }
+}

@@ -27,5 +27,5 @@ pub use device::{SimulatedDevice, SimulatedDriver, SimulatedFrame};
 pub use engine::{EngineError, LaserEngine};
 pub use frame::LaserPoint;
 pub use safety::SafeFrame;
-pub use scene::{Show, Transport};
+pub use scene::Show;
 pub use worker::{InterfaceStats, LIVE_SLOTS};
