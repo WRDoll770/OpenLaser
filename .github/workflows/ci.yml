@@ -21,9 +21,14 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked
       - run: cargo test --workspace --locked
 
-  # Type-checks the other platforms on Linux, which is quick and cheap.
+  # Type-checks the other platforms on Linux, which is quick and cheap. The two
+  # variables skip compiling SQLite's C code, for which Linux has no toolchain;
+  # `native-test` builds it for real.
   cross-check:
     runs-on: ubuntu-latest
+    env:
+      LIBSQLITE3_SYS_USE_PKG_CONFIG: 1
+      SQLITE3_LIB_DIR: /nonexistent
     strategy:
       fail-fast: false
       matrix:

@@ -2,12 +2,14 @@
 //! the project, whichever way the project was changed.
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use core_model::{
     Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo, Param, Point,
     Project, Shape, ShapeId, Strobe, Targets, VectorPath, Waveform,
 };
 use laser_engine::{DriverRegistry, EngineError, LIVE_SLOTS, LaserEngine};
+use storage::{Autosave, StorageError, Store};
 
 /// Quick effects for all live shapes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -64,16 +66,37 @@ pub struct Session {
     look: LiveLook,
     /// Last problem, for display.
     pub error: Option<String>,
+    /// `None` if the library could not be opened; the file is then not touched.
+    autosave: Option<Autosave>,
+    save_failed: Option<String>,
 }
 
 impl Session {
-    pub fn new() -> Self {
-        let mut project = Project::default();
-        for shape in starter_shapes() {
-            project.shapes.insert(shape.id, shape);
+    /// Opens the library and saves every change to it from then on. If that is
+    /// not possible the program still works, only without saving.
+    pub fn open(library: &Path) -> Self {
+        match open_library(library) {
+            Ok((autosave, project)) => {
+                let is_new = project.is_none();
+                let mut session = Self::with_project(project.unwrap_or_else(starter_project));
+                session.autosave = Some(autosave);
+                if is_new {
+                    session.save();
+                }
+                session
+            }
+            Err(error) => Self::unsaved(&error.to_string()),
         }
-        let laser = InterfaceConfig::new("Laser 1");
-        project.interfaces.insert(laser.id, laser);
+    }
+
+    /// Starts with the default project and does not save anything.
+    pub fn unsaved(reason: &str) -> Self {
+        let mut session = Self::with_project(starter_project());
+        session.save_failed = Some(reason.to_owned());
+        session
+    }
+
+    fn with_project(project: Project) -> Self {
         let mut session = Self {
             history: History::new(project),
             engine: LaserEngine::new(),
@@ -88,9 +111,27 @@ impl Session {
                 strobe: false,
             },
             error: None,
+            autosave: None,
+            save_failed: None,
         };
         session.sync();
         session
+    }
+
+    /// Why changes are currently not being saved.
+    pub fn save_problem(&mut self) -> Option<&str> {
+        if let Some(result) = self.autosave.as_ref().and_then(Autosave::poll) {
+            self.save_failed = result.err().map(|e| e.to_string());
+        }
+        self.save_failed.as_deref()
+    }
+
+    fn save(&mut self) {
+        if let Some(autosave) = &self.autosave
+            && let Err(error) = autosave.save(self.project().clone())
+        {
+            self.save_failed = Some(error.to_string());
+        }
     }
 
     pub fn project(&self) -> &Project {
@@ -104,7 +145,10 @@ impl Session {
 
     fn run(&mut self, command: Command) {
         match self.history.execute(command) {
-            Ok(()) => self.error = None,
+            Ok(()) => {
+                self.error = None;
+                self.save();
+            }
             Err(e) => self.error = Some(e.to_string()),
         }
         self.sync();
@@ -112,13 +156,17 @@ impl Session {
 
     pub fn undo(&mut self) {
         self.commit_draft();
-        self.history.undo();
+        if self.history.undo() {
+            self.save();
+        }
         self.sync();
     }
 
     pub fn redo(&mut self) {
         self.commit_draft();
-        self.history.redo();
+        if self.history.redo() {
+            self.save();
+        }
         self.sync();
     }
 
@@ -263,6 +311,28 @@ impl Session {
     }
 }
 
+impl Drop for Session {
+    fn drop(&mut self) {
+        // A control may still be held while the window closes.
+        self.commit_draft();
+    }
+}
+
+fn open_library(path: &Path) -> Result<(Autosave, Option<Project>), StorageError> {
+    let (store, project) = Store::open(path)?;
+    Ok((Autosave::start(store)?, project))
+}
+
+fn starter_project() -> Project {
+    let mut project = Project::default();
+    for shape in starter_shapes() {
+        project.shapes.insert(shape.id, shape);
+    }
+    let laser = InterfaceConfig::new("Laser 1");
+    project.interfaces.insert(laser.id, laser);
+    project
+}
+
 fn starter_shapes() -> Vec<Shape> {
     let shape = |name: &str, (r, g, b), geometry| {
         let color = Color::new(r, g, b);
@@ -326,7 +396,7 @@ mod tests {
 
     #[test]
     fn slider_movement_is_one_undo_step() {
-        let mut s = Session::new();
+        let mut s = Session::unsaved("test");
         let mut config = only_interface(&s);
         let id = config.id;
         for ms in 1..=50 {
@@ -344,7 +414,7 @@ mod tests {
 
     #[test]
     fn engine_follows_adding_removing_and_undo() {
-        let mut s = Session::new();
+        let mut s = Session::unsaved("test");
         let id = s.add_interface();
         assert_eq!(s.project().interfaces[&id].name, "Laser 2");
         assert!(s.engine.stats(id).is_some());
@@ -357,7 +427,7 @@ mod tests {
 
     #[test]
     fn unknown_driver_is_reported_and_the_rest_keeps_running() {
-        let mut s = Session::new();
+        let mut s = Session::unsaved("test");
         let mut broken = InterfaceConfig::new("Neu");
         broken.driver.id = "gibt-es-nicht".into();
         let id = broken.id;
@@ -365,6 +435,43 @@ mod tests {
         assert!(s.error.is_some());
         assert!(s.engine.stats(id).is_none());
         assert!(s.engine.stats(only_running(&s)).is_some());
+    }
+
+    #[test]
+    fn everything_is_back_after_a_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let mut s = Session::open(&library);
+        assert_eq!(s.save_problem(), None);
+        let second = s.add_interface();
+        let mut config = s.interface(second).unwrap().clone();
+        config.sync_offset_ms = -80.0;
+        s.edit_interface(config); // Still being dragged when the window closes.
+        let mut expected = s.project().clone();
+        expected.interfaces.get_mut(&second).unwrap().sync_offset_ms = -80.0;
+        drop(s);
+
+        let mut s = Session::open(&library);
+        assert_eq!(s.project(), &expected);
+        assert!(s.engine.stats(second).is_some(), "interfaces start again");
+        assert!(!s.engine.is_armed(), "but dark");
+        s.undo(); // Nothing to undo after a restart.
+        s.execute(Command::RemoveInterface(second));
+        drop(s);
+        assert_eq!(Session::open(&library).project().interfaces.len(), 1);
+    }
+
+    #[test]
+    fn unreadable_library_is_not_overwritten() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let content = "kein SQLite ".repeat(100);
+        std::fs::write(&library, &content).unwrap();
+        let mut s = Session::open(&library);
+        assert!(s.save_problem().is_some());
+        s.add_interface();
+        drop(s);
+        assert_eq!(std::fs::read_to_string(&library).unwrap(), content);
     }
 
     fn only_running(s: &Session) -> InterfaceId {

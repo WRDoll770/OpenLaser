@@ -18,8 +18,7 @@ pub struct App {
 }
 
 impl App {
-    pub fn new() -> Self {
-        let session = Session::new();
+    pub fn new(session: Session) -> Self {
         let selected = session.project().interfaces.keys().next().copied();
         Self { session, selected }
     }
@@ -27,6 +26,12 @@ impl App {
     pub fn show(&mut self, ui: &mut Ui) {
         self.keyboard(ui);
         Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        if let Some(problem) = self.session.save_problem() {
+            let text = format!("Änderungen werden nicht gespeichert. {problem}");
+            Panel::top("unsaved").show(ui, |ui| {
+                ui.colored_label(ui.visuals().warn_fg_color, text);
+            });
+        }
         Panel::left("shapes")
             .default_size(190.0)
             .show(ui, |ui| self.shapes(ui));
@@ -480,7 +485,10 @@ mod tests {
     fn harness() -> Harness<'static, App> {
         Harness::builder()
             .with_size(Vec2::new(1280.0, 800.0))
-            .build_ui_state(|ui, app: &mut App| app.show(ui), App::new())
+            .build_ui_state(
+                |ui, app: &mut App| app.show(ui),
+                App::new(Session::unsaved("Test.")),
+            )
     }
 
     fn click(h: &mut Harness<'_, App>, label: &str) {
@@ -584,7 +592,10 @@ mod tests {
         let mut h = Harness::builder()
             .with_size(Vec2::new(1280.0, 800.0))
             .wgpu()
-            .build_ui_state(|ui, app: &mut App| app.show(ui), App::new());
+            .build_ui_state(
+                |ui, app: &mut App| app.show(ui),
+                App::new(Session::unsaved("Test.")),
+            );
         click(&mut h, "+ Neues Interface");
         let session = &mut h.state_mut().session;
         let ids: Vec<_> = session.project().interfaces.keys().copied().collect();

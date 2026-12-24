@@ -15,7 +15,7 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 |---|---|---|---|
 | `core-model` | Datenmodell, Tempo-Map, Commands, Undo/Redo. Kein I/O, keine Threads. | – | vorhanden |
 | `laser-engine` | Effekte, Point-Optimizer, Safety-Guard, Treiber-Schnittstelle, ein Ausgabe-Thread pro Interface | `core-model` | vorhanden |
-| `storage` | SQLite-Library, Autosave, Export und Import | `core-model` | Phase 1 |
+| `storage` | SQLite-Library, Autosave, Export und Import | `core-model` | Library vorhanden, Export in Phase 2 |
 | `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Fenster vorhanden, wächst mit |
 | `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload | `core-model` | Phase 2 |
 | `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang | `core-model` | Phase 2 |
@@ -101,7 +101,11 @@ Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewert
 
 ### Speicherung
 
-SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `midi_bindings`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Der Export ist ein ZIP mit demselben JSON plus Audio.
+SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `midi_bindings`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Jede Änderung wird sofort im Hintergrund gespeichert, nur die Unterschiede und in einer Transaktion. Nach einem Absturz gilt der alte oder der neue Stand, nie eine Mischung. Beim Laden läuft alles durch dieselben Prüfungen wie eine Bearbeitung.
+
+Eine beschädigte, fremde oder zu neue Datei wird nicht angefasst: Das Programm startet dann ohne Speichern und zeigt den Grund an. Ein zweites Fenster kann dieselbe Library nicht öffnen. `MIGRATIONS` bringt ältere Dateien auf den neuen Stand.
+
+Der Export ist ein ZIP mit demselben JSON plus Audio.
 
 ## Automatische Show **(neu)**
 
