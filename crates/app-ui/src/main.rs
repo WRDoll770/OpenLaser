@@ -13,6 +13,7 @@ mod player;
 mod preview;
 mod separation;
 mod session;
+mod space;
 mod stage;
 mod stem_lanes;
 mod stems;

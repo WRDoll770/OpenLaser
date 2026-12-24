@@ -100,6 +100,13 @@ Szene → Effekte → Geometrie-Korrektur → PointOptimizer → SafetyGuard →
 
 Die Oberfläche zeigt genau die Bilder, die den Safety-Guard verlassen haben. Bei Blackout bekommt der Laser schwarze Bilder, und die Oberfläche zeigt abgedunkelt, was beim Scharfschalten käme. Das rechnet ein zweiter Guard aus, dessen Bilder nie zum Gerät gehen. Der Laser-Thread reicht sie in vier festen Puffern weiter, die im Kreis laufen. Kommt die Oberfläche nicht nach, werden Bilder ausgelassen, der Laser wartet nie.
 
+### 3D-Ansicht
+
+- `PlacedLaser` beschreibt, wo ein Laser steht: Position in Metern, Ausrichtung, Watt, Ablenkwinkel und das Interface, an dem er hängt. Mehrere Laser an einem Interface zeigen dasselbe. Wird das Interface entfernt, bleibt der Laser stehen und ist dunkel.
+- `app-ui/src/space.rs` zeichnet daraus die Strahlen, mit denselben Bildern wie die flache Vorschau, also nach dem Safety-Guard. Ruhende Spiegel ergeben helle Strahlen, schnelle Bewegungen dünne Flächen. Die Watt bestimmen nur, wie hell ein Laser neben den anderen aussieht.
+- Nichts davon ändert die Ausgabe. Die Ansicht ist auch keine Berechnung von Schutzabständen.
+- Koordinaten aus Sicht des Publikums: x nach rechts, y nach oben, z zum Publikum hin. Rechts im Bild des Lasers ist deshalb links für das Publikum.
+
 ### Treiber
 
 Hardware gibt es noch keine, mehrere Treiber sollen folgen. Ein neuer Treiber besteht aus:
@@ -140,7 +147,7 @@ Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewert
 
 ### Speicherung
 
-SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `midi_bindings`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Jede Änderung wird sofort im Hintergrund gespeichert, nur die Unterschiede und in einer Transaktion. Nach einem Absturz gilt der alte oder der neue Stand, nie eine Mischung. Beim Laden läuft alles durch dieselben Prüfungen wie eine Bearbeitung.
+SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `lasers`, `midi_bindings`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Jede Änderung wird sofort im Hintergrund gespeichert, nur die Unterschiede und in einer Transaktion. Nach einem Absturz gilt der alte oder der neue Stand, nie eine Mischung. Beim Laden läuft alles durch dieselben Prüfungen wie eine Bearbeitung.
 
 Eine beschädigte, fremde oder zu neue Datei wird nicht angefasst: Das Programm startet dann ohne Speichern und zeigt den Grund an. Ein zweites Fenster kann dieselbe Library nicht öffnen. `MIGRATIONS` bringt ältere Dateien auf den neuen Stand.
 

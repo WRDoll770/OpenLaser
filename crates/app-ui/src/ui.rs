@@ -18,6 +18,7 @@ use crate::midi::MidiWindow;
 use crate::mixes::MixWindow;
 use crate::preview;
 use crate::session::Session;
+use crate::space::Space;
 use crate::stem_lanes::StemLanes;
 use crate::stems::StemWindow;
 use crate::timecode::TimecodeWindow;
@@ -44,6 +45,7 @@ pub struct App {
     pub(crate) stems: StemWindow,
     pub(crate) stem_lanes: StemLanes,
     pub(crate) timecode: TimecodeWindow,
+    pub(crate) space: Space,
 }
 
 impl App {
@@ -65,6 +67,7 @@ impl App {
             stems: StemWindow::default(),
             stem_lanes: StemLanes::default(),
             timecode: TimecodeWindow::default(),
+            space: Space::default(),
         }
     }
 
@@ -103,7 +106,14 @@ impl App {
                 .default_size(430.0)
                 .show(ui, |ui| self.draw_panel(ui));
         }
-        egui::CentralPanel::default().show(ui, |ui| self.previews(ui));
+        egui::CentralPanel::default().show(ui, |ui| {
+            self.space_tools(ui);
+            if self.space.open {
+                self.space_view(ui);
+            } else {
+                self.previews(ui);
+            }
+        });
         self.midi_window(ui, top.response.rect.bottom());
         self.mix_window(ui, top.response.rect.bottom());
         self.stem_window(ui, top.response.rect.bottom());
@@ -116,6 +126,7 @@ impl App {
             self.session.commit_draft();
             self.commit_grid();
             self.commit_stems();
+            self.commit_laser();
         }
     }
 
@@ -476,6 +487,10 @@ impl App {
     }
 
     fn settings(&mut self, ui: &mut Ui) {
+        if self.space.open {
+            self.laser_settings(ui);
+            ui.separator();
+        }
         ui.horizontal(|ui| {
             ui.heading("Interface");
             if ui.button("+ Neues Interface").clicked() {
