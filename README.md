@@ -2,7 +2,7 @@
 
 Lasershow-Steuerung, DJ-Mix und Timecode-Player in Rust für macOS, Windows und Linux.
 
-**Stand:** Das Programmfenster zeigt Formen live auf mehreren simulierten Lasern. Speichern, Audio, MIDI und Treiber für echte Hardware fehlen noch, siehe [Roadmap](docs/ROADMAP.md).
+**Stand:** Das Programmfenster zeigt Formen live auf mehreren simulierten Lasern. Interfaces und Formen werden automatisch gespeichert. Audio, MIDI und Treiber für echte Hardware fehlen noch, siehe [Roadmap](docs/ROADMAP.md).
 
 Mit installiertem [Rust](https://rustup.rs) startet das Programm so:
 
@@ -11,6 +11,16 @@ cargo run --release -p app-ui
 ```
 
 Unter Linux mit X11 wird zusätzlich `libxkbcommon-x11` gebraucht (Ubuntu: `libxkbcommon-x11-0`).
+
+Die Library `library.sqlite` liegt hier:
+
+| System | Ordner |
+|---|---|
+| macOS | `~/Library/Application Support/OpenLaser` |
+| Windows | `%APPDATA%\OpenLaser\data` |
+| Linux | `~/.local/share/openlaser` |
+
+Mit der Umgebungsvariable `OPENLASER_LIBRARY` lässt sich eine andere Datei wählen.
 
 Für die Entwicklung:
 

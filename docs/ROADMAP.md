@@ -6,7 +6,7 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 
 - [x] Workspace, Datenmodell, Commands mit Undo/Redo, Tempo-Map
 - [x] Laser-Engine mit mehreren Interfaces, Sync-Offset, Safety-Guard und simuliertem Gerät
-- [ ] Library in SQLite
+- [x] Library in SQLite
 - [x] App-Fenster mit Vorschau, Interface-Einstellungen, Scharf und Blackout
 - [ ] Reihenfolge der Pfade und Farbverzögerung
 - [ ] Freihand-Zeichnen mit Glättung

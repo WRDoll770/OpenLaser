@@ -6,6 +6,17 @@ mod ui;
 
 use eframe::egui;
 
+/// `OPENLASER_LIBRARY` picks another file, for example for a second show.
+fn open_session() -> session::Session {
+    if let Some(path) = std::env::var_os("OPENLASER_LIBRARY") {
+        return session::Session::open(path.as_ref());
+    }
+    match directories::ProjectDirs::from("", "", "OpenLaser") {
+        Some(dirs) => session::Session::open(&dirs.data_dir().join("library.sqlite")),
+        None => session::Session::unsaved("Kein Benutzerordner gefunden."),
+    }
+}
+
 fn main() -> eframe::Result {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
@@ -16,6 +27,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "OpenLaser",
         options,
-        Box::new(|_| Ok(Box::new(ui::App::new()))),
+        Box::new(|_| Ok(Box::new(ui::App::new(open_session())))),
     )
 }

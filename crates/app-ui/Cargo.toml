@@ -14,8 +14,11 @@ workspace = true
 
 [dependencies]
 core-model = { version = "0.1.0", path = "../core-model" }
+directories = "6.0.0"
 eframe = "0.38.1"
 laser-engine = { version = "0.1.0", path = "../laser-engine" }
+storage = { version = "0.1.0", path = "../storage" }
 
 [dev-dependencies]
 egui_kittest = { version = "0.38.1", features = ["snapshot", "wgpu"] }
+tempfile = "3.27.0"
