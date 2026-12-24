@@ -188,7 +188,7 @@ fn parse(rows: &Rows) -> Result<Project, StorageError> {
                     "shapes" => Command::PutShape(serde_json::from_str(data)?),
                     "songs" => Command::PutSong(serde_json::from_str(data)?),
                     "interfaces" => Command::PutInterface(serde_json::from_str(data)?),
-                    "settings" => Command::PutTimecodeSettings(serde_json::from_str(data)?),
+                    "settings" => Command::PutMidiSettings(serde_json::from_str(data)?),
                     _ => Command::PutMidiBinding(serde_json::from_str(data)?),
                 });
             }
@@ -225,8 +225,8 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
         let data = serde_json::to_string(binding)?;
         rows.insert(("midi_bindings", id.clone()), (id, data));
     }
-    let data = serde_json::to_string(&project.timecode)?;
-    let id = "timecode".to_string();
+    let data = serde_json::to_string(&project.midi)?;
+    let id = "midi".to_string();
     rows.insert(("settings", id.clone()), (id, data));
     Ok(rows)
 }
@@ -234,8 +234,8 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
 #[cfg(test)]
 mod tests {
     use core_model::{
-        Color, Geometry, InterfaceConfig, LaserCue, MidiBinding, Point, SafetyZone, Shape,
-        ShowAction, Song, TempoMap, TimecodeSettings, VectorPath,
+        Color, Geometry, InterfaceConfig, LaserCue, MidiBinding, MidiSettings, Point, SafetyZone,
+        Shape, ShowAction, Song, TempoMap, VectorPath,
     };
     use tempfile::TempDir;
 
@@ -288,7 +288,7 @@ mod tests {
                     note: 60,
                     action: ShowAction::Play,
                 }),
-                Command::PutTimecodeSettings(TimecodeSettings {
+                Command::PutMidiSettings(MidiSettings {
                     follow: true,
                     ..Default::default()
                 }),

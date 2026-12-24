@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AnalysisState, CueId, InterfaceConfig, InterfaceId, LaserCue, MidiBinding, ModelError, Shape,
-    ShapeId, Song, SongId, TempoMap, TimecodeSettings,
+    AnalysisState, CueId, InterfaceConfig, InterfaceId, LaserCue, MidiBinding, MidiSettings,
+    ModelError, Shape, ShapeId, Song, SongId, TempoMap,
 };
 
 /// The complete editable state. Changed only through [`History::execute`].
@@ -15,7 +15,7 @@ pub struct Project {
     pub songs: BTreeMap<SongId, Song>,
     pub interfaces: BTreeMap<InterfaceId, InterfaceConfig>,
     pub midi_bindings: Vec<MidiBinding>,
-    pub timecode: TimecodeSettings,
+    pub midi: MidiSettings,
 }
 
 /// The song that belongs to a timecode, and the one after it.
@@ -53,7 +53,7 @@ pub enum Command {
         channel: u8,
         note: u8,
     },
-    PutTimecodeSettings(TimecodeSettings),
+    PutMidiSettings(MidiSettings),
     /// All or nothing, and a single undo step.
     Batch(Vec<Command>),
 }
@@ -191,8 +191,8 @@ impl Project {
                     .ok_or(missing("MIDI binding"))?;
                 Command::PutMidiBinding(self.midi_bindings.remove(at))
             }
-            Command::PutTimecodeSettings(settings) => {
-                Command::PutTimecodeSettings(std::mem::replace(&mut self.timecode, settings))
+            Command::PutMidiSettings(settings) => {
+                Command::PutMidiSettings(std::mem::replace(&mut self.midi, settings))
             }
             Command::Batch(commands) => {
                 let mut undo = Vec::with_capacity(commands.len());
@@ -225,7 +225,7 @@ impl Project {
             .chain(songs)
             .chain(interfaces)
             .chain(bindings)
-            .chain([Command::PutTimecodeSettings(self.timecode)])
+            .chain([Command::PutMidiSettings(self.midi)])
             .collect()
     }
 

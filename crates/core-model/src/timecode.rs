@@ -4,16 +4,6 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-/// How the app works together with devices that send or need timecode.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct TimecodeSettings {
-    /// Songs with a timecode start obey incoming timecode.
-    pub follow: bool,
-    /// For showing and entering times.
-    pub frame_rate: FrameRate,
-}
-
 /// Frames per second of the timecode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

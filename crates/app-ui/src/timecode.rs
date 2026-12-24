@@ -1,9 +1,11 @@
 //! Following the timecode of another device, and the window for it.
 
 use audio_engine::DeckState;
-use core_model::{Command, FrameRate, Song, SongId, Timecode, TimecodeSettings, Transport};
+use core_model::{
+    Command, FrameRate, MidiSettings, SendTimecode, Song, SongId, Timecode, Transport,
+};
 use eframe::egui::{self, ComboBox, Grid, TextEdit, Ui};
-use midi_sync::{Anchor, Follower, Tick};
+use midi_sync::{Anchor, Follower, InputInfo, Tick};
 use show_control::Rig;
 
 use crate::stage::Control;
@@ -76,7 +78,7 @@ pub fn follow_timecode(control: &mut Control, now_s: f64) {
     let was_in_charge = stage.timecode.in_charge;
     stage.timecode.in_charge = false;
     let position_s = stage.timecode.position_s;
-    if !project.timecode.follow {
+    if !project.midi.follow {
         if was_in_charge && let Some(player) = &mut stage.player {
             player.stop_following();
         }
@@ -145,10 +147,18 @@ pub struct TimecodeWindow {
 
 fn rate_name(rate: FrameRate) -> &'static str {
     match rate {
-        FrameRate::Fps24 => "24 Bilder",
-        FrameRate::Fps25 => "25 Bilder",
-        FrameRate::Fps30Drop => "29,97 Bilder (Drop Frame)",
-        FrameRate::Fps30 => "30 Bilder",
+        FrameRate::Fps24 => "24 Bilder pro Sekunde",
+        FrameRate::Fps25 => "25 Bilder pro Sekunde",
+        FrameRate::Fps30Drop => "29,97 (Drop Frame)",
+        FrameRate::Fps30 => "30 Bilder pro Sekunde",
+    }
+}
+
+fn send_name(send: SendTimecode) -> &'static str {
+    match send {
+        SendTimecode::Off => "Aus",
+        SendTimecode::Own => "Stelle im laufenden Song",
+        SendTimecode::Thru => "Eingehenden weitergeben",
     }
 }
 
@@ -177,7 +187,7 @@ impl App {
     }
 
     fn timecode_settings(&mut self, ui: &mut Ui) {
-        let old = self.session.project().timecode.clone();
+        let old = self.session.project().midi.clone();
         let mut new = old.clone();
         ui.checkbox(&mut new.follow, "Eingehendem Timecode folgen")
             .on_hover_text(
@@ -197,7 +207,7 @@ impl App {
                 .labelled_by(label.id);
         });
         if new != old {
-            self.session.execute(Command::PutTimecodeSettings(new));
+            self.session.execute(Command::PutMidiSettings(new));
         }
         let (running, position_s) = {
             let input = &self.session.control().rig.timecode;
@@ -212,10 +222,61 @@ impl App {
             }
         };
         ui.separator();
+        self.sending(ui);
+        ui.separator();
         self.timecode_starts(ui, &old, position_s);
     }
 
-    fn timecode_starts(&mut self, ui: &mut Ui, settings: &TimecodeSettings, now_s: Option<f64>) {
+    fn sending(&mut self, ui: &mut Ui) {
+        let old = &self.session.project().midi;
+        let mut new = old.clone();
+        ui.horizontal(|ui| {
+            let label = ui.label("Timecode senden");
+            ComboBox::from_id_salt("send")
+                .selected_text(send_name(new.send_timecode))
+                .width(230.0)
+                .show_ui(ui, |ui| {
+                    for send in [SendTimecode::Off, SendTimecode::Own, SendTimecode::Thru] {
+                        ui.selectable_value(&mut new.send_timecode, send, send_name(send));
+                    }
+                })
+                .response
+                .labelled_by(label.id);
+        });
+        ui.label("Diese Geräte bekommen Timecode und die Noten der Cues:");
+        let mut devices = self.session.control().rig.midi.outputs.clone();
+        for name in &new.outputs {
+            if !devices.iter().any(|d| d.name == *name) {
+                devices.push(InputInfo {
+                    name: name.clone(),
+                    problem: Some("nicht angeschlossen".into()),
+                });
+            }
+        }
+        if cfg!(unix) {
+            ui.weak("Programme auf diesem Computer finden den Eingang „OpenLaser“.");
+        } else if devices.is_empty() {
+            ui.weak("Kein MIDI-Gerät gefunden.");
+        }
+        for device in devices {
+            let mut on = new.outputs.contains(&device.name);
+            let text = match &device.problem {
+                Some(problem) if on => format!("{} ({problem})", device.name),
+                _ => device.name.clone(),
+            };
+            if ui.checkbox(&mut on, text).changed() {
+                new.outputs.retain(|name| *name != device.name);
+                if on {
+                    new.outputs.push(device.name);
+                }
+            }
+        }
+        if new != *old {
+            self.session.execute(Command::PutMidiSettings(new));
+        }
+    }
+
+    fn timecode_starts(&mut self, ui: &mut Ui, settings: &MidiSettings, now_s: Option<f64>) {
         ui.strong("Wann beginnt welcher Song?");
         ui.weak("Stunden:Minuten:Sekunden:Bilder. Ein leeres Feld nimmt den Song heraus.");
         let songs = self.session.project().songs.values();
@@ -247,9 +308,9 @@ impl App {
                         };
                         let label = ui.label(&title);
                         let field = TextEdit::singleline(&mut text)
-                            .desired_width(110.0)
+                            .id_salt(("start", id))
                             .hint_text("--:--:--:--");
-                        let field = ui.add(field).labelled_by(label.id);
+                        let field = ui.add_sized([110.0, 20.0], field).labelled_by(label.id);
                         self.timecode.editing = other;
                         if field.has_focus() {
                             self.timecode.editing = Some((id, text));
@@ -345,7 +406,7 @@ mod tests {
         assert!(run(false, &mut output, 0.0).is_empty(), "not switched on");
         edit(
             &mut h,
-            Command::PutTimecodeSettings(TimecodeSettings {
+            Command::PutMidiSettings(MidiSettings {
                 follow: true,
                 ..Default::default()
             }),
@@ -383,5 +444,25 @@ mod tests {
         assert_eq!(enter("1:00:00:05"), Some(3600.2));
         assert_eq!(enter("unsinn"), Some(3600.2));
         assert_eq!(enter("2:30"), Some(150.0));
+    }
+
+    #[test]
+    fn devices_to_send_to_are_chosen_by_name() {
+        let (mut h, _output, _song) = with_song();
+        let device = |name: &str| InputInfo {
+            name: name.into(),
+            problem: None,
+        };
+        h.state().session.control().rig.midi.outputs = vec![device("Pult"), device("Synth")];
+        click(&mut h, "Timecode");
+        click(&mut h, "Pult");
+        let chosen = |app: &App| app.session.project().midi.outputs.clone();
+        assert_eq!(chosen(h.state()), ["Pult"]);
+        // Unplugged devices stay chosen and can be taken out.
+        h.state().session.control().rig.midi.outputs.clear();
+        h.run_steps(2);
+        assert!(h.query_by_label("Synth").is_none());
+        click(&mut h, "Pult (nicht angeschlossen)");
+        assert!(chosen(h.state()).is_empty());
     }
 }

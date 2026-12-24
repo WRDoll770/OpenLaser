@@ -265,7 +265,7 @@ fn describe(project: &Project, action: &ShowAction) -> String {
 }
 
 /// Programs disagree on octave numbers, so the plain number is shown as well.
-fn note_name(channel: u8, note: u8) -> String {
+pub(crate) fn note_name(channel: u8, note: u8) -> String {
     const NAMES: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];

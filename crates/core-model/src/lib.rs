@@ -18,8 +18,8 @@ mod tempo;
 mod timecode;
 mod transport;
 
-pub use control::{MidiBinding, ShowAction};
-pub use cue::{CueOrigin, LaserCue, Targets};
+pub use control::{MidiBinding, MidiSettings, SendTimecode, ShowAction};
+pub use cue::{CueNote, CueOrigin, LaserCue, Targets};
 pub use effects::{Effects, Lfo, Param, ResolvedEffects, Strobe, Waveform};
 pub use geometry::{Color, Geometry, Point, Shape, VectorPath};
 pub use ids::{CueId, InterfaceId, ShapeId, SongId};
@@ -32,7 +32,7 @@ pub use project::{AtTimecode, Command, History, Project};
 pub use song::{AnalysisState, Song, StemState};
 pub use stroke::StrokeSmoothing;
 pub use tempo::{BarPosition, MeterChange, TempoMap, WarpMarker};
-pub use timecode::{FrameRate, Timecode, TimecodeSettings};
+pub use timecode::{FrameRate, Timecode};
 pub use transport::Transport;
 
 /// Why a value was rejected by the model.

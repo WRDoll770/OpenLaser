@@ -284,6 +284,7 @@ pub(crate) mod tests {
             effects: Default::default(),
             targets: Targets::All,
             origin: None,
+            note: None,
         }];
         session.act(&ShowAction::Load { song: id });
         session.execute(Command::PutSong(Box::new(song)));
