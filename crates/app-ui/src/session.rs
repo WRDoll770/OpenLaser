@@ -1,20 +1,22 @@
 //! Application state without any drawing: keeps the laser engine in step with
 //! the project, whichever way the project was changed.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, MutexGuard};
 
 use audio_engine::{AudioError, probe};
 use core_model::{
-    Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo, Param, Point,
-    Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe, Targets, VectorPath, Waveform,
+    AnalysisState, Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo,
+    Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe, Targets, VectorPath,
+    Waveform,
 };
 use laser_engine::{DriverRegistry, EngineError};
 use show_control::Trigger;
 use storage::{Autosave, StorageError, Store};
 
+use crate::analysis::{Analyzer, Job, Loudness};
 use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
 
 /// Quick effects for all live shapes.
@@ -75,6 +77,10 @@ pub struct Session {
     look: LiveLook,
     imports: (Sender<Imported>, Receiver<Imported>),
     importing: usize,
+    analyzer: Analyzer,
+    analyzing: BTreeSet<SongId>,
+    /// Songs read since the program was started.
+    loudness: BTreeMap<SongId, Arc<Loudness>>,
     /// Last problem, for display.
     pub error: Option<String>,
     /// `None` if the library could not be opened; the file is then not touched.
@@ -95,6 +101,13 @@ impl Session {
                 session.autosave = Some(autosave);
                 if is_new {
                     session.save();
+                }
+                // Whatever was not finished last time.
+                let songs: Vec<_> = session.project().songs.keys().copied().collect();
+                for id in songs {
+                    if session.wants_tempo(id) {
+                        session.analyze(id, false);
+                    }
                 }
                 session
             }
@@ -126,6 +139,9 @@ impl Session {
             },
             imports: channel(),
             importing: 0,
+            analyzer: Analyzer::new(),
+            analyzing: BTreeSet::new(),
+            loudness: BTreeMap::new(),
             error: None,
             autosave: None,
             save_failed: None,
@@ -201,18 +217,107 @@ impl Session {
         while let Ok((file, result)) = self.imports.1.try_recv() {
             self.importing -= 1;
             match result {
-                Ok(song) => self.execute(Command::PutSong(Box::new(song))),
+                Ok(song) => {
+                    let id = song.id;
+                    self.execute(Command::PutSong(Box::new(song)));
+                    self.analyze(id, false);
+                }
                 Err(error) => {
                     let name = file.file_name().unwrap_or_default().to_string_lossy();
                     self.error = Some(format!("{name}: {error}"));
                 }
             }
         }
+        self.poll_analysis();
         let mut control = self.control.lock();
         control.rig.poll();
         if let Some(error) = control.rig.error.take() {
             self.error = Some(error);
         }
+    }
+
+    fn poll_analysis(&mut self) {
+        while let Some(done) = self.analyzer.poll() {
+            let id = done.song;
+            self.analyzing.remove(&id);
+            let Some(song) = self.project().songs.get(&id).cloned() else {
+                continue; // Removed in the meantime.
+            };
+            self.loudness.insert(id, done.loudness);
+            match done.tempo {
+                None => {}
+                Some(Ok(map)) if done.replace => {
+                    let song = Song {
+                        analysis: AnalysisState::Ready,
+                        tempo_map: Some(map),
+                        ..song
+                    };
+                    self.execute(Command::PutSong(Box::new(song)));
+                }
+                // The present map is better than none.
+                Some(Err(reason)) if done.replace && song.tempo_map.is_some() => {
+                    self.error = Some(format!("{}: {reason}", song.title));
+                }
+                Some(result) => {
+                    self.history.set_analysis(id, result);
+                    self.save();
+                    self.project_changed();
+                }
+            }
+        }
+        let player = |c: MutexGuard<'_, Control>| c.rig.player.as_ref()?.status().song;
+        if let Some(id) = player(self.control())
+            && !self.loudness.contains_key(&id)
+        {
+            if self.analyzing.contains(&id) {
+                self.analyzer.hurry(id);
+            } else {
+                self.analyze(id, true);
+            }
+        }
+    }
+
+    fn wants_tempo(&self, id: SongId) -> bool {
+        let song = self.project().songs.get(&id);
+        song.is_some_and(|s| s.tempo_map.is_none() && s.analysis == AnalysisState::NotAnalyzed)
+    }
+
+    fn analyze(&mut self, id: SongId, urgent: bool) {
+        self.start_analysis(id, self.wants_tempo(id), false, urgent);
+    }
+
+    /// Looks for the tempo once more, because the user asks for it.
+    pub fn find_tempo_again(&mut self, id: SongId) {
+        self.start_analysis(id, true, true, true);
+    }
+
+    fn start_analysis(&mut self, id: SongId, find_tempo: bool, replace: bool, urgent: bool) {
+        let Some(song) = self.project().songs.get(&id) else {
+            return;
+        };
+        let job = Job {
+            song: id,
+            file: song.audio_file.clone(),
+            find_tempo,
+            replace,
+        };
+        match self.analyzer.add(job, urgent) {
+            Ok(()) => drop(self.analyzing.insert(id)),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    pub fn is_analyzing(&self, id: SongId) -> bool {
+        self.analyzing.contains(&id)
+    }
+
+    /// Number of songs still to be read.
+    pub fn analyses_left(&self) -> usize {
+        self.analyzing.len()
+    }
+
+    pub fn loudness(&self, id: SongId) -> Option<Arc<Loudness>> {
+        self.loudness.get(&id).cloned()
     }
 
     pub fn song_title(&self, id: SongId) -> &str {

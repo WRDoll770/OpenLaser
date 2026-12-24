@@ -8,6 +8,11 @@ on:
 permissions:
   contents: read
 
+# Only the latest state is worth paid minutes.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_TERM_COLOR: always
 

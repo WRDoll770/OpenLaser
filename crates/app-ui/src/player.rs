@@ -7,7 +7,7 @@ use eframe::egui::{Align, Button, Layout, RichText, Slider, Ui, Vec2};
 use crate::ui::App;
 
 impl App {
-    fn player_status(&self) -> PlayerStatus {
+    pub(crate) fn player_status(&self) -> PlayerStatus {
         let control = self.session.control();
         let player = control.rig.player.as_ref();
         player.map(|p| p.status()).unwrap_or_default()
@@ -77,6 +77,11 @@ impl App {
             0 => {}
             1 => drop(ui.weak("1 Datei wird gelesen")),
             n => drop(ui.weak(format!("{n} Dateien werden gelesen"))),
+        }
+        match self.session.analyses_left() {
+            0 => {}
+            1 => drop(ui.weak("1 Song wird analysiert")),
+            n => drop(ui.weak(format!("{n} Songs werden analysiert"))),
         }
         let import = Button::new("+ Songs importieren");
         if ui

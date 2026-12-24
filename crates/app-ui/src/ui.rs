@@ -14,6 +14,7 @@ use crate::file_dialog::FileDialog;
 use crate::midi::MidiWindow;
 use crate::preview;
 use crate::session::Session;
+use crate::timeline::Timeline;
 
 const RED: Color32 = Color32::from_rgb(200, 40, 40);
 const GREEN: Color32 = Color32::from_rgb(40, 140, 70);
@@ -27,6 +28,7 @@ pub struct App {
     selected: Option<InterfaceId>,
     drawing: Option<Drawing>,
     pub(crate) midi: MidiWindow,
+    pub(crate) timeline: Timeline,
 }
 
 impl App {
@@ -40,6 +42,7 @@ impl App {
             selected,
             drawing: None,
             midi: MidiWindow::default(),
+            timeline: Timeline::default(),
         }
     }
 
@@ -55,6 +58,7 @@ impl App {
             });
         }
         Panel::bottom("player").show(ui, |ui| self.player_bar(ui));
+        self.timeline(ui);
         Panel::left("shapes").default_size(220.0).show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| {
                 self.songs(ui);
@@ -78,6 +82,7 @@ impl App {
         let ctx = ui.ctx();
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.text_edit_focused() {
             self.session.commit_draft();
+            self.commit_grid();
         }
         ctx.request_repaint_after(Duration::from_millis(16));
     }
