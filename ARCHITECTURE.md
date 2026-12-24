@@ -20,7 +20,8 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 | `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload, Songposition für die Laser | `core-model` | vorhanden |
 | `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang, gehaltene Formen | `core-model` | vorhanden |
 | `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | vorhanden |
-| `analysis-offline` | Tempo-Map, Stems über ONNX (`ort`), Übergänge | `core-model` | Phase 2 bis 4 |
+| `analysis-offline` | Tempo-Map, Übergänge | `core-model` | Phase 2 bis 4 |
+| `stem-separation` | Trennt Songs in Drums, Bass, Gesang und Rest, siehe [`docs/stem-model.md`](docs/stem-model.md) | keine | Phase 3 |
 | `mcp-server` | Zugang für KI-Assistenten (MCP über stdio), abschaltbar | `core-model` | vorhanden |
 
 Crates werden angelegt, sobald ihr Arbeitspaket beginnt. `show-control` kommt gegenüber dem Briefing dazu, damit der automatische Show-Ablauf ohne Audio- und MIDI-Hardware testbar ist. Außer `app-ui` kennt kein Crate ein anderes als `core-model`.
