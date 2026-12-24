@@ -1,7 +1,7 @@
 //! Window for playing several songs into each other.
 
 use analysis_offline::Transition;
-use audio_engine::{DeckState, PlayerStatus};
+use audio_engine::{DeckState, PlayerStatus, StemPlay};
 use core_model::{Command, Mix, MixPart, ModelError, ShowAction, Song, SongId, TempoMap};
 use eframe::egui::{
     self, Button, ComboBox, DragValue, ProgressBar, Rect, ScrollArea, Sense, TextEdit, Ui,
@@ -38,7 +38,7 @@ pub struct MixWindow {
     /// What the player calls this mix.
     preview: SongId,
     /// The state that the player has loaded.
-    heard: Option<Mix>,
+    heard: Option<(Mix, Vec<StemPlay>)>,
     /// Where the tracks were drawn.
     pub(crate) area: Rect,
     /// The mix being changed, otherwise a new one is made.
@@ -612,8 +612,15 @@ impl App {
         (status.song == Some(self.mixes.preview)).then_some(status)
     }
 
+    /// All that decides how the mix sounds.
+    fn audible(&self, plan: &Plan) -> (Mix, Vec<StemPlay>) {
+        let songs = &self.session.project().songs;
+        let songs = plan.mix.parts.iter().filter_map(|p| songs.get(&p.song));
+        (plan.mix.clone(), songs.map(StemPlay::of).collect())
+    }
+
     fn listen(&mut self, plan: &Plan) {
-        if self.preview_status().is_some() && self.mixes.heard.as_ref() == Some(&plan.mix) {
+        if self.preview_status().is_some() && self.mixes.heard == Some(self.audible(plan)) {
             self.session.act(&ShowAction::TogglePlay);
         } else {
             self.load_preview(plan, self.mixes.cursor_s);
@@ -627,7 +634,7 @@ impl App {
         let (id, edits) = (self.mixes.preview, self.mixes.edits);
         let position_s = position_s.min(plan.duration_s());
         self.session.listen_to_mix(id, what, edits, position_s);
-        self.mixes.heard = Some(plan.mix.clone());
+        self.mixes.heard = Some(self.audible(plan));
     }
 
     /// Whatever is changed can be heard as soon as the mouse lets go.
@@ -645,7 +652,7 @@ impl App {
         };
         self.mixes.cursor_s = status.position_s;
         let changing = ui.input(|i| i.pointer.any_down()) || ui.ctx().text_edit_focused();
-        if !changing && self.mixes.heard.as_ref() != Some(&plan.mix) {
+        if !changing && self.mixes.heard != Some(self.audible(plan)) {
             self.load_preview(plan, status.position_s);
             if status.state == DeckState::Playing {
                 self.session.act(&ShowAction::Play);

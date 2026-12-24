@@ -116,6 +116,11 @@ impl StemPlay {
         Self::new(song.stem_mix, &song.stem_curves, song.tempo_map.as_ref())
     }
 
+    /// Sounds like the original.
+    pub fn is_neutral(&self) -> bool {
+        self.mix == StemMix::default() && !self.has_curves()
+    }
+
     fn has_curves(&self) -> bool {
         self.curves.as_flattened().iter().any(|c| !c.is_empty())
     }
