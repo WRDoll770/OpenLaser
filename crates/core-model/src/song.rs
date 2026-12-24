@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{LaserCue, Mix, ModelError, SongId, TempoMap, ensure};
+use crate::{LaserCue, Mix, ModelError, SongId, StemMix, TempoMap, ensure};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -43,6 +43,9 @@ pub struct Song {
     pub analysis: AnalysisState,
     #[serde(default)]
     pub stems: StemState,
+    /// How the stems are played.
+    #[serde(default)]
+    pub stem_mix: StemMix,
     /// Present once analysed or once the user has set a grid by hand.
     #[serde(default)]
     pub tempo_map: Option<TempoMap>,
@@ -66,6 +69,7 @@ impl Song {
             duration_s,
             analysis: AnalysisState::default(),
             stems: StemState::default(),
+            stem_mix: StemMix::default(),
             tempo_map: None,
             cues: Vec::new(),
             mix: None,
@@ -125,6 +129,7 @@ impl Song {
             "timecode start must be within a day",
         )?;
         self.mix.as_ref().map_or(Ok(()), Mix::validate)?;
+        self.stem_mix.validate()?;
         self.cues.iter().try_for_each(LaserCue::validate)
     }
 }

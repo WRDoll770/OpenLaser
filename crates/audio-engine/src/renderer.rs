@@ -1,7 +1,9 @@
+use core_model::StemMix;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::decode::Frame;
 use crate::sinc::Sinc;
+use crate::stems::Mixer;
 use crate::track::{Next, Stream};
 
 /// Short fade against clicks when the sound is interrupted.
@@ -16,6 +18,8 @@ pub(crate) enum Command {
     /// Speed, `1.0` = original. Changes the pitch as well.
     Speed(f64),
     Volume(f32),
+    /// For the stems of the current song.
+    Stems(StemMix),
 }
 
 /// State at the first frame of one callback.
@@ -45,8 +49,16 @@ pub(crate) struct RendererLink {
     pub garbage: Consumer<Box<Stream>>,
 }
 
+/// Like [`Next`], but mixed.
+enum Sound {
+    Frame(Frame),
+    NotReady,
+    End,
+}
+
 struct Voice {
     stream: Box<Stream>,
+    mixer: Mixer,
     gain: f32,
     /// Frames around the current one, which is number [`Voice::CENTRE`].
     line: [Frame; Sinc::TAPS],
@@ -71,6 +83,7 @@ impl Voice {
             after_end: 0,
             frame: stream.song_frame(),
             phase: 0.0,
+            mixer: Mixer::new(&stream.mix, stream.rate),
             stream,
         }
     }
@@ -79,11 +92,11 @@ impl Voice {
         self.frame as f64 + self.phase
     }
 
-    fn next(&mut self, sinc: &Sinc, speed: f64) -> Next {
+    fn next(&mut self, sinc: &Sinc, speed: f64) -> Sound {
         while self.missing > 0 {
             let frame = match self.stream.next() {
-                Next::Frame(frame) => frame,
-                Next::NotReady => return Next::NotReady,
+                Next::Frame(layers) => self.mixer.run(layers),
+                Next::NotReady => return Sound::NotReady,
                 Next::End => {
                     self.after_end += 1;
                     [0.0; 2]
@@ -94,14 +107,14 @@ impl Voice {
             self.missing -= 1;
         }
         if self.after_end >= Self::AHEAD {
-            return Next::End;
+            return Sound::End;
         }
         let frame = sinc.at(&self.line, Self::CENTRE as f64 + self.phase);
         self.phase += speed;
         self.missing = self.phase as usize;
         self.phase -= self.missing as f64;
         self.frame += self.missing as u64;
-        Next::Frame(frame)
+        Sound::Frame(frame)
     }
 }
 
@@ -235,6 +248,11 @@ impl Renderer {
             Command::StartAt(at) => self.start_at = Some(at),
             Command::Speed(speed) => self.speed = speed,
             Command::Volume(volume) => self.volume = volume,
+            Command::Stems(mix) => {
+                if let Some(voice) = &mut self.current {
+                    voice.mixer.set(&mix);
+                }
+            }
         }
     }
 
@@ -254,12 +272,12 @@ impl Renderer {
                 (voice.gain + step).min(1.0)
             };
             match voice.next(&self.sinc, self.speed) {
-                Next::Frame(frame) => add(&mut sum, frame, voice.gain),
-                Next::NotReady => {
+                Sound::Frame(frame) => add(&mut sum, frame, voice.gain),
+                Sound::NotReady => {
                     self.underruns = self.underruns.saturating_add(1);
                     voice.gain = 0.0;
                 }
-                Next::End => self.ended = true,
+                Sound::End => self.ended = true,
             }
         }
 
@@ -268,9 +286,9 @@ impl Renderer {
             let frame = if voice.gain > 0.0 {
                 voice.next(&self.sinc, self.speed)
             } else {
-                Next::End
+                Sound::End
             };
-            if let Next::Frame(frame) = frame {
+            if let Sound::Frame(frame) = frame {
                 add(&mut sum, frame, voice.gain);
             } else {
                 let done = self.leaving.take();
@@ -301,8 +319,11 @@ fn add(sum: &mut Frame, frame: Frame, gain: f32) {
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
+
+    use core_model::StemLevel;
 
     use super::*;
     use crate::track::Track;
@@ -310,18 +331,26 @@ mod tests {
     #[test]
     fn callback_neither_allocates_nor_frees() {
         let click = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/files/click.flac");
-        let track = Track::load(click.as_ref(), 8000, 0.0).unwrap();
+        let track = Track::load(&Path::new(click).into(), 8000, 0.0).unwrap();
         let (errors, _keep) = channel();
         let (mut renderer, mut link) = Renderer::new();
         renderer.begin_session(8000);
+        let filtered = StemLevel {
+            filter: -0.5,
+            ..StemLevel::default()
+        };
         for id in 0..100 {
             // More song changes than the way back can hold.
-            let stream = track.stream(id, 0.0, errors.clone());
+            let stream = track.stream(id, 0.0, StemMix::default(), errors.clone());
             let commands = [
                 Command::Switch(Some(stream)),
                 Command::Playing(true),
                 Command::Volume(0.5),
                 Command::Speed(1.001),
+                Command::Stems(StemMix {
+                    bass: filtered,
+                    ..StemMix::default()
+                }),
             ];
             for command in commands {
                 assert!(link.commands.push(command).is_ok());

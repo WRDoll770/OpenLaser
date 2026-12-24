@@ -355,8 +355,26 @@ impl Resampling {
 pub fn read_mono(
     path: &Path,
     rate: u32,
-    mut progress: impl FnMut(f64) -> bool,
+    progress: impl FnMut(f64) -> bool,
 ) -> Result<Option<Vec<f32>>, AudioError> {
+    read(path, rate, |[left, right]| (left + right) / 2.0, progress)
+}
+
+/// The same in stereo.
+pub fn read_stereo(
+    path: &Path,
+    rate: u32,
+    progress: impl FnMut(f64) -> bool,
+) -> Result<Option<Vec<Frame>>, AudioError> {
+    read(path, rate, |frame| frame, progress)
+}
+
+fn read<T>(
+    path: &Path,
+    rate: u32,
+    convert: impl Fn(Frame) -> T,
+    mut progress: impl FnMut(f64) -> bool,
+) -> Result<Option<Vec<T>>, AudioError> {
     let mut source = Source::open(path, rate, 0.0)?;
     let mut samples = Vec::new();
     let mut chunk = Vec::new();
@@ -364,7 +382,7 @@ pub fn read_mono(
     while more {
         chunk.clear();
         more = source.read(&mut chunk)?;
-        samples.extend(chunk.iter().map(|[left, right]| (left + right) / 2.0));
+        samples.extend(chunk.iter().map(|frame| convert(*frame)));
         if !progress(samples.len() as f64 / f64::from(rate)) {
             return Ok(None);
         }

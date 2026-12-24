@@ -4,9 +4,10 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use audio_engine::{
-    AudioError, AudioPlayer, DeckState, ManualOutput, PlayerEvent, PreloadState, probe,
+    AudioError, AudioPlayer, DeckState, ManualOutput, PlayerEvent, PreloadState, Sound, StemFiles,
+    StemWriter, probe, read_stereo,
 };
-use core_model::{SongId, Transport};
+use core_model::{SongId, StemMix, Transport};
 
 /// Writes a 16 bit WAV file.
 fn wav(path: &Path, rate: u32, channels: u16, frames: usize, sample: impl Fn(usize) -> f32) {
@@ -103,8 +104,8 @@ impl Rig {
         }
     }
 
-    fn load(&mut self, song: SongId, path: &Path) {
-        self.player.load(song, path);
+    fn load(&mut self, song: SongId, sound: impl Into<Sound>) {
+        self.player.load(song, sound);
         self.wait_for(|e| *e == PlayerEvent::Loaded(song));
     }
 }
@@ -436,4 +437,74 @@ fn follows_an_external_clock() {
     rig.render(80);
     let played = rig.player.status().position_s - before;
     assert!((played - 1.0).abs() < 1e-6, "back at the usual speed");
+}
+
+/// Whatever is taken away must be gone completely, so the stems have to run
+/// exactly in step with the song, whatever its format and wherever it starts.
+#[test]
+fn stems_run_in_step_with_the_song() {
+    for rate in [44_100, 48_000] {
+        for ending in ["flac", "mp3", "m4a", "ogg", "wav"] {
+            let mut rig = Rig::new(rate);
+            let file = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/files/click");
+            let mut file = file.with_extension(ending);
+            if ending == "wav" {
+                // The stems have another sample rate than this one.
+                file = rig.file("a.wav");
+                let turn = std::f32::consts::TAU * 10_000.0 / 48_000.0;
+                let fade = |i: usize| (i.min(144_000 - i) as f32 / 1000.0).min(1.0);
+                wav(&file, 48_000, 2, 144_000, |i| {
+                    (i as f32 * turn).sin() * 0.6 * fade(i)
+                });
+            }
+            let whole = read_stereo(&file, 44_100, |_| true).unwrap().unwrap();
+            let silence = vec![[0.0; 2]; whole.len()];
+            let stems = StemFiles::in_folder(rig.file("stems"));
+            assert!(!stems.exist());
+            let mut writer = StemWriter::create(&stems, 44_100).unwrap();
+            writer.write([&whole, &silence, &silence]).unwrap();
+            writer.finish().unwrap();
+            assert!(stems.exist());
+
+            let song = SongId::new();
+            let stems = Some(stems);
+            rig.load(song, Sound { file, stems });
+            assert!(rig.player.status().has_stems);
+            rig.player.play();
+            let loudest = |sound: Vec<[f32; 2]>| {
+                let samples = sound.as_flattened().iter();
+                samples.fold(0.0f32, |max, s| max.max(s.abs()))
+            };
+            let second = rate as usize;
+            assert!(loudest(rig.render(second * 3 / 2)) > 0.5);
+            let mut mix = StemMix::default();
+            mix.drums.mute = true;
+            rig.player.set_stem_mix(song, mix);
+            rig.render(second / 50);
+            for start_s in [0.0, 0.9, 0.4321] {
+                rig.player.seek(start_s);
+                let ready = |rig: &Rig| rig.player.status().position_s;
+                let start = Instant::now();
+                while (ready(&rig) - start_s).abs() > 1e-3 {
+                    assert!(start.elapsed() < Duration::from_secs(20));
+                    rig.poll();
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                let left = loudest(rig.render(second));
+                println!("{ending} {rate} from {start_s}: {left}");
+                assert!(left < 0.002, "{ending} {rate} from {start_s}: {left}");
+            }
+        }
+    }
+}
+
+#[test]
+fn song_plays_without_its_stems() {
+    let mut rig = Rig::new(8000);
+    let file = rig.level("a.wav", 2.0, 0.5);
+    let stems = Some(StemFiles::in_folder(rig.file("weg")));
+    rig.load(SongId::new(), Sound { file, stems });
+    assert!(!rig.player.status().has_stems);
+    rig.player.play();
+    assert_eq!(rig.render(1000)[500], [0.5; 2]);
 }
