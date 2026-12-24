@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
 use rubato::audioadapter_buffers::direct::InterleavedSlice;
 use rubato::{Fft, FixedSync, Indexing, Resampler};
@@ -11,6 +12,8 @@ use symphonia::core::io::MediaSourceStream;
 use symphonia::core::meta::MetadataOptions;
 use symphonia::core::packet::Packet;
 use symphonia::core::units::{Time, TimeBase};
+
+use crate::mixdown::{MixReader, MixSound};
 
 /// Decoded before the goal of a jump. Compressed formats need some packets until
 /// the sound is right again.
@@ -246,9 +249,14 @@ impl Decoder {
     }
 }
 
-/// Decodes a file at the sample rate of the sound card.
+enum Input {
+    File(Box<Decoder>),
+    Mix(Box<MixReader>),
+}
+
+/// Delivers a file or a mix at the sample rate of the sound card.
 pub(crate) struct Source {
-    decoder: Decoder,
+    input: Input,
     resampler: Option<Resampling>,
     pub duration_s: Option<f64>,
 }
@@ -271,10 +279,27 @@ impl Source {
         if start_s > 0.0 {
             decoder.seek(path, start_s)?;
         }
-        let resampler = if decoder.rate == rate {
+        let from = decoder.rate;
+        Self::with(Input::File(Box::new(decoder)), duration_s, from, rate)
+    }
+
+    /// Mixes the songs while they play.
+    pub fn mix(sound: &Arc<MixSound>, rate: u32, start_s: f64) -> Result<Self, AudioError> {
+        let mix = MixReader::open(sound.clone(), start_s);
+        let duration_s = Some(mix.duration_s());
+        Self::with(Input::Mix(Box::new(mix)), duration_s, MixReader::RATE, rate)
+    }
+
+    fn with(
+        input: Input,
+        duration_s: Option<f64>,
+        from: u32,
+        rate: u32,
+    ) -> Result<Self, AudioError> {
+        let resampler = if from == rate {
             None
         } else {
-            let (from, to) = (decoder.rate as usize, rate as usize);
+            let (from, to) = (from as usize, rate as usize);
             let fft = Fft::new(from, to, 1024, 2, FixedSync::Input)
                 .map_err(|e| AudioError::Unsupported(e.to_string()))?;
             Some(Resampling {
@@ -288,7 +313,7 @@ impl Source {
             })
         };
         Ok(Self {
-            decoder,
+            input,
             resampler,
             duration_s,
         })
@@ -297,13 +322,22 @@ impl Source {
     /// Appends the next piece. `false` once there is nothing more to come.
     pub fn read(&mut self, out: &mut Vec<Frame>) -> Result<bool, AudioError> {
         let Some(resampling) = &mut self.resampler else {
-            return self.decoder.read(out);
+            return self.input.read(out);
         };
         let before = resampling.input.len();
-        let more = self.decoder.read(&mut resampling.input)?;
+        let more = self.input.read(&mut resampling.input)?;
         resampling.frames_in += (resampling.input.len() - before) as u64;
         resampling.run(out, !more)?;
         Ok(more)
+    }
+}
+
+impl Input {
+    fn read(&mut self, out: &mut Vec<Frame>) -> Result<bool, AudioError> {
+        match self {
+            Self::File(decoder) => decoder.read(out),
+            Self::Mix(mix) => mix.read(out),
+        }
     }
 }
 

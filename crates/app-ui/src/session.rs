@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, MutexGuard};
 
-use audio_engine::{AudioError, DeckState, MixInput, PlayerStatus, StemFiles, probe, render_mix};
+use audio_engine::{
+    AudioError, DeckState, MixInput, MixSound, PlayerStatus, StemFiles, probe, render_mix,
+};
 use core_model::{
     AnalysisState, Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo,
     Mix, ModelError, Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe,
@@ -126,6 +128,8 @@ pub struct Session {
     exports: (Sender<Exported>, Receiver<Exported>),
     exporting: usize,
     mix: Option<MixJob>,
+    /// The mix that is played without being rendered, and its title.
+    listening: Option<(SongId, String)>,
     backup: Option<Receiver<Result<Backup, PackageError>>>,
     pub separation: Separation,
     analyzer: Analyzer,
@@ -247,6 +251,7 @@ impl Session {
             exports: channel(),
             exporting: 0,
             mix: None,
+            listening: None,
             backup: None,
             separation: Separation::default(),
             analyzer: Analyzer::new(),
@@ -457,31 +462,15 @@ impl Session {
             self.error = Some("Ohne Library lässt sich kein Mix speichern.".into());
             return;
         };
-        let songs = &self.project().songs;
-        let parts = mix.parts.iter().map(|part| songs.get(&part.song));
-        let Some(parts) = parts.collect::<Option<Vec<_>>>() else {
+        let Some((song, sound)) = self.planned_song(title, mix, map, edits) else {
             return; // The window only offers songs that exist.
         };
-        let input = |song: &&Song| {
-            Some(MixInput {
-                file: song.audio_file.clone(),
-                tempo_map: song.tempo_map.clone()?,
-            })
-        };
-        let inputs: Vec<_> = parts.iter().filter_map(input).collect();
-        let name = format!("{} {}{MIX_ENDING}", file_name(&title), SongId::new().0);
+        let name = format!("{} {}{MIX_ENDING}", file_name(&song.title), SongId::new().0);
         let file = dir.join(name);
-        let old = edits.and_then(|id| songs.get(&id));
-        // Cues made in the mix itself stay where they are.
-        let own = old.iter().flat_map(|s| &s.cues);
-        let own = own.filter(|cue| cue.origin.is_none()).cloned();
+        let replaces = self.project().songs.contains_key(&song.id);
         let song = Song {
-            id: old.map_or_else(SongId::new, |s| s.id),
-            analysis: AnalysisState::Ready,
-            cues: mix.cues(&parts).into_iter().chain(own).collect(),
-            tempo_map: Some(map.clone()),
-            mix: Some(mix.clone()),
-            ..Song::new(title, &file, 1.0)
+            audio_file: file.clone(),
+            ..song
         };
         let (sender, result) = channel();
         let (progress, cancel) = (
@@ -490,7 +479,7 @@ impl Session {
         );
         self.mix = Some(MixJob {
             song,
-            replaces: old.is_some(),
+            replaces,
             progress: progress.clone(),
             cancel: cancel.clone(),
             result,
@@ -502,10 +491,66 @@ impl Session {
             };
             let result = std::fs::create_dir_all(&dir)
                 .map_err(|e| AudioError::Write(e.to_string()))
-                .and_then(|()| render_mix(&mix, &inputs, &map, &file, report));
+                .and_then(|()| render_mix(&sound, &file, report));
             // The program may be closed already.
             let _ = sender.send(result);
         });
+    }
+
+    /// The mix as a song, except for its file and its length, and its sound.
+    fn planned_song(
+        &self,
+        title: String,
+        mix: Mix,
+        map: TempoMap,
+        edits: Option<SongId>,
+    ) -> Option<(Song, Arc<MixSound>)> {
+        let songs = &self.project().songs;
+        let parts = mix.parts.iter().map(|part| songs.get(&part.song));
+        let parts = parts.collect::<Option<Vec<_>>>()?;
+        let input = |song: &&Song| {
+            Some(MixInput {
+                file: song.audio_file.clone(),
+                tempo_map: song.tempo_map.clone()?,
+            })
+        };
+        let inputs = parts.iter().map(input).collect::<Option<_>>()?;
+        let old = edits.and_then(|id| songs.get(&id));
+        // Cues made in the mix itself stay where they are.
+        let own = old.iter().flat_map(|s| &s.cues);
+        let own = own.filter(|cue| cue.origin.is_none()).cloned();
+        let song = Song {
+            id: old.map_or_else(SongId::new, |s| s.id),
+            analysis: AnalysisState::Ready,
+            cues: mix.cues(&parts).into_iter().chain(own).collect(),
+            tempo_map: Some(map.clone()),
+            mix: Some(mix.clone()),
+            ..Song::new(title, "", 1.0)
+        };
+        let sound = MixSound {
+            mix,
+            inputs,
+            tempo_map: map,
+        };
+        Some((song, Arc::new(sound)))
+    }
+
+    /// Loads a mix that has not been rendered yet, with its cues for the lasers.
+    /// `id` is what the player calls it.
+    pub fn listen_to_mix(
+        &mut self,
+        id: SongId,
+        (title, mix, map): (String, Mix, TempoMap),
+        edits: Option<SongId>,
+        position_s: f64,
+    ) {
+        let Some((song, sound)) = self.planned_song(title, mix, map, edits) else {
+            return;
+        };
+        self.listening = Some((id, format!("{} (Vorhören)", song.title)));
+        let mut project = self.project().clone();
+        project.songs.insert(id, Song { id, ..song });
+        self.control().rig.listen(&project, id, sound, position_s);
     }
 
     /// From 0 to 1 while a mix is being rendered.
@@ -714,6 +759,9 @@ impl Session {
     }
 
     pub fn song_title(&self, id: SongId) -> &str {
+        if let Some((_, title)) = self.listening.as_ref().filter(|l| l.0 == id) {
+            return title;
+        }
         let song = self.project().songs.get(&id);
         song.map_or("Gelöschter Song", |s| &s.title)
     }

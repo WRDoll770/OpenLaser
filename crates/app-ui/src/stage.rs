@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use audio_engine::{AudioPlayer, PlayerEvent, Sound};
+use audio_engine::{AudioPlayer, MixSound, PlayerEvent, Sound};
 use core_model::{Effects, LaserCue, Project, Shape, ShowAction, Song, SongId, Targets, Transport};
 use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
 use midi_sync::{Event, InputInfo, Message, MidiInputs, MidiOutputs, Note};
@@ -104,6 +104,18 @@ impl Stage {
         }
     }
 
+    /// Loads a mix that is not in the library. `project` contains it as a song.
+    pub fn listen(&mut self, project: &Project, id: SongId, sound: Arc<MixSound>, position_s: f64) {
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        player.load_at(id, Sound::Mix(sound), position_s);
+        // Stops the lasers' transport before they get the new cues.
+        self.poll();
+        self.song = Some(id);
+        self.show_cues(project, id);
+    }
+
     pub fn song(&self) -> Option<SongId> {
         self.song
     }
@@ -168,7 +180,7 @@ fn what_to_send(song: &Song) -> midi_sync::Song {
 }
 
 fn sound(song: &Song, stems: Option<&StemFolder>) -> Sound {
-    Sound {
+    Sound::Song {
         file: song.audio_file.clone(),
         stems: stems.and_then(|folder| folder.files(song)),
     }

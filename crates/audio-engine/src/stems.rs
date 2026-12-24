@@ -2,22 +2,28 @@
 //! they play.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use core_model::{Stem, StemMix};
 
 use crate::decode::{AudioError, Frame, Source};
 use crate::flac::FlacFile;
+use crate::mixdown::MixSound;
 
-/// What plays: the file of a song and its stems, if there are any.
+/// What plays.
 #[derive(Debug, Clone, PartialEq)]
-pub struct Sound {
-    pub file: PathBuf,
-    pub stems: Option<StemFiles>,
+pub enum Sound {
+    Song {
+        file: PathBuf,
+        stems: Option<StemFiles>,
+    },
+    /// Several songs, mixed while they play.
+    Mix(Arc<MixSound>),
 }
 
 impl From<&Path> for Sound {
     fn from(file: &Path) -> Self {
-        Self {
+        Self::Song {
             file: file.to_owned(),
             stems: None,
         }
@@ -104,10 +110,21 @@ struct StemSource {
 impl LayerSource {
     /// Without its stems a song still plays.
     pub fn open(sound: &Sound, rate: u32, start_s: f64) -> Result<Self, AudioError> {
+        let (file, stems) = match sound {
+            Sound::Song { file, stems } => (file, stems.as_ref()),
+            Sound::Mix(mix) => {
+                return Ok(Self {
+                    song: Source::mix(mix, rate, start_s)?,
+                    stems: None,
+                    skip: 0,
+                    chunk: Vec::new(),
+                });
+            }
+        };
         // Song and stems may have different sample rates. Here both have a sample at
         // the same time, elsewhere they would be up to one apart.
         const COMMON_S: f64 = 0.02;
-        let from_s = if sound.stems.is_some() {
+        let from_s = if stems.is_some() {
             (start_s / COMMON_S).floor() * COMMON_S
         } else {
             start_s
@@ -118,12 +135,12 @@ impl LayerSource {
                 frames: Vec::new(),
             })
         };
-        let stems = sound.stems.as_ref().map(|files| {
+        let stems = stems.map(|files| {
             let [drums, bass, vocals] = files.paths();
             Ok::<_, AudioError>([open(&drums)?, open(&bass)?, open(&vocals)?])
         });
         Ok(Self {
-            song: Source::open(&sound.file, rate, from_s)?,
+            song: Source::open(file, rate, from_s)?,
             stems: stems.and_then(Result::ok),
             skip: ((start_s - from_s) * f64::from(rate)).round() as usize,
             chunk: Vec::new(),

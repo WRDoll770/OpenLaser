@@ -9,9 +9,9 @@ use eframe::egui::{
 use crate::analysis::Loudness;
 use crate::mixes::{Held, MixWindow, Part, Row, moved};
 use crate::stems::draw_moment;
-use crate::timeline::{View, draw_bars};
+use crate::timeline::{PLAYHEAD, View, draw_bars};
 
-pub const LANE: f32 = 86.0;
+pub const LANE: f32 = 104.0;
 pub const RULER: f32 = 18.0;
 /// How far from its end a song can be taken to trim it.
 const EDGE: f32 = 8.0;
@@ -114,6 +114,8 @@ impl MixWindow {
             draw_song(&painter, &view, row, plan, part, lane, selected);
         }
         draw_bars(&painter, &view, &plan.map, duration_s);
+        let cursor = view.x(self.cursor_s);
+        painter.vline(cursor, area.y_range(), Stroke::new(2.0, PLAYHEAD));
     }
 
     fn drag(&mut self, ui: &Ui, response: &Response, view: &View, plan: &Plan, lanes: &[Lane]) {
@@ -148,6 +150,8 @@ impl MixWindow {
             && let Some(at) = response.interact_pointer_pos()
         {
             self.selected = hit(at).map(|h| h.0);
+            self.cursor_s = view.time(at.x).clamp(0.0, plan.duration_s());
+            self.jump = Some(self.cursor_s);
         }
         if response.drag_started_by(PointerButton::Primary)
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
@@ -264,7 +268,7 @@ fn draw_song(
         let place = (x, sound.center().y, half);
         let moment = (from_s, to_s);
         draw_moment(painter, place, &lane.loudness, moment, |_| gain, colour);
-        line.push(pos2(x, sound.bottom() - gain * sound.height()));
+        line.push(pos2(x, sound.bottom() - gain.min(1.0) * sound.height()));
         from_s = to_s;
         x += 1.0;
     }

@@ -15,7 +15,7 @@ use crate::ui::App;
 const SOUND: Color32 = Color32::from_rgb(70, 110, 150);
 const BAR: Color32 = Color32::from_rgb(200, 200, 200);
 const BEAT: Color32 = Color32::from_rgb(95, 95, 95);
-const PLAYHEAD: Color32 = Color32::from_rgb(255, 90, 60);
+pub(crate) const PLAYHEAD: Color32 = Color32::from_rgb(255, 90, 60);
 /// How close to a beat line the mouse has to be to take hold of it.
 const GRIP: f32 = 6.0;
 const NUDGE_S: f64 = 0.005;

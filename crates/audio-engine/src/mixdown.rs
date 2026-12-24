@@ -6,6 +6,7 @@ use std::f64::consts::PI;
 use std::fs::File;
 use std::io::{BufWriter, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use core_model::{Mix, PartGain, TempoMap};
 
@@ -19,23 +20,30 @@ const RATE: u32 = 44_100;
 const BLOCK: usize = 64;
 
 /// One song of the mix, in the order of [`Mix::parts`].
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct MixInput {
     pub file: PathBuf,
     pub tempo_map: TempoMap,
 }
 
+/// Everything that is needed to hear a mix.
+#[derive(Debug, Clone, PartialEq)]
+pub struct MixSound {
+    pub mix: Mix,
+    pub inputs: Vec<MixInput>,
+    /// [`Mix::tempo_map`]
+    pub tempo_map: TempoMap,
+}
+
 /// Writes the mix as a WAV file and returns its length in seconds. `progress`
 /// gets the finished share and ends the work with `false`; then the result is
-/// `None` and no file is left. `tempo_map` is [`Mix::tempo_map`].
+/// `None` and no file is left.
 pub fn render_mix(
-    mix: &Mix,
-    inputs: &[MixInput],
-    tempo_map: &TempoMap,
+    sound: &Arc<MixSound>,
     file: &Path,
     progress: impl FnMut(f64) -> bool,
 ) -> Result<Option<f64>, AudioError> {
-    let result = render(mix, inputs, tempo_map, file, progress);
+    let result = render(sound, file, progress);
     if !matches!(result, Ok(Some(_))) {
         let _ = std::fs::remove_file(file);
     }
@@ -43,44 +51,123 @@ pub fn render_mix(
 }
 
 fn render(
-    mix: &Mix,
-    inputs: &[MixInput],
-    tempo_map: &TempoMap,
+    sound: &Arc<MixSound>,
     file: &Path,
     mut progress: impl FnMut(f64) -> bool,
 ) -> Result<Option<f64>, AudioError> {
-    let maps: Vec<_> = inputs.iter().map(|i| &i.tempo_map).collect();
-    let starts = mix.starts(&maps);
-    let ends: Vec<_> = starts
-        .iter()
-        .zip(&mix.parts)
-        .map(|(start, part)| start + part.length_beats)
-        .collect();
-    let end_s = tempo_map.time_at(ends.iter().copied().fold(0.0, f64::max));
-    let blocks = (end_s * f64::from(RATE) / BLOCK as f64).ceil() as usize;
+    let mut mixer = MixReader::open(sound.clone(), 0.0);
     let mut wav = WavFile::create(file)?;
-    let mut limiter = Limiter::new();
-    let sinc = Sinc::new();
-    let mut voices: Vec<Voice> = Vec::new();
-    let mut next = 0;
-    for block in 0..blocks {
+    while let Some(block) = mixer.next()? {
+        wav.write(&block)?;
+        if mixer.block % 1024 == 0 && !progress(mixer.block as f64 / mixer.blocks as f64) {
+            return Ok(None);
+        }
+    }
+    wav.finish()?;
+    Ok(Some(mixer.duration_s()))
+}
+
+/// Mixes the songs bit by bit, for a file or while it plays.
+pub(crate) struct MixReader {
+    sound: Arc<MixSound>,
+    /// Beats of the mix.
+    starts: Vec<f64>,
+    ends: Vec<f64>,
+    voices: Vec<Voice>,
+    /// Next song to begin.
+    next: usize,
+    /// Next block to be mixed. The limiter gives it back a little later.
+    block: usize,
+    blocks: usize,
+    limiter: Limiter,
+    sinc: Sinc,
+    /// Frames of the first block that lie before the start.
+    skip: usize,
+}
+
+impl MixReader {
+    pub const RATE: u32 = RATE;
+
+    pub fn open(sound: Arc<MixSound>, start_s: f64) -> Self {
+        let maps: Vec<_> = sound.inputs.iter().map(|i| &i.tempo_map).collect();
+        let starts = sound.mix.starts(&maps);
+        let ends: Vec<_> = starts
+            .iter()
+            .zip(&sound.mix.parts)
+            .map(|(start, part)| start + part.length_beats)
+            .collect();
+        let end_s = sound
+            .tempo_map
+            .time_at(ends.iter().copied().fold(0.0, f64::max));
+        let frame = (start_s.max(0.0) * f64::from(RATE)).round() as usize;
+        Self {
+            starts,
+            ends,
+            voices: Vec::new(),
+            next: 0,
+            block: frame / BLOCK,
+            blocks: (end_s * f64::from(RATE) / BLOCK as f64).ceil() as usize,
+            limiter: Limiter::new(),
+            sinc: Sinc::new(),
+            skip: frame % BLOCK,
+            sound,
+        }
+    }
+
+    pub fn duration_s(&self) -> f64 {
+        (self.blocks * BLOCK) as f64 / f64::from(RATE)
+    }
+
+    /// Appends the next piece. `false` once there is nothing more to come.
+    pub fn read(&mut self, out: &mut Vec<Frame>) -> Result<bool, AudioError> {
+        let Some(block) = self.next()? else {
+            return Ok(false);
+        };
+        out.extend_from_slice(&block[std::mem::take(&mut self.skip)..]);
+        Ok(true)
+    }
+
+    fn next(&mut self) -> Result<Option<[Frame; BLOCK]>, AudioError> {
+        while self.block < self.blocks + Limiter::AHEAD {
+            let block = if self.block < self.blocks {
+                self.mix()?
+            } else {
+                [[0.0; 2]; BLOCK]
+            };
+            self.block += 1;
+            if let Some(done) = self.limiter.push(block) {
+                return Ok(Some(done));
+            }
+        }
+        Ok(None)
+    }
+
+    fn mix(&mut self) -> Result<[Frame; BLOCK], AudioError> {
+        let MixSound {
+            mix,
+            inputs,
+            tempo_map,
+        } = &*self.sound;
+        let (starts, ends) = (&self.starts, &self.ends);
         let beat_at = |block: usize| {
             let frame = (block * BLOCK) as f64;
             tempo_map.beat_at(frame / f64::from(RATE))
         };
-        let (from, to) = (beat_at(block), beat_at(block + 1));
-        while starts.get(next).is_some_and(|start| *start < to) {
-            let input = &inputs[next];
-            let position = |beat: f64| {
-                let beat = beat - starts[next] + mix.parts[next].from_beat;
-                input.tempo_map.time_at(beat) * f64::from(RATE)
-            };
-            voices.push(Voice::open(next, &input.file, position(from))?);
-            next += 1;
+        let (from, to) = (beat_at(self.block), beat_at(self.block + 1));
+        while starts.get(self.next).is_some_and(|start| *start < to) {
+            let part = self.next;
+            self.next += 1;
+            if ends[part] <= from {
+                continue; // Over before the place where the playback began.
+            }
+            let input = &inputs[part];
+            let beat = from - starts[part] + mix.parts[part].from_beat;
+            let position = input.tempo_map.time_at(beat) * f64::from(RATE);
+            self.voices.push(Voice::open(part, &input.file, position)?);
         }
-        voices.retain(|voice| ends[voice.part] > from);
+        self.voices.retain(|voice| ends[voice.part] > from);
         let mut out = [[0.0; 2]; BLOCK];
-        for voice in &mut voices {
+        for voice in &mut self.voices {
             let part = voice.part;
             let state = |beat: f64| {
                 let into = beat - starts[part];
@@ -93,22 +180,10 @@ fn render(
                 };
                 (frame, if inside { mix.gain(part, into) } else { silent })
             };
-            voice.add(&sinc, state(from), state(to), &mut out)?;
+            voice.add(&self.sinc, state(from), state(to), &mut out)?;
         }
-        if let Some(done) = limiter.push(out) {
-            wav.write(&done)?;
-        }
-        if block % 1024 == 0 && !progress(block as f64 / blocks as f64) {
-            return Ok(None);
-        }
+        Ok(out)
     }
-    for _ in 0..Limiter::AHEAD {
-        if let Some(done) = limiter.push([[0.0; 2]; BLOCK]) {
-            wav.write(&done)?;
-        }
-    }
-    wav.finish()?;
-    Ok(Some((blocks * BLOCK) as f64 / f64::from(RATE)))
 }
 
 /// A song while it is heard in the mix. Reads the file bit by bit.
@@ -356,13 +431,30 @@ mod tests {
         let maps: Vec<_> = inputs.iter().map(|i| &i.tempo_map).collect();
         let map = mix.tempo_map(&maps).unwrap();
         let file = dir.join("mix.wav");
-        let length_s = render_mix(&mix, &inputs, &map, &file, |_| true)
-            .unwrap()
-            .unwrap();
+        let sound = Arc::new(MixSound {
+            mix: mix.clone(),
+            inputs,
+            tempo_map: map.clone(),
+        });
+        let length_s = render_mix(&sound, &file, |_| true).unwrap().unwrap();
         let mut source = Source::open(&file, RATE, 0.0).unwrap();
         let mut frames = Vec::new();
         while source.read(&mut frames).unwrap() {}
         assert!((frames.len() as f64 / f64::from(RATE) - length_s).abs() < 1e-6);
+        // The same is heard live, from anywhere and at any sample rate.
+        for start_s in [0.0, 12.34, length_s - 20.0] {
+            let mut live = Vec::new();
+            let mut source = Source::mix(&sound, RATE, start_s).unwrap();
+            while live.len() < 200_000 && source.read(&mut live).unwrap() {}
+            let first = (start_s * f64::from(RATE)).round() as usize;
+            for (a, b) in live.iter().zip(&frames[first..]).skip(500) {
+                assert!((a[0] - b[0]).abs() < 0.001, "{a:?} {b:?}");
+            }
+        }
+        let mut live = Vec::new();
+        let mut source = Source::mix(&sound, 48_000, 0.0).unwrap();
+        while source.read(&mut live).unwrap() {}
+        assert!((live.len() as f64 / 48_000.0 - length_s).abs() < 1e-3);
         (mix, map, frames)
     }
 
@@ -438,7 +530,12 @@ mod tests {
         let mix = Mix::of_whole_songs(&[&song], 4).unwrap();
         let map = mix.tempo_map(&[&input.tempo_map]).unwrap();
         let file = dir.path().join("mix.wav");
-        let result = render_mix(&mix, &[input], &map, &file, |_| false);
+        let sound = Arc::new(MixSound {
+            mix,
+            inputs: vec![input],
+            tempo_map: map,
+        });
+        let result = render_mix(&sound, &file, |_| false);
         assert_eq!(result, Ok(None));
         assert!(!file.exists());
     }
