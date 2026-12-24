@@ -117,7 +117,7 @@ SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `midi_bindings
 
 Eine beschädigte, fremde oder zu neue Datei wird nicht angefasst: Das Programm startet dann ohne Speichern und zeigt den Grund an. Ein zweites Fenster kann dieselbe Library nicht öffnen. `MIGRATIONS` bringt ältere Dateien auf den neuen Stand.
 
-Der Export ist ein ZIP mit demselben JSON plus Audio.
+Der Export eines Songs (`.olsong`) ist ein ZIP mit demselben JSON, den benutzten Formen und der unveränderten Audiodatei. Beim Import entsteht immer ein neuer Song. Gleiche Formen werden wiederverwendet, inzwischen geänderte bringt der Song als eigene mit. Laser werden über ihre ID und sonst über ihren Namen zugeordnet. Das Audio landet im Ordner `Songs` neben der Library.
 
 ## Automatische Show **(neu)**
 

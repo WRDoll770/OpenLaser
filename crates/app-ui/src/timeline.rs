@@ -459,7 +459,7 @@ pub(crate) mod tests {
     use crate::ui::tests::{click, harness};
 
     /// 20 s with a click at 0.25 s and then every half second.
-    fn write_clicks(path: &Path) {
+    pub(crate) fn write_clicks(path: &Path) {
         const RATE: u32 = 22_050;
         let samples = (0..RATE * 20).flat_map(|i| {
             let into = (f64::from(i) / f64::from(RATE) - 0.25).rem_euclid(0.5);
@@ -482,7 +482,7 @@ pub(crate) mod tests {
         std::fs::write(path, wav).unwrap();
     }
 
-    fn wait(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
+    pub(crate) fn wait(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
         let start = Instant::now();
         while !done(h.state()) {
             assert!(start.elapsed() < Duration::from_secs(60), "nothing came");

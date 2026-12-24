@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, MutexGuard};
 
-use audio_engine::{AudioError, probe};
+use audio_engine::probe;
 use core_model::{
     AnalysisState, Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo,
     Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe, Targets, VectorPath,
@@ -14,7 +14,7 @@ use core_model::{
 };
 use laser_engine::{DriverRegistry, EngineError};
 use show_control::Trigger;
-use storage::{Autosave, StorageError, Store};
+use storage::{Autosave, PACKAGE_EXTENSION, PackageError, SongPackage, StorageError, Store};
 
 use crate::analysis::{Analyzer, Job, Loudness};
 use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
@@ -113,6 +113,11 @@ pub struct Session {
     look: LiveLook,
     imports: (Sender<Imported>, Receiver<Imported>),
     importing: usize,
+    /// Where the audio of imported song packages goes; none without a library.
+    audio_dir: Option<PathBuf>,
+    /// Finished exports: title and result.
+    exports: (Sender<Exported>, Receiver<Exported>),
+    exporting: usize,
     analyzer: Analyzer,
     analyzing: BTreeSet<SongId>,
     /// Songs read since the program was started.
@@ -124,7 +129,25 @@ pub struct Session {
     save_failed: Option<String>,
 }
 
-type Imported = (PathBuf, Result<Song, AudioError>);
+type Imported = (PathBuf, Result<Found, String>);
+type Exported = (String, Result<(), PackageError>);
+
+enum Found {
+    Audio(Song),
+    Package(SongPackage),
+}
+
+fn read(file: &Path, audio_dir: Option<&Path>) -> Result<Found, String> {
+    let extension = file.extension().unwrap_or_default();
+    if extension.eq_ignore_ascii_case(PACKAGE_EXTENSION) {
+        let dir = audio_dir.ok_or("Ohne Library lassen sich keine OpenLaser-Songs importieren.")?;
+        let package = SongPackage::read(file, dir);
+        return package.map(Found::Package).map_err(|e| e.to_string());
+    }
+    let info = probe(file).map_err(|e| e.to_string())?;
+    let title = file.file_stem().unwrap_or_default().to_string_lossy();
+    Ok(Found::Audio(Song::new(title, file, info.duration_s)))
+}
 
 impl Session {
     /// Opens the library and saves every change to it from then on. If that is
@@ -135,6 +158,7 @@ impl Session {
                 let is_new = project.is_none();
                 let mut session = Self::with_project(project.unwrap_or_else(starter_project));
                 session.autosave = Some(autosave);
+                session.audio_dir = library.parent().map(|dir| dir.join("Songs"));
                 if is_new {
                     session.save();
                 }
@@ -175,6 +199,9 @@ impl Session {
             },
             imports: channel(),
             importing: 0,
+            audio_dir: None,
+            exports: channel(),
+            exporting: 0,
             analyzer: Analyzer::new(),
             analyzing: BTreeSet::new(),
             loudness: BTreeMap::new(),
@@ -230,17 +257,44 @@ impl Session {
         }
         self.importing += files.len();
         let results = self.imports.0.clone();
+        let audio_dir = self.audio_dir.clone();
         std::thread::spawn(move || {
             for file in files {
-                let song = probe(&file).map(|info| {
-                    let title = file.file_stem().unwrap_or_default().to_string_lossy();
-                    Song::new(title, &file, info.duration_s)
-                });
-                if results.send((file, song)).is_err() {
+                let found = read(&file, audio_dir.as_deref());
+                if results.send((file, found)).is_err() {
                     return; // The program is closing.
                 }
             }
         });
+    }
+
+    /// Writes a song with its audio and cues into one file, in the background.
+    pub fn export(&mut self, song: SongId, mut file: PathBuf) {
+        let extension = file.extension().unwrap_or_default();
+        if !extension.eq_ignore_ascii_case(PACKAGE_EXTENSION) {
+            // Without it nobody could import the file again.
+            file.as_mut_os_string()
+                .push(format!(".{PACKAGE_EXTENSION}"));
+            if file.exists() {
+                self.error = Some(format!("{} gibt es schon.", file.display()));
+                return;
+            }
+        }
+        let Some(package) = SongPackage::new(self.project(), song) else {
+            return;
+        };
+        self.exporting += 1;
+        let results = self.exports.0.clone();
+        std::thread::spawn(move || {
+            let result = package.write(&file);
+            // The program may be closed already.
+            let _ = results.send((package.song.title, result));
+        });
+    }
+
+    /// Number of songs still being exported.
+    pub fn exporting(&self) -> usize {
+        self.exporting
     }
 
     /// Number of files still being imported.
@@ -253,15 +307,24 @@ impl Session {
         while let Ok((file, result)) = self.imports.1.try_recv() {
             self.importing -= 1;
             match result {
-                Ok(song) => {
-                    let id = song.id;
-                    self.execute(Command::PutSong(Box::new(song)));
+                Ok(found) => {
+                    let (id, command) = match found {
+                        Found::Audio(song) => (song.id, Command::PutSong(Box::new(song))),
+                        Found::Package(p) => (p.song.id, p.into_command(self.project())),
+                    };
+                    self.execute(command);
                     self.analyze(id, false);
                 }
                 Err(error) => {
                     let name = file.file_name().unwrap_or_default().to_string_lossy();
                     self.error = Some(format!("{name}: {error}"));
                 }
+            }
+        }
+        while let Ok((title, result)) = self.exports.1.try_recv() {
+            self.exporting -= 1;
+            if let Err(error) = result {
+                self.error = Some(format!("{title}: {error}"));
             }
         }
         self.poll_analysis();

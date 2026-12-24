@@ -2,7 +2,7 @@ use std::time::Duration;
 
 use core_model::{
     Command, InterfaceConfig, InterfaceId, MAX_SYNC_OFFSET_MS, Point, SafetyZone, ScannerProfile,
-    StrokeSmoothing,
+    SongId, StrokeSmoothing,
 };
 use eframe::egui::{
     self, Button, Color32, ComboBox, DragValue, Event, Key, Modifiers, Panel, RichText, ScrollArea,
@@ -23,6 +23,8 @@ const GREEN: Color32 = Color32::from_rgb(40, 140, 70);
 pub struct App {
     pub session: Session,
     pub(crate) files: FileDialog,
+    /// Asks where to put this song.
+    pub(crate) export: (FileDialog, Option<SongId>),
     /// Position while the slider is being dragged.
     pub(crate) seeking: Option<f64>,
     pub(crate) volume: f32,
@@ -39,6 +41,7 @@ impl App {
         Self {
             session,
             files: FileDialog::default(),
+            export: Default::default(),
             seeking: None,
             volume: 1.0,
             selected,

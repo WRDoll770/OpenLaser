@@ -4,6 +4,8 @@ use audio_engine::{DeckState, PlayerStatus, PreloadState};
 use core_model::{Command, ShowAction};
 use eframe::egui::{Align, Button, Layout, RichText, Slider, Ui, Vec2};
 
+use storage::{PACKAGE_EXTENSION, file_name};
+
 use crate::ui::App;
 
 impl App {
@@ -21,6 +23,9 @@ impl App {
             files.extend(dropped.map(|f| f.path().to_owned()));
         });
         self.session.import(files);
+        if let (Some(file), Some(song)) = (self.export.0.take().pop(), self.export.1) {
+            self.session.export(song, file);
+        }
     }
 
     pub(crate) fn songs(&mut self, ui: &mut Ui) {
@@ -34,7 +39,7 @@ impl App {
             .collect();
         songs.sort();
         let status = self.player_status();
-        let mut remove = None;
+        let (mut remove, mut export) = (None, None);
         for (title, id) in songs {
             let preload = match status.preload {
                 PreloadState::Loading(song) if song == id => "Lädt",
@@ -59,11 +64,17 @@ impl App {
                     .truncate();
                 let response = ui
                     .add_sized(ui.available_size(), song)
-                    .on_hover_text(format!("{title}\nKlick: laden. Rechtsklick: entfernen."));
+                    .on_hover_text(format!(
+                        "{title}\nKlick: laden. Rechtsklick: exportieren oder entfernen."
+                    ));
                 if response.clicked() {
                     self.session.act(&ShowAction::Load { song: id });
                 }
                 response.context_menu(|ui| {
+                    let button = Button::new("Exportieren mit Audio und Cues");
+                    if ui.add_enabled(!self.export.0.is_open(), button).clicked() {
+                        export = Some((id, title.clone()));
+                    }
                     if ui.button("Aus der Library entfernen").clicked() {
                         remove = Some(id);
                     }
@@ -72,6 +83,14 @@ impl App {
         }
         if let Some(id) = remove {
             self.session.execute(Command::RemoveSong(id));
+        }
+        if let Some((id, title)) = export {
+            let name = format!("{}.{}", file_name(&title), PACKAGE_EXTENSION);
+            self.export.1 = Some(id);
+            self.export.0.save(&name);
+        }
+        if self.session.exporting() > 0 {
+            ui.weak("Song wird exportiert");
         }
         match self.session.importing() {
             0 => {}
