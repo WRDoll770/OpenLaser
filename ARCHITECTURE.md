@@ -45,7 +45,7 @@ Crates werden angelegt, sobald ihr Arbeitspaket beginnt. `show-control` kommt ge
 - **Warteschlangen in Live-Threads:** `rtrb`, lock-frei, feste Größe.
 - **Speicherfreigabe:** Die Steuerseite behält eine Referenz auf alles, was sie an einen Live-Thread gibt, und gibt es erst frei, wenn der Thread es losgelassen hat. Ein Test zählt Speicheroperationen im Laser-Pfad und verlangt null.
 - **Show-Thread** in `app-ui`: hält Player, `LaserEngine` und `show-control` am Laufen, auch bei minimiertem Fenster. Er teilt sie sich mit der Oberfläche über einen Mutex, den beide nur kurz halten. Soundkarten- und Laser-Threads fassen ihn nie an.
-- **Blackout** ist ein atomares Flag. Es wirkt auch bei voller Warteschlange und verwirft beim Gerät, was noch gepuffert ist.
+- **Blackout** ist ein atomares Flag. Es wirkt auch bei voller Warteschlange und verwirft beim Gerät, was noch gepuffert ist. Solange ein Dateidialog offen ist, hat er die Tastatur. Auf dem Mac fragt der Show-Thread deshalb die Esc-Taste selbst ab. Unter Windows und Linux wirkt in dieser Zeit nur der Knopf.
 
 ## Zeit
 
