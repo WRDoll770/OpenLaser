@@ -18,6 +18,7 @@ use crate::midi::MidiWindow;
 use crate::mixes::MixWindow;
 use crate::preview;
 use crate::session::Session;
+use crate::stems::StemWindow;
 use crate::timecode::TimecodeWindow;
 use crate::timeline::Timeline;
 
@@ -39,6 +40,7 @@ pub struct App {
     pub(crate) timeline: Timeline,
     pub(crate) cues: CueEditor,
     pub(crate) mixes: MixWindow,
+    pub(crate) stems: StemWindow,
     pub(crate) timecode: TimecodeWindow,
 }
 
@@ -58,6 +60,7 @@ impl App {
             timeline: Timeline::default(),
             cues: CueEditor::default(),
             mixes: MixWindow::default(),
+            stems: StemWindow::default(),
             timecode: TimecodeWindow::default(),
         }
     }
@@ -94,6 +97,7 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| self.previews(ui));
         self.midi_window(ui, top.response.rect.bottom());
         self.mix_window(ui, top.response.rect.bottom());
+        self.stem_window(ui, top.response.rect.bottom());
         self.timecode_window(ui, top.response.rect.bottom());
         self.assistant_window(ui, top.response.rect.bottom());
 
@@ -102,6 +106,7 @@ impl App {
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.text_edit_focused() {
             self.session.commit_draft();
             self.commit_grid();
+            self.commit_stems();
         }
         ctx.request_repaint_after(Duration::from_millis(16));
     }
@@ -149,6 +154,7 @@ impl App {
                     drawing.undo_stroke();
                     self.show_drawing_live();
                 }
+                _ if self.mixes.undo() => {}
                 _ => self.session.undo(),
             }
         }
@@ -194,6 +200,7 @@ impl App {
             if ui.button("Wiederholen").clicked() {
                 self.session.redo();
             }
+            self.stem_button(ui);
             self.midi_button(ui);
             self.timecode_button(ui);
             self.library_menu(ui);

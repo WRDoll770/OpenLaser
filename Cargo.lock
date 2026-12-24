@@ -250,6 +250,7 @@ dependencies = [
  "rfd",
  "serde_json",
  "show-control",
+ "stem-separation",
  "storage",
  "tempfile",
 ]

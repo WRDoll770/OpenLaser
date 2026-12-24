@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use audio_engine::{AudioPlayer, PlayerEvent};
+use audio_engine::{AudioPlayer, PlayerEvent, Sound};
 use core_model::{Effects, LaserCue, Project, Shape, ShowAction, Song, SongId, Targets, Transport};
 use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
 use midi_sync::{Event, InputInfo, Message, MidiInputs, MidiOutputs, Note};
 use show_control::{Rig, ShowControl, ShowError, Trigger};
 
 use crate::file_dialog::escape_in_dialog;
+use crate::separation::StemFolder;
 use crate::timecode::{TimecodeInput, follow_timecode};
 
 /// Slot of the shape that is being drawn; the others belong to the show control.
@@ -30,6 +31,8 @@ pub struct Stage {
     pub sound_problem: Option<String>,
     pub midi: MidiState,
     pub timecode: TimecodeInput,
+    /// `None` without a library.
+    pub stems: Option<StemFolder>,
     /// Shapes that go out by themselves, and when.
     timed: Vec<(Trigger, f64)>,
     timed_count: u32,
@@ -52,6 +55,7 @@ impl Stage {
             sound_problem: None,
             midi: MidiState::default(),
             timecode: TimecodeInput::default(),
+            stems: None,
             timed: Vec::new(),
             timed_count: 0,
             midi_out: None,
@@ -163,12 +167,20 @@ fn what_to_send(song: &Song) -> midi_sync::Song {
     }
 }
 
+fn sound(song: &Song, stems: Option<&StemFolder>) -> Sound {
+    Sound {
+        file: song.audio_file.clone(),
+        stems: stems.and_then(|folder| folder.files(song)),
+    }
+}
+
 impl Rig for Stage {
     fn load(&mut self, project: &Project, song: &Song) {
         let Some(player) = &mut self.player else {
             return;
         };
-        player.load(song.id, &song.audio_file);
+        player.load(song.id, sound(song, self.stems.as_ref()));
+        player.set_stem_mix(song.id, song.stem_mix);
         // Stops the lasers' transport before they get the new cues.
         self.poll();
         self.song = Some(song.id);
@@ -177,7 +189,8 @@ impl Rig for Stage {
 
     fn preload(&mut self, song: &Song) {
         if let Some(player) = &mut self.player {
-            player.preload(song.id, &song.audio_file);
+            player.preload(song.id, sound(song, self.stems.as_ref()));
+            player.set_stem_mix(song.id, song.stem_mix);
         }
     }
 
@@ -223,6 +236,11 @@ impl Rig for Stage {
     fn project_changed(&mut self, project: &Project) {
         if let Some(out) = &mut self.midi_out {
             out.set_settings(&project.midi);
+        }
+        if let Some(player) = &mut self.player {
+            for song in project.songs.values() {
+                player.set_stem_mix(song.id, song.stem_mix);
+            }
         }
         let songs = project.songs.values();
         self.titles = songs.map(|s| (s.id, s.title.clone())).collect();
