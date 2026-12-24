@@ -18,5 +18,5 @@ mod player;
 mod renderer;
 mod track;
 
-pub use decode::{AudioError, AudioInfo, probe};
+pub use decode::{AudioError, AudioInfo, probe, read_mono};
 pub use player::{AudioPlayer, DeckState, ManualOutput, PlayerEvent, PlayerStatus, PreloadState};
