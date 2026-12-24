@@ -135,7 +135,7 @@ fn serve(stream: TcpStream, token: &str, calls: &Sender<Call>) {
     };
     let result = match calls.send(call) {
         Ok(()) => answers.recv_timeout(PATIENCE).unwrap_or_else(|_| {
-            Err("OpenLaser did not answer. Its window may be minimised.".into())
+            Err("OpenLaser did not answer in time. The call may still be carried out.".into())
         }),
         Err(_) => Err("OpenLaser is closing.".into()),
     };
