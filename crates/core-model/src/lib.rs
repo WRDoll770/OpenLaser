@@ -30,7 +30,7 @@ pub use interface::{
 };
 pub use mix::{Mix, MixPart, PartGain};
 pub use project::{AtTimecode, Command, History, Project};
-pub use song::{AnalysisState, Song, StemState};
+pub use song::{AnalysisState, Song};
 pub use stems::{Stem, StemLevel, StemMix};
 pub use stroke::StrokeSmoothing;
 pub use tempo::{BarPosition, MeterChange, TempoMap, WarpMarker};

@@ -14,17 +14,6 @@ pub enum AnalysisState {
     Failed(String),
 }
 
-/// Stem separation is optional and only ever started by the user.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum StemState {
-    #[default]
-    None,
-    Separating,
-    Ready,
-    Failed(String),
-}
-
 const NO_TEMPO: ModelError = ModelError::NotFound("tempo map");
 
 /// A playable library entry. A finished mix is stored as a song as well.
@@ -41,9 +30,8 @@ pub struct Song {
     pub duration_s: f64,
     #[serde(default)]
     pub analysis: AnalysisState,
-    #[serde(default)]
-    pub stems: StemState,
-    /// How the stems are played.
+    /// How the stems are played once the song has been separated. Their files are
+    /// found by the song's id.
     #[serde(default)]
     pub stem_mix: StemMix,
     /// Present once analysed or once the user has set a grid by hand.
@@ -68,7 +56,6 @@ impl Song {
             audio_file: audio_file.into(),
             duration_s,
             analysis: AnalysisState::default(),
-            stems: StemState::default(),
             stem_mix: StemMix::default(),
             tempo_map: None,
             cues: Vec::new(),

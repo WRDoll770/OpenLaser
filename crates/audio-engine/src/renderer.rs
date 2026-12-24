@@ -83,7 +83,7 @@ impl Voice {
             after_end: 0,
             frame: stream.song_frame(),
             phase: 0.0,
-            mixer: Mixer::new(&stream.mix, stream.rate),
+            mixer: Mixer::new(&stream.mix.unwrap_or_default(), stream.rate),
             stream,
         }
     }
@@ -249,7 +249,9 @@ impl Renderer {
             Command::Speed(speed) => self.speed = speed,
             Command::Volume(volume) => self.volume = volume,
             Command::Stems(mix) => {
-                if let Some(voice) = &mut self.current {
+                if let Some(voice) = &mut self.current
+                    && voice.stream.mix.is_some()
+                {
                     voice.mixer.set(&mix);
                 }
             }

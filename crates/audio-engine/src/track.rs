@@ -78,7 +78,7 @@ impl Track {
         Box::new(Stream {
             id,
             rate: self.rate,
-            mix,
+            mix: self.has_stems.then_some(mix),
             first_frame: (self.start_s * f64::from(self.rate)).round() as u64,
             head: self.head.clone(),
             position: ((skip_s * f64::from(self.rate)).round() as usize).min(self.head.len()),
@@ -141,8 +141,8 @@ pub(crate) enum Next {
 pub(crate) struct Stream {
     pub id: u32,
     pub rate: u32,
-    /// At the beginning of the playback.
-    pub mix: StemMix,
+    /// At the beginning of the playback. `None` without stems.
+    pub mix: Option<StemMix>,
     first_frame: u64,
     head: Arc<[Layers]>,
     position: usize,

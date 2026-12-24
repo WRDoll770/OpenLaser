@@ -503,8 +503,15 @@ fn song_plays_without_its_stems() {
     let mut rig = Rig::new(8000);
     let file = rig.level("a.wav", 2.0, 0.5);
     let stems = Some(StemFiles::in_folder(rig.file("weg")));
-    rig.load(SongId::new(), Sound { file, stems });
+    let song = SongId::new();
+    rig.load(song, Sound { file, stems });
     assert!(!rig.player.status().has_stems);
+    // Settings from before the files were lost.
+    let mut mix = StemMix::default();
+    mix.other.mute = true;
+    rig.player.set_stem_mix(song, mix);
     rig.player.play();
+    rig.render(1000);
+    rig.player.return_to_start();
     assert_eq!(rig.render(1000)[500], [0.5; 2]);
 }
