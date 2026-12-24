@@ -87,7 +87,7 @@ impl App {
         }
         Panel::bottom("player").show(ui, |ui| self.player_bar(ui));
         self.timeline(ui);
-        Panel::left("shapes").default_size(220.0).show(ui, |ui| {
+        Panel::left("shapes").default_size(250.0).show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| {
                 self.songs(ui);
                 ui.add_space(12.0);

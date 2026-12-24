@@ -10,7 +10,8 @@ pub struct WarpMarker {
     pub time_s: f64,
 }
 
-/// Time signature valid from `beat` on. `beat` must fall on a bar line.
+/// Time signature valid from `beat` on, which is the "one" of a bar. The bar
+/// before it may be cut short.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct MeterChange {
     pub beat: f64,
@@ -101,11 +102,8 @@ impl TempoMap {
             "unsupported time signature",
         )?;
         check(
-            meters.windows(2).all(|w| {
-                let bars = (w[1].beat - w[0].beat) / w[0].beats_per_bar();
-                bars > 0.5 && (bars - bars.round()).abs() < 1e-6
-            }),
-            "time signature must change on a bar line",
+            meters.windows(2).all(|w| w[1].beat - w[0].beat > 0.5),
+            "time signatures must follow each other",
         )?;
         Ok(Self {
             markers,
@@ -136,6 +134,10 @@ impl TempoMap {
 
     pub fn meters(&self) -> &[MeterChange] {
         &self.meters
+    }
+
+    pub(crate) fn tail_bpm(&self) -> f64 {
+        self.tail_bpm
     }
 
     /// Anchor marker and beats per second of the segment with the given index,
@@ -243,7 +245,7 @@ impl TempoMap {
             let len = meter.beats_per_bar();
             match self.meters.get(i + 1) {
                 Some(next) if next.beat <= beat => {
-                    bar += ((next.beat - meter.beat) / len).round();
+                    bar += ((next.beat - meter.beat) / len - 1e-6).ceil();
                 }
                 _ => {
                     let into = beat - meter.beat;

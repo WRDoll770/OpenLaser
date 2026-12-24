@@ -35,8 +35,9 @@ pub struct CueNote {
     pub note: u8,
 }
 
-/// A shape on the song timeline. Positions are beats, never milliseconds, so a
-/// corrected beat grid moves the cue along with the music.
+/// A shape on the song timeline. Positions are beats, never milliseconds. When the
+/// beat grid is corrected, [`crate::Song::with_grid`] decides whether the cue stays
+/// in the music or on its beat.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LaserCue {
     pub id: CueId,

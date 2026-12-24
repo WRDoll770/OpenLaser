@@ -1,8 +1,8 @@
 //! Laser cues on the timeline: when which shape is shown.
 
 use core_model::{
-    Color, Command, CueId, CueNote, InterfaceId, LaserCue, MeterChange, Project, Shape, ShapeId,
-    Song, SongId, Targets, TempoMap,
+    Color, Command, CueId, CueNote, InterfaceId, LaserCue, Project, Shape, ShapeId, Song, SongId,
+    Targets, TempoMap,
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
@@ -187,15 +187,21 @@ pub(crate) fn step(view: &View, map: &TempoMap, at_s: f64) -> f64 {
     let beat = map.beat_at(at_s);
     let width = view.x(map.time_at(beat + 1.0)) - view.x(map.time_at(beat));
     match width {
-        w if w < 12.0 => map.meters().first().map_or(4.0, MeterChange::beats_per_bar),
+        w if w < 12.0 => map.meter_at(beat).beats_per_bar(),
         w if w < 60.0 => 1.0,
         w if w < 120.0 => 0.5,
         _ => 0.25,
     }
 }
 
-pub(crate) fn snap(beat: f64, step: f64) -> f64 {
-    (beat / step).round() * step
+/// Whole bars are counted from the "one" that they belong to.
+pub(crate) fn snap(beat: f64, step: f64, map: &TempoMap) -> f64 {
+    let from = if step > 1.0 {
+        map.meter_at(beat).beat
+    } else {
+        0.0
+    };
+    from + ((beat - from) / step).round() * step
 }
 
 impl App {
@@ -222,7 +228,7 @@ impl App {
     fn new_cue(&self, shape: ShapeId, beat: f64, map: &TempoMap) -> LaserCue {
         LaserCue {
             effects: self.session.look().effects(),
-            ..LaserCue::new(shape, beat, map.meters()[0].beats_per_bar())
+            ..LaserCue::new(shape, beat, map.meter_at(beat).beats_per_bar())
         }
     }
 
@@ -443,7 +449,7 @@ impl App {
             let time_s = view.time(p.x);
             let step = step(view, map, time_s);
             let free = ui.input(|i| i.modifiers.alt);
-            let snapped = |beat: f64| if free { beat } else { snap(beat, step) };
+            let snapped = |beat: f64| if free { beat } else { snap(beat, step, map) };
             let moved = map.beat_at(time_s) - held.from;
             let mut cue = held.before.clone();
             let (start, end) = (cue.start_beat, cue.start_beat + cue.length_beats);
@@ -478,7 +484,7 @@ impl App {
             return;
         };
         let time_s = view.time(p.x);
-        let beat = snap(map.beat_at(time_s), step(view, map, time_s).max(1.0));
+        let beat = snap(map.beat_at(time_s), step(view, map, time_s).max(1.0), map);
         let lane = lanes.at(place, top, p.y).filter(|_| place.contains(p));
         if area.dnd_hover_payload::<ShapeId>().is_some() {
             if let Some((Who::All | Who::One(_), lane)) = lane {

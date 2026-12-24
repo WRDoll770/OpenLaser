@@ -664,8 +664,7 @@ impl Session {
                 Some(Ok(map)) if done.replace => {
                     let song = Song {
                         analysis: AnalysisState::Ready,
-                        tempo_map: Some(map),
-                        ..song
+                        ..song.with_grid(map, true)
                     };
                     self.execute(Command::PutSong(Box::new(song)));
                 }
