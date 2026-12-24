@@ -19,7 +19,7 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 | `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Fenster vorhanden, wächst mit |
 | `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload, Songposition für die Laser | `core-model` | vorhanden |
 | `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang, gehaltene Formen | `core-model` | vorhanden |
-| `midi-sync` | Noten und MTC, rein und raus (`midir`) | keine | Noten vorhanden, MTC Phase 4 |
+| `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | vorhanden |
 | `analysis-offline` | Tempo-Map, Stems über ONNX (`ort`), Übergänge | `core-model` | Phase 2 bis 4 |
 | `mcp-server` | MCP über stdio oder lokales HTTP, abschaltbar | `core-model` | Phase 4 |
 
@@ -57,6 +57,13 @@ Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songpositi
 - Fehlt die Soundkarte, bleibt der Song stehen, die Cues sind dunkel, und jede Sekunde wird die Standardkarte neu geöffnet. Danach läuft er an derselben Stelle weiter.
 - Bei AAC in MP4 bleibt der Vorlauf des Encoders (meist 23 bis 48 ms) am Songanfang stehen. Er ist immer gleich lang und stört Cues deshalb nicht.
 - `AudioPlayer::poll` läuft alle 5 ms im Show-Thread.
+
+### MIDI-Timecode
+
+- **Eingang:** Den Zeitstempel bekommt jede Nachricht sofort im MIDI-Callback. `Follower` legt eine Gerade durch die letzten 4 s, damit einzelne verspätete Nachrichten nicht stören. Jeder Song kann einen Timecode-Start haben; daraus folgt, welcher Song läuft und an welcher Stelle. `AudioPlayer::follow` gleicht kleine Abweichungen mit bis zu 0,5 % Tempo aus und springt erst ab 100 ms. Die Laser folgen wie immer dem hörbaren Ton.
+- Bleibt der Timecode 150 ms aus, pausiert der Song. Bei mehreren Quellen zählt die erste, bis sie eine Sekunde still ist.
+- **Ausgang:** Ein eigener Thread sendet Timecode (die Stelle im Song oder den eingehenden unverändert) und die Noten der Cues. Er schaut jede Millisekunde nach. Pause, Sprung und gelöschte Cues beenden klingende Noten.
+- Die Ein- und Ausgänge der App selbst werden nie als Geräte benutzt, sonst liefe alles im Kreis.
 
 ### Sync-Offset pro Interface
 

@@ -378,3 +378,62 @@ fn every_format_is_in_time_from_the_start_and_after_a_jump() {
         }
     }
 }
+
+/// Timecode from another device, whose clock runs a little differently.
+#[test]
+fn follows_an_external_clock() {
+    const RATE: u32 = 8000;
+    let mut rig = Rig::new(RATE);
+    // The level tells the position in the song.
+    let path = rig.file("ramp.wav");
+    let seconds = 60.0;
+    let frames = (seconds * f64::from(RATE)) as usize;
+    wav(&path, RATE, 2, frames, |i| i as f32 / frames as f32);
+    let heard_s = |out: &[[f32; 2]]| f64::from(out.last().unwrap()[0]) * seconds;
+    rig.load(SongId::new(), &path);
+
+    let speed = 1.0005;
+    // Position that the clock asks for at time 0.
+    let mut offset = -0.7;
+    let mut silent = 0;
+    for block in 0..2500 {
+        if block == 1000 {
+            offset += 20.0; // To where nothing is in memory.
+        }
+        if block == 2000 {
+            offset -= 38.0; // Back, close to the start.
+        }
+        let clock = Transport {
+            playing: true,
+            engine_s: 0.0,
+            song_s: offset,
+            rate: speed,
+        };
+        let now = rig.now_s();
+        rig.player.follow(&clock, now);
+        // Loading a file takes real time.
+        std::thread::sleep(Duration::from_millis(1));
+        let out = rig.render(80);
+        let wanted = clock.song_time(rig.now_s()).unwrap();
+        let settled = !(1000..1300).contains(&block) && !(2000..2300).contains(&block);
+        if block < 65 {
+            assert_eq!(out[79], [0.0; 2], "not begun yet");
+        } else if out[79] == [0.0; 2] {
+            silent += 1;
+        } else if settled && block > 100 {
+            let error = heard_s(&out) - wanted;
+            // 16 bits are 2 ms of this ramp.
+            assert!(error.abs() < 0.006, "block {block}: {error}");
+            let error = rig.transport.song_time(rig.now_s()).unwrap() - wanted;
+            assert!(error.abs() < 0.003, "lasers, block {block}: {error}");
+        }
+    }
+    assert!(silent < 150, "{silent}");
+    rig.player.stop_following();
+    rig.render(80);
+    let before = rig.player.status().position_s;
+    rig.render(7920);
+    rig.render(80);
+    let played = rig.player.status().position_s - before;
+    assert!((played - 1.0).abs() < 1e-6, "back at the usual speed");
+}

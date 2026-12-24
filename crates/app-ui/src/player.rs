@@ -160,6 +160,10 @@ impl App {
                 self.session.act(&ShowAction::TogglePlay);
             }
             ui.label(RichText::new(title).strong());
+            if self.session.control().rig.timecode.in_charge() {
+                ui.colored_label(ui.visuals().warn_fg_color, "Timecode führt")
+                    .on_hover_text("Ein anderes Gerät bestimmt die Stelle im Song");
+            }
             if status.state == DeckState::Loading {
                 ui.weak("lädt");
             }
@@ -201,7 +205,7 @@ pub(crate) fn clock(seconds: f64) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::path::Path;
     use std::time::{Duration, Instant};
 
@@ -226,7 +230,7 @@ mod tests {
         }
     }
 
-    fn with_song() -> (Harness<'static, App>, ManualOutput, SongId) {
+    pub(crate) fn with_song() -> (Harness<'static, App>, ManualOutput, SongId) {
         let mut h = harness();
         let (player, output) = AudioPlayer::manual(48_000);
         h.state().session.control().rig.player = Some(player);
@@ -280,6 +284,7 @@ mod tests {
             effects: Default::default(),
             targets: Targets::All,
             origin: None,
+            note: None,
         }];
         session.act(&ShowAction::Load { song: id });
         session.execute(Command::PutSong(Box::new(song)));

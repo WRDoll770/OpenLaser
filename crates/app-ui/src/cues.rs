@@ -1,14 +1,16 @@
 //! Laser cues on the timeline: when which shape is shown.
 
 use core_model::{
-    Color, Command, CueId, LaserCue, MeterChange, Project, Shape, ShapeId, Song, SongId, Targets,
-    TempoMap,
+    Color, Command, CueId, CueNote, LaserCue, MeterChange, Project, Shape, ShapeId, Song, SongId,
+    Targets, TempoMap,
 };
+use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
-    Align2, Color32, ComboBox, CornerRadius, CursorIcon, DragValue, FontId, Key, Painter, Rect,
-    Response, Stroke, StrokeKind, Ui, Vec2, pos2,
+    Align2, Color32, ComboBox, CornerRadius, CursorIcon, DragValue, FontId, Key, Painter,
+    PopupCloseBehavior, Rect, Response, Stroke, StrokeKind, Ui, Vec2, pos2,
 };
 
+use crate::midi::note_name;
 use crate::preview;
 use crate::session::QuickEffects;
 use crate::timeline::View;
@@ -213,6 +215,7 @@ impl App {
             effects.apply(&mut cue.effects);
         }
         self.targets(ui, &mut cue.targets);
+        note_menu(ui, &mut cue.note);
     }
 
     fn targets(&self, ui: &mut Ui, targets: &mut Targets) {
@@ -420,6 +423,36 @@ fn dimmed(shape: Option<&Shape>) -> Color32 {
     let Color { r, g, b } = color.unwrap_or(Color::new(0.5, 0.5, 0.5));
     let part = |v: f32| (30.0 + v.clamp(0.0, 1.0) * 70.0) as u8;
     Color32::from_rgb(part(r), part(g), part(b))
+}
+
+/// MIDI note that goes to other devices while the cue lasts.
+fn note_menu(ui: &mut Ui, note: &mut Option<CueNote>) {
+    let text = match note {
+        Some(n) => format!("Sendet {}", note_name(n.channel, n.note)),
+        None => "Sendet keine Note".to_owned(),
+    };
+    let menu = MenuButton::new(text)
+        .config(MenuConfig::new().close_behavior(PopupCloseBehavior::CloseOnClickOutside));
+    menu.ui(ui, |ui| {
+        let mut on = note.is_some();
+        ui.checkbox(&mut on, "MIDI-Note senden, solange der Cue läuft");
+        let mut chosen = note.unwrap_or(CueNote {
+            channel: 0,
+            note: 60,
+        });
+        ui.horizontal(|ui| {
+            let label = ui.label("Note");
+            ui.add_enabled(on, DragValue::new(&mut chosen.note).range(0..=127))
+                .labelled_by(label.id);
+            let label = ui.label("Kanal");
+            let mut channel = chosen.channel + 1;
+            ui.add_enabled(on, DragValue::new(&mut channel).range(1..=16))
+                .labelled_by(label.id);
+            chosen.channel = channel - 1;
+        });
+        ui.weak("Welche Geräte sie bekommen, steht im Fenster „Timecode“.");
+        *note = on.then_some(chosen);
+    });
 }
 
 #[cfg(test)]

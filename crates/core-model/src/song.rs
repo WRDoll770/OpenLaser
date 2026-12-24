@@ -51,6 +51,9 @@ pub struct Song {
     /// How the audio file was made, if it is a mix of other songs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix: Option<Mix>,
+    /// Timecode at which the song begins, when another device sets the pace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timecode_start_s: Option<f64>,
 }
 
 impl Song {
@@ -66,6 +69,7 @@ impl Song {
             tempo_map: None,
             cues: Vec::new(),
             mix: None,
+            timecode_start_s: None,
         }
     }
 
@@ -113,6 +117,12 @@ impl Song {
             self.cues.is_empty() || self.tempo_map.is_some(),
             "song",
             "cues need a tempo map",
+        )?;
+        ensure(
+            self.timecode_start_s
+                .is_none_or(|s| (0.0..=24.0 * 3600.0).contains(&s)),
+            "song",
+            "timecode start must be within a day",
         )?;
         self.mix.as_ref().map_or(Ok(()), Mix::validate)?;
         self.cues.iter().try_for_each(LaserCue::validate)

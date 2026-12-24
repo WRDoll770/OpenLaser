@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{Effects, ModelError, ShapeId, SongId, Targets, ensure};
+use crate::{Effects, FrameRate, ModelError, ShapeId, SongId, Targets, ensure};
 
 /// Things that happen during a show. They do not change the project and are
 /// therefore not part of undo/redo.
@@ -63,4 +63,28 @@ impl MidiBinding {
     pub(crate) fn uses_shape(&self, id: ShapeId) -> bool {
         matches!(&self.action, ShowAction::HoldShape { shape, .. } if *shape == id)
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SendTimecode {
+    #[default]
+    Off,
+    /// Passes on what comes in.
+    Thru,
+    /// Position of the song in this app.
+    Own,
+}
+
+/// How the app works together with other MIDI devices.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MidiSettings {
+    /// Songs with a timecode start obey incoming timecode.
+    pub follow: bool,
+    pub send_timecode: SendTimecode,
+    /// For showing, entering and sending times.
+    pub frame_rate: FrameRate,
+    /// Names of the devices that get timecode and notes.
+    pub outputs: Vec<String>,
 }

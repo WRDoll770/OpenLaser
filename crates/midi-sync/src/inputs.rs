@@ -1,21 +1,30 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use midir::{Ignore, MidiInput, MidiInputConnection};
 
-use crate::Message;
+use crate::{Message, Thru, Tick, TimecodeReader};
 
 /// Name shown to other programs.
-const NAME: &str = "OpenLaser";
-const SCAN_EVERY: Duration = Duration::from_secs(1);
+pub(crate) const NAME: &str = "OpenLaser";
+pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Message(Message),
+    Timecode {
+        /// Tells apart several devices that send timecode.
+        source: u32,
+        tick: Tick,
+        at: Instant,
+    },
     /// The list of devices has changed.
     Inputs(Vec<InputInfo>),
+    /// The list of devices to send to has changed.
+    Outputs(Vec<InputInfo>),
     /// A device is gone, so notes still held on it will never be released.
     Lost,
 }
@@ -29,7 +38,7 @@ pub struct InputInfo {
 }
 
 /// Where devices come from.
-trait Ports {
+pub(crate) trait Ports {
     type Connection;
     /// Id and name of every device.
     fn list(&self) -> Vec<(String, String)>;
@@ -37,14 +46,14 @@ trait Ports {
 }
 
 /// Follows devices being plugged in and out.
-struct Watcher<P: Ports> {
-    ports: P,
+pub(crate) struct Watcher<P: Ports> {
+    pub ports: P,
     open: BTreeMap<String, P::Connection>,
     known: Vec<InputInfo>,
 }
 
 impl<P: Ports> Watcher<P> {
-    fn new(ports: P) -> Self {
+    pub fn new(ports: P) -> Self {
         Self {
             ports,
             open: BTreeMap::new(),
@@ -52,7 +61,11 @@ impl<P: Ports> Watcher<P> {
         }
     }
 
-    fn scan(&mut self, report: &impl Fn(Event)) {
+    pub fn known(&self) -> &[InputInfo] {
+        &self.known
+    }
+
+    pub fn scan(&mut self, report: &impl Fn(Event)) {
         let list = self.ports.list();
         let ids: BTreeSet<_> = list.iter().map(|(id, _)| id.clone()).collect();
         let before = self.open.len();
@@ -83,6 +96,7 @@ struct SystemPorts<F> {
     // the main thread, see `MidiInputs::start`.
     client: MidiInput,
     report: F,
+    thru: Option<Thru>,
 }
 
 impl<F: Fn(Event) + Clone + Send + 'static> Ports for SystemPorts<F> {
@@ -93,6 +107,7 @@ impl<F: Fn(Event) + Clone + Send + 'static> Ports for SystemPorts<F> {
         ports
             // A device may disappear between listing and asking for its name.
             .filter_map(|port| Some((port.id(), self.client.port_name(&port).ok()?)))
+            .filter(|(_, name)| !is_own(name))
             .collect()
     }
 
@@ -100,20 +115,41 @@ impl<F: Fn(Event) + Clone + Send + 'static> Ports for SystemPorts<F> {
         let client = new_client()?;
         let port = client.find_port_by_id(id).ok_or("Gerät ist weg.")?;
         client
-            .connect(&port, NAME, callback(self.report.clone()), ())
+            .connect(
+                &port,
+                NAME,
+                callback(self.report.clone(), self.thru.clone()),
+                (),
+            )
             .map_err(|e| e.to_string())
     }
 }
 
 fn new_client() -> Result<MidiInput, String> {
     let mut client = MidiInput::new(NAME).map_err(|e| e.to_string())?;
-    client.ignore(Ignore::All);
+    // Ignoring "time" would drop the timecode as well.
+    client.ignore(Ignore::ActiveSense);
     Ok(client)
 }
 
-fn callback(report: impl Fn(Event)) -> impl FnMut(u64, &[u8], &mut ()) {
+/// The connections of this app show up in the list of devices, too. Listening to
+/// them would send everything round in a circle.
+pub(crate) fn is_own(name: &str) -> bool {
+    name.starts_with(NAME)
+}
+
+fn callback(report: impl Fn(Event), thru: Option<Thru>) -> impl FnMut(u64, &[u8], &mut ()) {
+    static SOURCES: AtomicU32 = AtomicU32::new(0);
+    let source = SOURCES.fetch_add(1, Ordering::Relaxed);
+    let mut timecode = TimecodeReader::default();
     move |_, bytes, ()| {
-        if let Some(message) = Message::parse(bytes) {
+        if let Some(thru) = &thru {
+            thru.pass_on(source, bytes);
+        }
+        if let Some(tick) = timecode.read(bytes) {
+            let at = Instant::now();
+            report(Event::Timecode { source, tick, at });
+        } else if let Some(message) = Message::parse(bytes) {
             report(Event::Message(message));
         }
     }
@@ -122,10 +158,13 @@ fn callback(report: impl Fn(Event)) -> impl FnMut(u64, &[u8], &mut ()) {
 /// An input of our own that other programs on this computer can play to.
 /// Windows has no such thing.
 #[cfg(unix)]
-fn open_virtual(report: impl Fn(Event) + Send + 'static) -> Option<MidiInputConnection<()>> {
+fn open_virtual(
+    report: impl Fn(Event) + Send + 'static,
+    thru: Option<Thru>,
+) -> Option<MidiInputConnection<()>> {
     use midir::os::unix::VirtualInput;
     let client = new_client().ok()?;
-    client.create_virtual(NAME, callback(report), ()).ok()
+    client.create_virtual(NAME, callback(report, thru), ()).ok()
 }
 
 /// All MIDI inputs of the computer, open until dropped.
@@ -138,14 +177,18 @@ pub struct MidiInputs {
 
 impl MidiInputs {
     /// Call it on the main thread. `report` is called on several threads and must
-    /// not wait for long. Fails if the system has no MIDI at all.
-    pub fn start(report: impl Fn(Event) + Clone + Send + 'static) -> Result<Self, String> {
+    /// not wait for long. Timecode goes to `thru` as well. Fails if the system has no MIDI at all.
+    pub fn start(
+        report: impl Fn(Event) + Clone + Send + 'static,
+        thru: Option<Thru>,
+    ) -> Result<Self, String> {
         let ports = SystemPorts {
             client: new_client()?,
             report: report.clone(),
+            thru: thru.clone(),
         };
         #[cfg(unix)]
-        let own_input = open_virtual(report.clone());
+        let own_input = open_virtual(report.clone(), thru);
         let (quit, end) = channel();
         let thread = std::thread::Builder::new()
             .name("midi devices".into())

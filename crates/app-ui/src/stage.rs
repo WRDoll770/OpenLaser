@@ -7,10 +7,12 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use audio_engine::{AudioPlayer, PlayerEvent};
-use core_model::{Effects, Project, Shape, Song, SongId, Targets};
+use core_model::{Effects, LaserCue, Project, Shape, Song, SongId, Targets, Transport};
 use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
-use midi_sync::{Event, InputInfo, Message, MidiInputs};
+use midi_sync::{Event, InputInfo, Message, MidiInputs, MidiOutputs, Note};
 use show_control::{Rig, ShowControl, Trigger};
+
+use crate::timecode::{TimecodeInput, follow_timecode};
 
 /// Slot of the shape that is being drawn; the others belong to the show control.
 pub const DRAWING_SLOT: usize = LIVE_SLOTS - 1;
@@ -26,6 +28,10 @@ pub struct Stage {
     /// Why there is no sound at the moment.
     pub sound_problem: Option<String>,
     pub midi: MidiState,
+    pub timecode: TimecodeInput,
+    /// `None` without MIDI.
+    pub midi_out: Option<MidiOutputs>,
+    transport: Transport,
     /// Last problem that has not been shown yet.
     pub error: Option<String>,
     /// Song whose cues the lasers follow.
@@ -41,6 +47,9 @@ impl Stage {
             player: None,
             sound_problem: None,
             midi: MidiState::default(),
+            timecode: TimecodeInput::default(),
+            midi_out: None,
+            transport: Transport::default(),
             error: None,
             song: None,
             titles: Default::default(),
@@ -67,6 +76,10 @@ impl Stage {
         for event in events.unwrap_or_default() {
             match event {
                 PlayerEvent::Transport(transport) => {
+                    self.transport = transport;
+                    if let Some(out) = &self.midi_out {
+                        out.set_transport(transport);
+                    }
                     let result = self.engine.set_transport(transport);
                     self.report(result);
                 }
@@ -81,11 +94,42 @@ impl Stage {
         }
     }
 
+    pub fn song(&self) -> Option<SongId> {
+        self.song
+    }
+
+    /// Starts sending. The latest state goes out at once.
+    pub fn send_midi(&mut self, out: MidiOutputs, project: &Project) {
+        out.set_transport(self.transport);
+        self.midi_out = Some(out);
+        self.project_changed(project);
+    }
+
     fn show_cues(&mut self, project: &Project, song: SongId) {
+        if let Some(out) = &self.midi_out
+            && let Some(song) = project.songs.get(&song)
+        {
+            out.set_song(what_to_send(song));
+        }
         let result = Show::for_song(project, song)
             .map_err(EngineError::from)
             .and_then(|show| self.engine.set_show(show));
         self.report(result);
+    }
+}
+
+fn what_to_send(song: &Song) -> midi_sync::Song {
+    let note = |cue: &LaserCue| {
+        let map = song.tempo_map.as_ref()?;
+        Some(Note {
+            start_s: map.time_at(cue.start_beat),
+            end_s: map.time_at(cue.start_beat + cue.length_beats),
+            key: cue.note?,
+        })
+    };
+    midi_sync::Song {
+        start_s: song.timecode_start_s.unwrap_or_default(),
+        notes: song.cues.iter().filter_map(note).collect(),
     }
 }
 
@@ -147,6 +191,9 @@ impl Rig for Stage {
 
     /// A song that was deleted meanwhile keeps playing with the cues it had.
     fn project_changed(&mut self, project: &Project) {
+        if let Some(out) = &mut self.midi_out {
+            out.set_settings(&project.midi);
+        }
         let songs = project.songs.values();
         self.titles = songs.map(|s| (s.id, s.title.clone())).collect();
         if let Some(id) = self.song
@@ -178,6 +225,8 @@ impl SharedControl {
 #[derive(Debug, Clone, Default)]
 pub struct MidiState {
     pub inputs: Vec<InputInfo>,
+    /// Devices that can be sent to.
+    pub outputs: Vec<InputInfo>,
     /// Why MIDI does not work at all.
     pub problem: Option<String>,
     /// Channel and number of the latest note.
@@ -202,7 +251,13 @@ pub fn handle_midi(control: &mut Control, event: Event) {
             control.release(Trigger::Note { channel, note });
         }
         Event::Message(Message::AllNotesOff { channel }) => control.release_notes(Some(channel)),
+        Event::Timecode { source, tick, at } => {
+            let epoch = control.rig.engine.epoch();
+            let now_s = at.saturating_duration_since(epoch).as_secs_f64();
+            control.rig.timecode.receive(source, tick, now_s);
+        }
         Event::Lost => control.release_notes(None),
+        Event::Outputs(outputs) => control.rig.midi.outputs = outputs,
         Event::Inputs(inputs) => control.rig.midi.inputs = inputs,
     }
 }
@@ -217,18 +272,21 @@ pub struct ShowThread {
     // Dropped first, so that nothing arrives any more.
     midi: Option<MidiInputs>,
     inputs: Sender<Input>,
+    control: SharedControl,
     thread: Option<JoinHandle<()>>,
 }
 
 impl ShowThread {
     pub fn start(control: SharedControl) -> std::io::Result<Self> {
         let (inputs, incoming) = channel();
-        let thread = std::thread::Builder::new()
-            .name("show".into())
-            .spawn(move || run(&control, &incoming))?;
+        let thread = std::thread::Builder::new().name("show".into()).spawn({
+            let control = control.clone();
+            move || run(&control, &incoming)
+        })?;
         Ok(Self {
             midi: None,
             inputs,
+            control,
             thread: Some(thread),
         })
     }
@@ -240,7 +298,13 @@ impl ShowThread {
             // Fails only while the program is closing.
             let _ = inputs.send(Input::Midi(event));
         };
-        self.midi = Some(MidiInputs::start(report)?);
+        let mut control = self.control.lock();
+        let out = MidiOutputs::start(control.rig.engine.epoch(), report.clone())?;
+        let thru = out.thru();
+        let project = control.project().clone();
+        control.rig.send_midi(out, &project);
+        drop(control);
+        self.midi = Some(MidiInputs::start(report, Some(thru))?);
         Ok(())
     }
 }
@@ -248,6 +312,9 @@ impl ShowThread {
 impl Drop for ShowThread {
     fn drop(&mut self) {
         self.midi = None;
+        // Ends all notes that are still sounding on other devices.
+        let out = self.control.lock().rig.midi_out.take();
+        drop(out);
         let _ = self.inputs.send(Input::Quit);
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
@@ -262,6 +329,9 @@ fn run(control: &SharedControl, incoming: &Receiver<Input>) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => return,
         }
-        control.lock().rig.poll();
+        let mut control = control.lock();
+        control.rig.poll();
+        let now_s = control.rig.engine.epoch().elapsed().as_secs_f64();
+        follow_timecode(&mut control, now_s);
     }
 }

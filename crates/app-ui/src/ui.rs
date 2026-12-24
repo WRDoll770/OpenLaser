@@ -18,6 +18,7 @@ use crate::midi::MidiWindow;
 use crate::mixes::MixWindow;
 use crate::preview;
 use crate::session::Session;
+use crate::timecode::TimecodeWindow;
 use crate::timeline::Timeline;
 
 const RED: Color32 = Color32::from_rgb(200, 40, 40);
@@ -38,6 +39,7 @@ pub struct App {
     pub(crate) timeline: Timeline,
     pub(crate) cues: CueEditor,
     pub(crate) mixes: MixWindow,
+    pub(crate) timecode: TimecodeWindow,
 }
 
 impl App {
@@ -56,6 +58,7 @@ impl App {
             timeline: Timeline::default(),
             cues: CueEditor::default(),
             mixes: MixWindow::default(),
+            timecode: TimecodeWindow::default(),
         }
     }
 
@@ -91,6 +94,7 @@ impl App {
         egui::CentralPanel::default().show(ui, |ui| self.previews(ui));
         self.midi_window(ui, top.response.rect.bottom());
         self.mix_window(ui, top.response.rect.bottom());
+        self.timecode_window(ui, top.response.rect.bottom());
 
         // An edit ends when mouse and keyboard let go of the control.
         let ctx = ui.ctx();
@@ -190,6 +194,7 @@ impl App {
                 self.session.redo();
             }
             self.midi_button(ui);
+            self.timecode_button(ui);
             self.library_menu(ui);
             if let Some(error) = self.session.error.clone() {
                 ui.separator();

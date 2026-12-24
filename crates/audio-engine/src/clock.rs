@@ -83,8 +83,8 @@ impl TransportTracker {
         let now = Transport {
             playing: report.running,
             engine_s: audible_s,
-            song_s: report.song_frame as f64 / rate,
-            rate: 1.0 / (1.0 + drift),
+            song_s: report.song_frame / rate,
+            rate: report.speed / (1.0 + drift),
         };
         let fits = self.stream == report.stream
             && self.last.playing == now.playing
@@ -98,6 +98,11 @@ impl TransportTracker {
         self.stream = report.stream;
         self.last = now;
         Some(now)
+    }
+
+    /// Where the music is.
+    pub fn transport(&self) -> Transport {
+        self.last
     }
 
     /// The sound card is gone: the music stands still.
@@ -133,7 +138,8 @@ mod tests {
                     device_frame: frame,
                     audible_s: truth + noise,
                     stream: Some(1),
-                    song_frame: frame,
+                    song_frame: frame as f64,
+                    speed: 1.0,
                     running: true,
                     ended: false,
                     underruns: 0,

@@ -27,6 +27,14 @@ pub struct CueOrigin {
     pub cue: CueId,
 }
 
+/// MIDI note that other devices get while a cue lasts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct CueNote {
+    /// `0..=15`, shown as 1-16.
+    pub channel: u8,
+    pub note: u8,
+}
+
 /// A shape on the song timeline. Positions are beats, never milliseconds, so a
 /// corrected beat grid moves the cue along with the music.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -41,6 +49,8 @@ pub struct LaserCue {
     pub targets: Targets,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<CueOrigin>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<CueNote>,
 }
 
 impl LaserCue {
@@ -53,6 +63,7 @@ impl LaserCue {
             effects: Effects::default(),
             targets: Targets::All,
             origin: None,
+            note: None,
         }
     }
 
@@ -66,6 +77,11 @@ impl LaserCue {
             self.length_beats.is_finite() && self.length_beats > 0.0,
             "cue",
             "length must be positive",
+        )?;
+        ensure(
+            self.note.is_none_or(|n| n.channel < 16 && n.note < 128),
+            "cue",
+            "channel or note out of range",
         )?;
         self.effects.validate()
     }
