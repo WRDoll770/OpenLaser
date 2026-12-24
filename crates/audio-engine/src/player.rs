@@ -57,6 +57,22 @@ pub struct PlayerStatus {
     pub underruns: u32,
 }
 
+/// A start at a certain moment, to join an external clock.
+#[derive(Debug, Clone, Copy)]
+struct Start {
+    engine_s: f64,
+    song_s: f64,
+    /// The renderer knows about it.
+    sent: bool,
+}
+
+#[derive(Default)]
+struct Chase {
+    start: Option<Start>,
+    /// How often in a row the file was not ready in time.
+    late: u32,
+}
+
 type Channel<T> = (Sender<T>, Receiver<T>);
 
 struct Deck {
@@ -96,6 +112,8 @@ pub struct AudioPlayer {
     resume_at: Option<f64>,
     /// The command queue was full, so the renderer needs the whole state again.
     out_of_sync: bool,
+    speed: f64,
+    chase: Chase,
     counter: u32,
     tracker: TransportTracker,
     events: Vec<PlayerEvent>,
@@ -146,6 +164,8 @@ impl AudioPlayer {
             volume: 1.0,
             resume_at: None,
             out_of_sync: false,
+            speed: 1.0,
+            chase: Chase::default(),
             counter: 0,
             tracker: TransportTracker::default(),
             events: Vec::new(),
@@ -248,6 +268,97 @@ impl AudioPlayer {
         if volume.is_finite() {
             self.volume = volume.clamp(0.0, 1.0);
             self.send(Command::Volume(self.volume));
+        }
+    }
+
+    /// Stays with an external clock, given as the song position it asks for. Call
+    /// it regularly. Small differences are made up by playing slightly faster or
+    /// slower, large ones by a jump. `now_s` is the common clock.
+    pub fn follow(&mut self, clock: &Transport, now_s: f64) {
+        /// Further off than this is made up by a jump.
+        const JUMP_S: f64 = 0.1;
+        /// Share of the difference made up per second.
+        const PULL: f64 = 0.4;
+        /// Hardly audible as a change of pitch.
+        const MAX_PULL: f64 = 0.005;
+        let Some(wanted_s) = clock.song_time(now_s) else {
+            return;
+        };
+        let status = self.status();
+        if !self.has_sound_card || matches!(status.state, DeckState::Empty | DeckState::Loading) {
+            return;
+        }
+        if status.duration_s.is_some_and(|end| wanted_s > end - 0.05) {
+            return; // It ends by itself.
+        }
+        if let Some(actual_s) = self.tracker.transport().song_time(now_s) {
+            let error = wanted_s - actual_s;
+            if self.wants_play && error.abs() < JUMP_S {
+                self.chase = Chase::default();
+                let pull = (error * PULL).clamp(-MAX_PULL, MAX_PULL);
+                self.set_speed(clock.rate + pull);
+                return;
+            }
+        }
+        if let Some(start) = &mut self.chase.start {
+            let planned = clock.song_time(start.engine_s);
+            let fits = planned.is_some_and(|s| (s - start.song_s).abs() < JUMP_S / 2.0);
+            let ready = self.current.as_ref().is_some_and(|deck| deck.job.is_none());
+            if fits && !start.sent && ready && now_s < start.engine_s - 0.03 {
+                start.sent = true;
+                let at = start.engine_s;
+                self.wants_play = true;
+                self.send(Command::StartAt(at));
+                return;
+            }
+            // Until the start has been reported back.
+            if fits && now_s < start.engine_s + if start.sent { 0.3 } else { -0.03 } {
+                return;
+            }
+            self.chase.late += u32::from(fits);
+        }
+        self.join(clock, wanted_s, now_s);
+    }
+
+    /// Prepares a start in a moment, at the position the clock has by then.
+    fn join(&mut self, clock: &Transport, wanted_s: f64, now_s: f64) {
+        /// The beginning of a song is in memory for longer than this.
+        const IN_MEMORY_S: f64 = 2.0;
+        self.wants_play = false;
+        self.send(Command::Playing(false));
+        self.set_speed(clock.rate);
+        let slower = f64::from(1 << self.chase.late.min(3));
+        let lead_s = if wanted_s < IN_MEMORY_S / 2.0 {
+            0.1
+        } else {
+            0.25
+        } * slower;
+        // A song that has not begun yet starts exactly with its first sample.
+        let engine_s = (now_s + lead_s).max(now_s - wanted_s / clock.rate);
+        let song_s = clock.song_time(engine_s).unwrap_or_default().max(0.0);
+        self.chase.start = Some(Start {
+            engine_s,
+            song_s,
+            sent: false,
+        });
+        if song_s < IN_MEMORY_S {
+            self.cue(song_s);
+        } else {
+            self.seek(song_s);
+        }
+    }
+
+    /// The external clock has gone; everything goes on at the usual speed.
+    pub fn stop_following(&mut self) {
+        self.chase = Chase::default();
+        self.set_speed(1.0);
+    }
+
+    fn set_speed(&mut self, speed: f64) {
+        // Finer steps than this cannot be heard, let alone measured.
+        if (speed - self.speed).abs() > 1e-6 && speed.is_finite() {
+            self.speed = speed.clamp(0.9, 1.1);
+            self.send(Command::Speed(self.speed));
         }
     }
 
@@ -406,23 +517,32 @@ impl AudioPlayer {
 
     /// Puts the current song at its start, or silence while it is still loading.
     fn cue_start(&mut self) {
+        self.cue(0.0);
+    }
+
+    /// The same shortly after the start, inside of what is in memory.
+    fn cue(&mut self, position_s: f64) {
         self.resume_at = None;
-        self.position_s = 0.0;
+        self.position_s = position_s;
         let track = self.current.as_mut().and_then(|deck| {
             if deck.from_start.is_some() {
                 deck.job = None; // A jump that is still loading is out of date.
             }
             deck.from_start.clone()
         });
-        self.switch(track.as_ref());
+        self.switch_from(track.as_ref(), position_s);
     }
 
     fn switch(&mut self, track: Option<&Track>) {
+        self.switch_from(track, 0.0);
+    }
+
+    fn switch_from(&mut self, track: Option<&Track>, skip_s: f64) {
         self.finished = false;
         self.counter = self.counter.wrapping_add(1);
         let id = self.counter;
         self.stream = track.map(|_| id);
-        let stream = track.map(|t| t.stream(id, self.read_errors.0.clone()));
+        let stream = track.map(|t| t.stream(id, skip_s, self.read_errors.0.clone()));
         self.send(Command::Switch(stream));
     }
 
@@ -439,7 +559,7 @@ impl AudioPlayer {
         if report.stream.is_none() {
             return;
         }
-        self.position_s = report.song_frame as f64 / f64::from(rate);
+        self.position_s = report.song_frame / f64::from(rate);
         if report.ended && !self.finished {
             self.finished = true;
             self.wants_play = false;
@@ -463,6 +583,7 @@ impl AudioPlayer {
         }
         self.out_of_sync = false;
         self.send(Command::Volume(self.volume));
+        self.send(Command::Speed(self.speed));
         let position_s = self.position_s;
         self.cue_start();
         if position_s > 0.0 {

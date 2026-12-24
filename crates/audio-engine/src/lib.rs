@@ -17,6 +17,7 @@ mod mixdown;
 mod output;
 mod player;
 mod renderer;
+mod sinc;
 mod track;
 
 pub use decode::{AudioError, AudioInfo, probe, read_mono};

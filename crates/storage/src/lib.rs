@@ -25,14 +25,19 @@ const APPLICATION_ID: i32 = 0x4F4C_5352;
 
 /// One entry per schema version; index 0 leads from an empty file to version 1.
 /// Released entries are never changed, only new ones added.
-const MIGRATIONS: &[&str] = &["
+const MIGRATIONS: &[&str] = &[
+    "
     CREATE TABLE songs         (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
     CREATE TABLE shapes        (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
     CREATE TABLE interfaces    (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
     CREATE TABLE midi_bindings (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
-"];
+",
+    "
+    CREATE TABLE settings      (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
+",
+];
 
-const TABLES: [&str; 4] = ["songs", "shapes", "interfaces", "midi_bindings"];
+const TABLES: [&str; 5] = ["songs", "shapes", "interfaces", "midi_bindings", "settings"];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -176,13 +181,14 @@ fn read_rows(tx: &Transaction<'_>) -> Result<Rows, StorageError> {
 fn parse(rows: &Rows) -> Result<Project, StorageError> {
     let mut commands = Vec::with_capacity(rows.len());
     // Shapes first, because songs refer to them; MIDI notes last.
-    for wanted in ["shapes", "songs", "interfaces", "midi_bindings"] {
+    for wanted in ["shapes", "songs", "interfaces", "midi_bindings", "settings"] {
         for ((table, _), (_, data)) in rows {
             if *table == wanted {
                 commands.push(match wanted {
                     "shapes" => Command::PutShape(serde_json::from_str(data)?),
                     "songs" => Command::PutSong(serde_json::from_str(data)?),
                     "interfaces" => Command::PutInterface(serde_json::from_str(data)?),
+                    "settings" => Command::PutTimecodeSettings(serde_json::from_str(data)?),
                     _ => Command::PutMidiBinding(serde_json::from_str(data)?),
                 });
             }
@@ -219,6 +225,9 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
         let data = serde_json::to_string(binding)?;
         rows.insert(("midi_bindings", id.clone()), (id, data));
     }
+    let data = serde_json::to_string(&project.timecode)?;
+    let id = "timecode".to_string();
+    rows.insert(("settings", id.clone()), (id, data));
     Ok(rows)
 }
 
@@ -226,7 +235,7 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
 mod tests {
     use core_model::{
         Color, Geometry, InterfaceConfig, LaserCue, MidiBinding, Point, SafetyZone, Shape,
-        ShowAction, Song, TempoMap, VectorPath,
+        ShowAction, Song, TempoMap, TimecodeSettings, VectorPath,
     };
     use tempfile::TempDir;
 
@@ -278,6 +287,10 @@ mod tests {
                     channel: 0,
                     note: 60,
                     action: ShowAction::Play,
+                }),
+                Command::PutTimecodeSettings(TimecodeSettings {
+                    follow: true,
+                    ..Default::default()
                 }),
             ]))
             .unwrap();

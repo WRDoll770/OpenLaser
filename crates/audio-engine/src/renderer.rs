@@ -1,6 +1,7 @@
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::decode::Frame;
+use crate::sinc::Sinc;
 use crate::track::{Next, Stream};
 
 /// Short fade against clicks when the sound is interrupted.
@@ -10,6 +11,10 @@ pub(crate) enum Command {
     /// Replaces the current song, `None` for silence.
     Switch(Option<Box<Stream>>),
     Playing(bool),
+    /// Begins to play with the frame that is heard at this time.
+    StartAt(f64),
+    /// Speed, `1.0` = original. Changes the pitch as well.
+    Speed(f64),
     Volume(f32),
 }
 
@@ -24,7 +29,9 @@ pub(crate) struct Report {
     pub audible_s: f64,
     /// Id of the current stream.
     pub stream: Option<u32>,
-    pub song_frame: u64,
+    /// Between two frames while the speed is not the original one.
+    pub song_frame: f64,
+    pub speed: f64,
     /// The song really advances in this block.
     pub running: bool,
     /// The song has played to its end.
@@ -41,6 +48,61 @@ pub(crate) struct RendererLink {
 struct Voice {
     stream: Box<Stream>,
     gain: f32,
+    /// Frames around the current one, which is number [`Voice::CENTRE`].
+    line: [Frame; Sinc::TAPS],
+    /// Frames to fetch before the next one can be played.
+    missing: usize,
+    /// Silent frames fetched after the end of the song.
+    after_end: usize,
+    /// Song position.
+    frame: u64,
+    phase: f64,
+}
+
+impl Voice {
+    const CENTRE: usize = Sinc::TAPS / 2 - 1;
+    const AHEAD: usize = Sinc::TAPS - Self::CENTRE;
+
+    fn new(stream: Box<Stream>) -> Self {
+        Self {
+            gain: 0.0,
+            line: [[0.0; 2]; Sinc::TAPS],
+            missing: Self::AHEAD,
+            after_end: 0,
+            frame: stream.song_frame(),
+            phase: 0.0,
+            stream,
+        }
+    }
+
+    fn song_frame(&self) -> f64 {
+        self.frame as f64 + self.phase
+    }
+
+    fn next(&mut self, sinc: &Sinc, speed: f64) -> Next {
+        while self.missing > 0 {
+            let frame = match self.stream.next() {
+                Next::Frame(frame) => frame,
+                Next::NotReady => return Next::NotReady,
+                Next::End => {
+                    self.after_end += 1;
+                    [0.0; 2]
+                }
+            };
+            self.line.rotate_left(1);
+            self.line[Sinc::TAPS - 1] = frame;
+            self.missing -= 1;
+        }
+        if self.after_end >= Self::AHEAD {
+            return Next::End;
+        }
+        let frame = sinc.at(&self.line, Self::CENTRE as f64 + self.phase);
+        self.phase += speed;
+        self.missing = self.phase as usize;
+        self.phase -= self.missing as f64;
+        self.frame += self.missing as u64;
+        Next::Frame(frame)
+    }
 }
 
 /// Mixes the output inside the sound card callback.
@@ -53,11 +115,15 @@ pub(crate) struct Renderer {
     /// Previous song while it fades out.
     leaving: Option<Voice>,
     playing: bool,
+    start_at: Option<f64>,
+    speed: f64,
+    sinc: Sinc,
     ended: bool,
     volume: f32,
     volume_now: f32,
     session: u32,
     device_frame: u64,
+    rate: f64,
     fade_step: f32,
     underruns: u32,
 }
@@ -74,11 +140,15 @@ impl Renderer {
             current: None,
             leaving: None,
             playing: false,
+            start_at: None,
+            speed: 1.0,
+            sinc: Sinc::new(),
             ended: false,
             volume: 1.0,
             volume_now: 1.0,
             session: 0,
             device_frame: 0,
+            rate: 1.0,
             fade_step: 1.0,
             underruns: 0,
         };
@@ -94,24 +164,35 @@ impl Renderer {
     pub fn begin_session(&mut self, rate: u32) {
         self.session = self.session.wrapping_add(1);
         self.device_frame = 0;
+        self.rate = f64::from(rate);
         self.fade_step = 1.0 / (FADE_S * rate as f32);
     }
 
     /// Fills one block, the first frame of which is heard at `audible_s`.
     pub fn render(&mut self, out: &mut [Frame], audible_s: f64) {
         self.apply_commands();
-        let start = self.current.as_ref().map(|v| v.stream.song_frame());
-        for frame in out.iter_mut() {
+        let start = self.current.as_ref().map(Voice::song_frame);
+        // Frame of this block with which the song begins.
+        let mut first = 0;
+        for (i, frame) in out.iter_mut().enumerate() {
+            if let Some(at) = self.start_at
+                && audible_s + i as f64 / self.rate >= at
+            {
+                self.start_at = None;
+                self.playing = true;
+                first = i;
+            }
             *frame = self.next_frame();
         }
-        let now = self.current.as_ref().map(|v| v.stream.song_frame());
+        let now = self.current.as_ref().map(Voice::song_frame);
         // A full queue only means that nobody looks at the moment.
         let _ = self.reports.push(Report {
             session: self.session,
-            device_frame: self.device_frame,
-            audible_s,
+            device_frame: self.device_frame + first as u64,
+            audible_s: audible_s + first as f64 / self.rate,
             stream: self.current.as_ref().map(|v| v.stream.id),
-            song_frame: start.unwrap_or(0),
+            song_frame: start.unwrap_or(0.0),
+            speed: self.speed,
             running: self.playing && now != start,
             ended: self.ended,
             underruns: self.underruns,
@@ -128,6 +209,8 @@ impl Renderer {
     /// The next `frames` frames can be played without a gap.
     pub fn is_ready(&mut self, frames: usize) -> bool {
         self.apply_commands();
+        // A little more for a higher speed and for the frames looked ahead at.
+        let frames = frames + frames / 16 + Sinc::TAPS;
         let voices = [&self.current, &self.leaving];
         voices
             .into_iter()
@@ -138,17 +221,19 @@ impl Renderer {
     fn apply(&mut self, command: Command) {
         match command {
             Command::Switch(stream) => {
-                let old = std::mem::replace(
-                    &mut self.current,
-                    stream.map(|stream| Voice { stream, gain: 0.0 }),
-                );
+                let old = std::mem::replace(&mut self.current, stream.map(Voice::new));
                 if let Some(old) = old {
                     let previous = self.leaving.replace(old);
                     self.discard(previous);
                 }
                 self.ended = false;
             }
-            Command::Playing(playing) => self.playing = playing,
+            Command::Playing(playing) => {
+                self.playing = playing;
+                self.start_at = None;
+            }
+            Command::StartAt(at) => self.start_at = Some(at),
+            Command::Speed(speed) => self.speed = speed,
             Command::Volume(volume) => self.volume = volume,
         }
     }
@@ -163,12 +248,12 @@ impl Renderer {
         {
             voice.gain = if !self.playing {
                 (voice.gain - step).max(0.0)
-            } else if voice.stream.song_frame() == 0 {
+            } else if voice.frame == 0 {
                 1.0 // The first beat keeps its full attack.
             } else {
                 (voice.gain + step).min(1.0)
             };
-            match voice.stream.next() {
+            match voice.next(&self.sinc, self.speed) {
                 Next::Frame(frame) => add(&mut sum, frame, voice.gain),
                 Next::NotReady => {
                     self.underruns = self.underruns.saturating_add(1);
@@ -181,7 +266,7 @@ impl Renderer {
         if let Some(voice) = &mut self.leaving {
             voice.gain -= step;
             let frame = if voice.gain > 0.0 {
-                voice.stream.next()
+                voice.next(&self.sinc, self.speed)
             } else {
                 Next::End
             };
@@ -231,11 +316,12 @@ mod tests {
         renderer.begin_session(8000);
         for id in 0..100 {
             // More song changes than the way back can hold.
-            let stream = track.stream(id, errors.clone());
+            let stream = track.stream(id, 0.0, errors.clone());
             let commands = [
                 Command::Switch(Some(stream)),
                 Command::Playing(true),
                 Command::Volume(0.5),
+                Command::Speed(1.001),
             ];
             for command in commands {
                 assert!(link.commands.push(command).is_ok());

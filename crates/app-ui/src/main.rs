@@ -10,6 +10,7 @@ mod player;
 mod preview;
 mod session;
 mod stage;
+mod timecode;
 mod timeline;
 mod ui;
 

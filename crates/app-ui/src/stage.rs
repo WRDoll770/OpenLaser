@@ -12,6 +12,8 @@ use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
 use midi_sync::{Event, InputInfo, Message, MidiInputs};
 use show_control::{Rig, ShowControl, Trigger};
 
+use crate::timecode::{TimecodeInput, follow_timecode};
+
 /// Slot of the shape that is being drawn; the others belong to the show control.
 pub const DRAWING_SLOT: usize = LIVE_SLOTS - 1;
 /// How often the lasers hear from the player.
@@ -26,6 +28,7 @@ pub struct Stage {
     /// Why there is no sound at the moment.
     pub sound_problem: Option<String>,
     pub midi: MidiState,
+    pub timecode: TimecodeInput,
     /// Last problem that has not been shown yet.
     pub error: Option<String>,
     /// Song whose cues the lasers follow.
@@ -41,6 +44,7 @@ impl Stage {
             player: None,
             sound_problem: None,
             midi: MidiState::default(),
+            timecode: TimecodeInput::default(),
             error: None,
             song: None,
             titles: Default::default(),
@@ -79,6 +83,10 @@ impl Stage {
                 PlayerEvent::Loaded(_) | PlayerEvent::Preloaded(_) | PlayerEvent::Finished(_) => {}
             }
         }
+    }
+
+    pub fn song(&self) -> Option<SongId> {
+        self.song
     }
 
     fn show_cues(&mut self, project: &Project, song: SongId) {
@@ -202,6 +210,11 @@ pub fn handle_midi(control: &mut Control, event: Event) {
             control.release(Trigger::Note { channel, note });
         }
         Event::Message(Message::AllNotesOff { channel }) => control.release_notes(Some(channel)),
+        Event::Timecode { source, tick, at } => {
+            let epoch = control.rig.engine.epoch();
+            let now_s = at.saturating_duration_since(epoch).as_secs_f64();
+            control.rig.timecode.receive(source, tick, now_s);
+        }
         Event::Lost => control.release_notes(None),
         Event::Inputs(inputs) => control.rig.midi.inputs = inputs,
     }
@@ -262,6 +275,9 @@ fn run(control: &SharedControl, incoming: &Receiver<Input>) {
             Err(RecvTimeoutError::Timeout) => {}
             Ok(Input::Quit) | Err(RecvTimeoutError::Disconnected) => return,
         }
-        control.lock().rig.poll();
+        let mut control = control.lock();
+        control.rig.poll();
+        let now_s = control.rig.engine.epoch().elapsed().as_secs_f64();
+        follow_timecode(&mut control, now_s);
     }
 }

@@ -2223,6 +2223,7 @@ dependencies = [
 name = "midi-sync"
 version = "0.1.0"
 dependencies = [
+ "core-model",
  "midir",
  "thiserror 2.0.24",
 ]

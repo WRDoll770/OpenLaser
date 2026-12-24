@@ -8,4 +8,4 @@ mod timecode;
 
 pub use inputs::{Event, InputInfo, MidiInputs};
 pub use message::Message;
-pub use timecode::{Anchor, Follower, FrameRate, Tick, Timecode, TimecodeReader, TimecodeWriter};
+pub use timecode::{Anchor, Follower, Tick, TimecodeReader, TimecodeWriter};

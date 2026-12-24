@@ -2,131 +2,30 @@
 
 use std::collections::VecDeque;
 
-/// Frames per second of the timecode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum FrameRate {
-    Fps24,
-    #[default]
-    Fps25,
-    /// 29.97 per second. Some frame numbers are left out, so that the timecode
-    /// stays with the real time.
-    Fps30Drop,
-    Fps30,
+use core_model::{FrameRate, Timecode};
+
+/// One of the eight messages that spread a timecode over two frames.
+fn quarter_frame(timecode: Timecode, piece: u8) -> [u8; 2] {
+    let value = match piece & 7 {
+        0 => timecode.frames & 0x0f,
+        1 => timecode.frames >> 4,
+        2 => timecode.seconds & 0x0f,
+        3 => timecode.seconds >> 4,
+        4 => timecode.minutes & 0x0f,
+        5 => timecode.minutes >> 4,
+        6 => timecode.hours & 0x0f,
+        _ => timecode.hours >> 4 | (timecode.rate as u8) << 1,
+    };
+    [0xf1, (piece & 7) << 4 | value]
 }
 
-impl FrameRate {
-    /// In the order of their numbers in MIDI.
-    pub const ALL: [Self; 4] = [Self::Fps24, Self::Fps25, Self::Fps30Drop, Self::Fps30];
-
-    pub fn frames_per_second(self) -> f64 {
-        match self {
-            Self::Fps24 => 24.0,
-            Self::Fps25 => 25.0,
-            Self::Fps30Drop => 30_000.0 / 1001.0,
-            Self::Fps30 => 30.0,
-        }
-    }
-
-    /// Frame numbers per second.
-    fn count(self) -> u32 {
-        match self {
-            Self::Fps24 => 24,
-            Self::Fps25 => 25,
-            Self::Fps30Drop | Self::Fps30 => 30,
-        }
-    }
-
-    fn number(self) -> u8 {
-        self as u8
-    }
-
-    fn from_number(number: u8) -> Self {
-        Self::ALL[usize::from(number & 3)]
-    }
-}
-
-const DAY_H: u32 = 24;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Timecode {
-    pub hours: u8,
-    pub minutes: u8,
-    pub seconds: u8,
-    pub frames: u8,
-    pub rate: FrameRate,
-}
-
-impl Timecode {
-    /// Number of the frame since midnight.
-    pub fn frame(self) -> u32 {
-        let minutes = u32::from(self.hours) * 60 + u32::from(self.minutes);
-        let seconds = minutes * 60 + u32::from(self.seconds);
-        let frame = seconds * self.rate.count() + u32::from(self.frames);
-        match self.rate {
-            // Two numbers are left out every minute, except every tenth.
-            FrameRate::Fps30Drop => frame - 2 * (minutes - minutes / 10),
-            _ => frame,
-        }
-    }
-
-    pub fn from_frame(frame: u32, rate: FrameRate) -> Self {
-        let mut number = frame;
-        if rate == FrameRate::Fps30Drop {
-            const TEN_MINUTES: u32 = 17_982;
-            const MINUTE: u32 = 1_798;
-            let (tens, rest) = (frame / TEN_MINUTES, frame % TEN_MINUTES);
-            number += 18 * tens + 2 * (rest.saturating_sub(2) / MINUTE);
-        }
-        let count = rate.count();
-        let seconds = number / count;
-        Self {
-            hours: (seconds / 3600 % DAY_H) as u8,
-            minutes: (seconds / 60 % 60) as u8,
-            seconds: (seconds % 60) as u8,
-            frames: (number % count) as u8,
-            rate,
-        }
-    }
-
-    pub fn seconds(self) -> f64 {
-        f64::from(self.frame()) / self.rate.frames_per_second()
-    }
-
-    fn is_valid(self) -> bool {
-        let skipped = self.rate == FrameRate::Fps30Drop
-            && self.frames < 2
-            && self.seconds == 0
-            && !self.minutes.is_multiple_of(10);
-        self.hours < 24
-            && self.minutes < 60
-            && self.seconds < 60
-            && u32::from(self.frames) < self.rate.count()
-            && !skipped
-    }
-
-    /// One of the eight messages that spread a timecode over two frames.
-    pub fn quarter_frame(self, piece: u8) -> [u8; 2] {
-        let value = match piece & 7 {
-            0 => self.frames & 0x0f,
-            1 => self.frames >> 4,
-            2 => self.seconds & 0x0f,
-            3 => self.seconds >> 4,
-            4 => self.minutes & 0x0f,
-            5 => self.minutes >> 4,
-            6 => self.hours & 0x0f,
-            _ => self.hours >> 4 | self.rate.number() << 1,
-        };
-        [0xf1, (piece & 7) << 4 | value]
-    }
-
-    /// The message for a jump, or for the position while standing still.
-    pub fn full_frame(self) -> [u8; 10] {
-        let hours = self.rate.number() << 5 | self.hours;
-        let (minutes, seconds, frames) = (self.minutes, self.seconds, self.frames);
-        [
-            0xf0, 0x7f, 0x7f, 0x01, 0x01, hours, minutes, seconds, frames, 0xf7,
-        ]
-    }
+/// The message for a jump, or for the position while standing still.
+fn full_frame(timecode: Timecode) -> [u8; 10] {
+    let hours = (timecode.rate as u8) << 5 | timecode.hours;
+    let (minutes, seconds, frames) = (timecode.minutes, timecode.seconds, timecode.frames);
+    [
+        0xf0, 0x7f, 0x7f, 0x01, 0x01, hours, minutes, seconds, frames, 0xf7,
+    ]
 }
 
 /// What an incoming message says about the time.
@@ -325,7 +224,7 @@ impl TimecodeWriter {
             Some(next) if next <= quarters + 1 && quarters < next + 4 => next,
             _ => {
                 let at = Timecode::from_frame(quarters / 4, self.rate);
-                send(&at.full_frame());
+                send(&full_frame(at));
                 // Every timecode starts on an even frame.
                 quarters.div_ceil(8) * 8
             }
@@ -333,7 +232,7 @@ impl TimecodeWriter {
         for quarter in next..=quarters {
             // All eight pieces tell the time of the first one.
             let timecode = Timecode::from_frame(quarter / 8 * 2, self.rate);
-            send(&timecode.quarter_frame((quarter % 8) as u8));
+            send(&quarter_frame(timecode, (quarter % 8) as u8));
         }
         self.next = Some(next.max(quarters + 1));
     }
@@ -342,36 +241,13 @@ impl TimecodeWriter {
     pub fn locate(&mut self, position_s: f64, mut send: impl FnMut(&[u8])) {
         self.next = None;
         let frame = (position_s.max(0.0) * self.rate.frames_per_second() + 1e-6) as u32;
-        send(&Timecode::from_frame(frame, self.rate).full_frame());
+        send(&full_frame(Timecode::from_frame(frame, self.rate)));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn numbers_and_frames_match_for_a_whole_day() {
-        for rate in FrameRate::ALL {
-            let day = (86_400.0 * rate.frames_per_second()) as u32 - 100;
-            let mut before = None;
-            for frame in (0..day).step_by(7) {
-                let timecode = Timecode::from_frame(frame, rate);
-                assert!(timecode.is_valid(), "{timecode:?}");
-                assert_eq!(timecode.frame(), frame, "{timecode:?}");
-                assert_ne!(before.replace(timecode), Some(timecode));
-            }
-        }
-        // Drop frame stays with the clock on the wall.
-        let hour = Timecode {
-            hours: 1,
-            minutes: 0,
-            seconds: 0,
-            frames: 0,
-            rate: FrameRate::Fps30Drop,
-        };
-        assert!((hour.seconds() - 3600.0).abs() < 0.01);
-    }
 
     #[test]
     fn what_is_written_can_be_read() {
@@ -401,7 +277,7 @@ mod tests {
     fn lost_and_broken_messages_do_no_harm() {
         let mut reader = TimecodeReader::default();
         let timecode = Timecode::from_frame(2500, FrameRate::Fps25);
-        let mut read = |piece: u8| reader.read(&timecode.quarter_frame(piece));
+        let mut read = |piece: u8| reader.read(&quarter_frame(timecode, piece));
         for piece in [0, 1, 2, 4, 5, 6, 7] {
             assert_eq!(read(piece), None);
         }

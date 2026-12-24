@@ -62,6 +62,10 @@ impl<R: Rig> ShowControl<R> {
         }
     }
 
+    pub fn project(&self) -> &Arc<Project> {
+        &self.project
+    }
+
     pub fn set_project(&mut self, project: Arc<Project>) {
         self.project = project;
         self.release_where(

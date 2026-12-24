@@ -39,9 +39,10 @@ impl Track {
         })
     }
 
-    /// A fresh playback from the beginning of the track. Returns at once: while
-    /// the head plays, a new thread catches up with the rest of the file.
-    pub fn stream(&self, id: u32, errors: Sender<(u32, AudioError)>) -> Box<Stream> {
+    /// A fresh playback, `skip_s` after the beginning of the track but no further
+    /// than what is in memory. Returns at once: while the head plays, a new thread
+    /// catches up with the rest of the file.
+    pub fn stream(&self, id: u32, skip_s: f64, errors: Sender<(u32, AudioError)>) -> Box<Stream> {
         let (tx, rx) = RingBuffer::new((AHEAD_S * f64::from(self.rate)) as usize);
         let ended = Arc::new(AtomicBool::new(false));
         let feeder = Feeder {
@@ -69,7 +70,7 @@ impl Track {
             id,
             first_frame: (self.start_s * f64::from(self.rate)).round() as u64,
             head: self.head.clone(),
-            position: 0,
+            position: ((skip_s * f64::from(self.rate)).round() as usize).min(self.head.len()),
             rest: rx,
             ended,
         })

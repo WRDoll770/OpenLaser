@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::{
     AnalysisState, CueId, InterfaceConfig, InterfaceId, LaserCue, MidiBinding, ModelError, Shape,
-    ShapeId, Song, SongId, TempoMap,
+    ShapeId, Song, SongId, TempoMap, TimecodeSettings,
 };
 
 /// The complete editable state. Changed only through [`History::execute`].
@@ -15,6 +15,14 @@ pub struct Project {
     pub songs: BTreeMap<SongId, Song>,
     pub interfaces: BTreeMap<InterfaceId, InterfaceConfig>,
     pub midi_bindings: Vec<MidiBinding>,
+    pub timecode: TimecodeSettings,
+}
+
+/// The song that belongs to a timecode, and the one after it.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct AtTimecode<'a> {
+    pub song: Option<&'a Song>,
+    pub next: Option<&'a Song>,
 }
 
 /// Every edit, whether from the UI, MIDI learn or the MCP server.
@@ -45,6 +53,7 @@ pub enum Command {
         channel: u8,
         note: u8,
     },
+    PutTimecodeSettings(TimecodeSettings),
     /// All or nothing, and a single undo step.
     Batch(Vec<Command>),
 }
@@ -182,6 +191,9 @@ impl Project {
                     .ok_or(missing("MIDI binding"))?;
                 Command::PutMidiBinding(self.midi_bindings.remove(at))
             }
+            Command::PutTimecodeSettings(settings) => {
+                Command::PutTimecodeSettings(std::mem::replace(&mut self.timecode, settings))
+            }
             Command::Batch(commands) => {
                 let mut undo = Vec::with_capacity(commands.len());
                 for command in commands {
@@ -213,6 +225,7 @@ impl Project {
             .chain(songs)
             .chain(interfaces)
             .chain(bindings)
+            .chain([Command::PutTimecodeSettings(self.timecode)])
             .collect()
     }
 
@@ -231,6 +244,21 @@ impl Project {
         commands.extend(interfaces.map(|id| Command::RemoveInterface(*id)));
         commands.extend(new.into_commands());
         Command::Batch(commands)
+    }
+
+    /// If songs overlap, the one that began last counts.
+    pub fn at_timecode(&self, position_s: f64) -> AtTimecode<'_> {
+        let songs = self.songs.values();
+        let songs = songs.filter_map(|s| Some((s.timecode_start_s?, s)));
+        let (begun, later): (Vec<_>, Vec<_>) = songs.partition(|(start, _)| *start <= position_s);
+        let latest = begun.into_iter().max_by(|a, b| a.0.total_cmp(&b.0));
+        let next = later.into_iter().min_by(|a, b| a.0.total_cmp(&b.0));
+        AtTimecode {
+            song: latest
+                .filter(|(start, song)| position_s < start + song.duration_s)
+                .map(|(_, song)| song),
+            next: next.map(|(_, song)| song),
+        }
     }
 
     fn require_shape(&self, id: ShapeId) -> Result<(), ModelError> {
@@ -491,5 +519,34 @@ mod tests {
         assert_eq!(h.project(), &new);
         assert!(h.undo());
         assert_eq!(h.project(), &before);
+    }
+
+    #[test]
+    fn timecode_finds_its_song() {
+        let mut project = Project::default();
+        for (title, start) in [("A", 10.0), ("B", 15.0), ("C", 100.0)] {
+            let mut song = Song::new(title, "x.wav", 20.0);
+            song.timecode_start_s = Some(start);
+            project.songs.insert(song.id, song);
+        }
+        let unused = Song::new("D", "x.wav", 1000.0);
+        project.songs.insert(unused.id, unused);
+        for (position_s, song, next) in [
+            (0.0, None, Some("A")),
+            (10.0, Some("A"), Some("B")),
+            (15.0, Some("B"), Some("C")),
+            (35.0, None, Some("C")),
+            (100.0, Some("C"), None),
+            (500.0, None, None),
+        ] {
+            let found = project.at_timecode(position_s);
+            let title = |song: Option<&Song>| song.map(|s| s.title.clone());
+            let expected = (song.map(String::from), next.map(String::from));
+            assert_eq!(
+                (title(found.song), title(found.next)),
+                expected,
+                "{position_s}"
+            );
+        }
     }
 }

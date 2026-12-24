@@ -1,19 +1,26 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender, channel};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use midir::{Ignore, MidiInput, MidiInputConnection};
 
-use crate::Message;
+use crate::{Message, Tick, TimecodeReader};
 
 /// Name shown to other programs.
 const NAME: &str = "OpenLaser";
 const SCAN_EVERY: Duration = Duration::from_secs(1);
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Message(Message),
+    Timecode {
+        /// Tells apart several devices that send timecode.
+        source: u32,
+        tick: Tick,
+        at: Instant,
+    },
     /// The list of devices has changed.
     Inputs(Vec<InputInfo>),
     /// A device is gone, so notes still held on it will never be released.
@@ -107,13 +114,20 @@ impl<F: Fn(Event) + Clone + Send + 'static> Ports for SystemPorts<F> {
 
 fn new_client() -> Result<MidiInput, String> {
     let mut client = MidiInput::new(NAME).map_err(|e| e.to_string())?;
-    client.ignore(Ignore::All);
+    // Ignoring "time" would drop the timecode as well.
+    client.ignore(Ignore::ActiveSense);
     Ok(client)
 }
 
 fn callback(report: impl Fn(Event)) -> impl FnMut(u64, &[u8], &mut ()) {
+    static SOURCES: AtomicU32 = AtomicU32::new(0);
+    let source = SOURCES.fetch_add(1, Ordering::Relaxed);
+    let mut timecode = TimecodeReader::default();
     move |_, bytes, ()| {
-        if let Some(message) = Message::parse(bytes) {
+        if let Some(tick) = timecode.read(bytes) {
+            let at = Instant::now();
+            report(Event::Timecode { source, tick, at });
+        } else if let Some(message) = Message::parse(bytes) {
             report(Event::Message(message));
         }
     }

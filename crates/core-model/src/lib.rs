@@ -15,6 +15,7 @@ mod project;
 mod song;
 mod stroke;
 mod tempo;
+mod timecode;
 mod transport;
 
 pub use control::{MidiBinding, ShowAction};
@@ -27,10 +28,11 @@ pub use interface::{
     SafetyZone, ScannerProfile,
 };
 pub use mix::{Mix, MixPart, PartGain};
-pub use project::{Command, History, Project};
+pub use project::{AtTimecode, Command, History, Project};
 pub use song::{AnalysisState, Song, StemState};
 pub use stroke::StrokeSmoothing;
 pub use tempo::{BarPosition, MeterChange, TempoMap, WarpMarker};
+pub use timecode::{FrameRate, Timecode, TimecodeSettings};
 pub use transport::Transport;
 
 /// Why a value was rejected by the model.
