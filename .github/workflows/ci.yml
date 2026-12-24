@@ -61,7 +61,7 @@ jobs:
       - uses: actions/checkout@v5
       - run: rustup toolchain install stable --profile minimal --target ${{ matrix.target }} && rustup default stable
       - if: contains(matrix.target, 'linux')
-        run: sudo apt-get update && sudo apt-get install -y libasound2-dev
+        run: sudo apt-get update && sudo apt-get install -y libasound2-dev gcc-aarch64-linux-gnu
       - run: cargo check --workspace --all-targets --locked --target ${{ matrix.target }}
 
   # macOS minutes are expensive on private repositories, so real runs only on main.
