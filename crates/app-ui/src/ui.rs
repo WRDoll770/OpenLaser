@@ -103,7 +103,7 @@ impl App {
             });
         });
         if blackout {
-            self.session.engine.blackout();
+            self.session.control().rig.engine.blackout();
         }
         if typing {
             return;
@@ -129,7 +129,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal(|ui| {
-            let armed = self.session.engine.is_armed();
+            let armed = self.session.control().rig.engine.is_armed();
             let button = |text: &str, fill| {
                 Button::new(
                     RichText::new(text)
@@ -145,13 +145,13 @@ impl App {
                 .on_hover_text("Leertaste oder Esc")
                 .clicked()
             {
-                self.session.engine.blackout();
+                self.session.control().rig.engine.blackout();
             }
             if ui
                 .add_enabled(!armed, button("Scharf schalten", GREEN))
                 .clicked()
             {
-                self.session.engine.arm();
+                self.session.control().rig.engine.arm();
             }
             ui.separator();
             if armed {
@@ -349,13 +349,13 @@ impl App {
         let Some(config) = self.session.interface(id).cloned() else {
             return;
         };
-        let stats = self.session.engine.stats(id);
+        let stats = self.session.control().rig.engine.stats(id);
         let connected = stats.is_some_and(|s| s.connected);
         let notice = if stats.is_none() {
             Some("Treiber nicht gestartet")
         } else if !connected {
             Some("Keine Verbindung")
-        } else if !self.session.engine.is_armed() {
+        } else if !self.session.control().rig.engine.is_armed() {
             Some("Blackout")
         } else {
             None
@@ -365,8 +365,9 @@ impl App {
             let title = format!("{}  ({:+.0} ms)", config.name, config.sync_offset_ms);
             ui.label(RichText::new(title).strong());
             let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+            let mut control = self.session.control();
             let points = if connected {
-                self.session.engine.preview(id)
+                control.rig.engine.preview(id)
             } else {
                 &[]
             };
@@ -379,6 +380,7 @@ impl App {
                 selected,
                 notice,
             );
+            drop(control);
             if response.clicked() {
                 self.selected = Some(id);
             }
@@ -523,7 +525,8 @@ impl App {
     }
 
     fn status(&self, ui: &mut Ui, id: InterfaceId) {
-        let Some(stats) = self.session.engine.stats(id) else {
+        let stats = self.session.control().rig.engine.stats(id);
+        let Some(stats) = stats else {
             ui.colored_label(ui.visuals().error_fg_color, "Treiber nicht gestartet");
             return;
         };
@@ -657,7 +660,8 @@ pub(crate) mod tests {
         let ids: Vec<_> = session.project().interfaces.keys().copied().collect();
         ids.iter()
             .map(|id| {
-                let points = session.engine.preview(*id);
+                let mut control = session.control();
+                let points = control.rig.engine.preview(*id);
                 points.iter().any(|p| p.color.is_lit())
             })
             .collect()
@@ -680,16 +684,16 @@ pub(crate) mod tests {
         for key in [Key::Space, Key::Escape] {
             let mut h = harness();
             click(&mut h, "Scharf schalten");
-            assert!(h.state().session.engine.is_armed());
+            assert!(h.state().session.control().rig.engine.is_armed());
             h.key_press(key);
             h.run_steps(2);
-            assert!(!h.state().session.engine.is_armed());
+            assert!(!h.state().session.control().rig.engine.is_armed());
             // Even with the arming button focused.
             h.get_by_label("Scharf schalten").focus();
             h.run_steps(2);
             h.key_press(key);
             h.run_steps(2);
-            assert!(!h.state().session.engine.is_armed());
+            assert!(!h.state().session.control().rig.engine.is_armed());
         }
     }
 
@@ -716,7 +720,7 @@ pub(crate) mod tests {
         h.key_press(Key::Space);
         h.get_by_label("Name").type_text(" links");
         h.run_steps(2);
-        assert!(h.state().session.engine.is_armed());
+        assert!(h.state().session.control().rig.engine.is_armed());
         let names: Vec<_> = h.state().session.project().interfaces.values().collect();
         assert_eq!(names.len(), 1);
         let id = names[0].id;

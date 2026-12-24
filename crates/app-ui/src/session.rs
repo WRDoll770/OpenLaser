@@ -4,17 +4,18 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, MutexGuard};
 
-use audio_engine::{AudioError, AudioPlayer, PlayerEvent, probe};
+use audio_engine::{AudioError, probe};
 use core_model::{
     Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo, Param, Point,
-    Project, Shape, ShapeId, Song, SongId, Strobe, Targets, Transport, VectorPath, Waveform,
+    Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe, Targets, VectorPath, Waveform,
 };
-use laser_engine::{DriverRegistry, EngineError, LIVE_SLOTS, LaserEngine, Show};
+use laser_engine::{DriverRegistry, EngineError};
+use show_control::Trigger;
 use storage::{Autosave, StorageError, Store};
 
-/// Slot of the shape that is being drawn; the others are for the library.
-const DRAWING_SLOT: usize = LIVE_SLOTS - 1;
+use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
 
 /// Quick effects for all live shapes.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -61,22 +62,17 @@ fn lfo(wave: Waveform, period_beats: f32) -> Lfo {
 
 pub struct Session {
     history: History,
-    pub engine: LaserEngine,
+    // Dropped before the control that it works on.
+    show_thread: Option<ShowThread>,
+    control: SharedControl,
     pub drivers: DriverRegistry,
     /// Settings each running interface was last given.
     running: BTreeMap<InterfaceId, InterfaceConfig>,
     /// Interface being edited. Already active on the laser, but not yet an undo step.
     draft: Option<InterfaceConfig>,
-    live: [Option<ShapeId>; DRAWING_SLOT],
     /// Unfinished drawing that is already shown on the lasers.
     drawing: Option<Shape>,
     look: LiveLook,
-    /// `None` until [`Self::start_audio`].
-    pub player: Option<AudioPlayer>,
-    /// Why there is no sound at the moment.
-    pub sound_problem: Option<String>,
-    /// Song whose cues the lasers follow.
-    show: Option<SongId>,
     imports: (Sender<Imported>, Receiver<Imported>),
     importing: usize,
     /// Last problem, for display.
@@ -116,11 +112,11 @@ impl Session {
     fn with_project(project: Project) -> Self {
         let mut session = Self {
             history: History::new(project),
-            engine: LaserEngine::new(),
+            show_thread: None,
+            control: SharedControl::new(),
             drivers: DriverRegistry::with_builtin(),
             running: BTreeMap::new(),
             draft: None,
-            live: [None; DRAWING_SLOT],
             drawing: None,
             look: LiveLook {
                 bpm: 120.0,
@@ -128,24 +124,46 @@ impl Session {
                 pulse: false,
                 strobe: false,
             },
-            player: None,
-            sound_problem: None,
-            show: None,
             imports: channel(),
             importing: 0,
             error: None,
             autosave: None,
             save_failed: None,
         };
-        session.sync();
+        session.project_changed();
         session
     }
 
-    /// Opens the sound card. Without one everything else still works.
-    pub fn start_audio(&mut self) {
-        match AudioPlayer::new(self.engine.epoch()) {
-            Ok(player) => self.player = Some(player),
-            Err(error) => self.sound_problem = Some(error.to_string()),
+    /// Opens sound card and show thread. Tests leave both out and drive the
+    /// show through [`Self::poll`].
+    pub fn go_live(&mut self) {
+        self.control().rig.start_audio();
+        match ShowThread::start(self.control.clone()) {
+            Ok(thread) => self.show_thread = Some(thread),
+            Err(error) => self.error = Some(error.to_string()),
+        }
+    }
+
+    /// Player, lasers and what is happening on them. Held only for a moment: a
+    /// second call while the first result is still alive would wait forever.
+    pub fn control(&self) -> MutexGuard<'_, Control> {
+        self.control.lock()
+    }
+
+    #[cfg(test)]
+    pub fn shared_control(&self) -> SharedControl {
+        self.control.clone()
+    }
+
+    /// Does something in the show, like the MIDI notes do.
+    pub fn act(&mut self, action: &ShowAction) {
+        self.perform(Trigger::App, action);
+    }
+
+    fn perform(&mut self, trigger: Trigger, action: &ShowAction) {
+        let result = self.control().perform(trigger, action);
+        if let Err(error) = result {
+            self.error = Some(error.to_string());
         }
     }
 
@@ -174,29 +192,6 @@ impl Session {
         self.importing
     }
 
-    /// Makes a song the current one, waiting at its start.
-    pub fn load_song(&mut self, id: SongId) {
-        let Some(song) = self.history.project().songs.get(&id) else {
-            return;
-        };
-        let Some(player) = &mut self.player else {
-            return;
-        };
-        player.load(id, &song.audio_file);
-        // Stops the lasers' transport before they get the new cues.
-        self.poll_player();
-        self.show = Some(id);
-        self.update_show();
-    }
-
-    pub fn preload_song(&mut self, id: SongId) {
-        if let Some(song) = self.history.project().songs.get(&id)
-            && let Some(player) = &mut self.player
-        {
-            player.preload(id, &song.audio_file);
-        }
-    }
-
     /// Takes in whatever happened in the background. Call it in every frame.
     pub fn poll(&mut self) {
         while let Ok((file, result)) = self.imports.1.try_recv() {
@@ -209,45 +204,16 @@ impl Session {
                 }
             }
         }
-        self.poll_player();
-    }
-
-    fn poll_player(&mut self) {
-        let events = self.player.as_mut().map(AudioPlayer::poll);
-        for event in events.unwrap_or_default() {
-            match event {
-                PlayerEvent::Transport(transport) => self.follow(transport),
-                PlayerEvent::LoadFailed(id, error) | PlayerEvent::ReadFailed(id, error) => {
-                    self.error = Some(format!("{}: {error}", self.song_title(id)));
-                }
-                PlayerEvent::SoundCardLost(reason) => self.sound_problem = Some(reason),
-                PlayerEvent::SoundCardReady => self.sound_problem = None,
-                PlayerEvent::Loaded(_) | PlayerEvent::Preloaded(_) | PlayerEvent::Finished(_) => {}
-            }
+        let mut control = self.control.lock();
+        control.rig.poll();
+        if let Some(error) = control.rig.error.take() {
+            self.error = Some(error);
         }
-    }
-
-    fn follow(&mut self, transport: Transport) {
-        let result = self.engine.set_transport(transport);
-        self.report(result);
     }
 
     pub fn song_title(&self, id: SongId) -> &str {
         let song = self.project().songs.get(&id);
         song.map_or("Gelöschter Song", |s| &s.title)
-    }
-
-    /// Hands the cues of the current song to the lasers. A song that was deleted
-    /// meanwhile keeps playing with the cues it had.
-    fn update_show(&mut self) {
-        if let Some(id) = self.show
-            && self.project().songs.contains_key(&id)
-        {
-            let result = Show::for_song(self.project(), id)
-                .map_err(EngineError::from)
-                .and_then(|show| self.engine.set_show(show));
-            self.report(result);
-        }
     }
 
     /// Why changes are currently not being saved.
@@ -283,8 +249,7 @@ impl Session {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
-        self.update_show();
-        self.sync();
+        self.project_changed();
     }
 
     pub fn undo(&mut self) {
@@ -292,8 +257,7 @@ impl Session {
         if self.history.undo() {
             self.save();
         }
-        self.update_show();
-        self.sync();
+        self.project_changed();
     }
 
     pub fn redo(&mut self) {
@@ -301,8 +265,7 @@ impl Session {
         if self.history.redo() {
             self.save();
         }
-        self.update_show();
-        self.sync();
+        self.project_changed();
     }
 
     /// Current settings including an edit in progress.
@@ -348,22 +311,24 @@ impl Session {
     }
 
     pub fn is_live(&self, shape: ShapeId) -> bool {
-        self.live.contains(&Some(shape))
+        self.control().is_held(Trigger::Button(shape))
     }
 
     pub fn toggle_live(&mut self, shape: ShapeId) {
-        if let Some(slot) = self.live.iter().position(|s| *s == Some(shape)) {
-            self.live[slot] = None;
-            let result = self.engine.live_off(slot);
-            self.report(result);
-        } else if let Some(slot) = self.live.iter().position(Option::is_none) {
-            self.live[slot] = Some(shape);
-            self.show_live(slot);
+        if self.is_live(shape) {
+            self.control().release(Trigger::Button(shape));
         } else {
-            self.error = Some(format!(
-                "Mehr als {DRAWING_SLOT} Formen gleichzeitig gehen nicht."
-            ));
+            self.show_live(shape);
         }
+    }
+
+    fn show_live(&mut self, shape: ShapeId) {
+        let hold = ShowAction::HoldShape {
+            shape,
+            effects: self.look.effects(),
+            targets: Targets::All,
+        };
+        self.perform(Trigger::Button(shape), &hold);
     }
 
     pub fn look(&self) -> LiveLook {
@@ -372,7 +337,7 @@ impl Session {
 
     pub fn set_look(&mut self, look: LiveLook) {
         if look.bpm != self.look.bpm {
-            let result = self.engine.set_live_bpm(look.bpm);
+            let result = self.control().rig.engine.set_live_bpm(look.bpm);
             self.report(result);
         }
         let effects_changed = LiveLook {
@@ -381,8 +346,11 @@ impl Session {
         } != look;
         self.look = look;
         if effects_changed {
-            for slot in 0..DRAWING_SLOT {
-                self.show_live(slot);
+            let shapes: Vec<_> = self.project().shapes.keys().copied().collect();
+            for shape in shapes {
+                if self.is_live(shape) {
+                    self.show_live(shape);
+                }
             }
             if let Some(shape) = self.drawing.take() {
                 self.show_drawing(Some(shape));
@@ -393,13 +361,13 @@ impl Session {
     /// Shows an unfinished drawing on the lasers, or takes it off again.
     pub fn show_drawing(&mut self, shape: Option<Shape>) {
         let result = match &shape {
-            Some(shape) => self.engine.live_on(
+            Some(shape) => self.control().rig.engine.live_on(
                 DRAWING_SLOT,
                 shape.clone(),
                 self.look.effects(),
                 &Targets::All,
             ),
-            None if self.drawing.is_some() => self.engine.live_off(DRAWING_SLOT),
+            None if self.drawing.is_some() => self.control().rig.engine.live_off(DRAWING_SLOT),
             None => Ok(()),
         };
         self.drawing = shape;
@@ -415,15 +383,10 @@ impl Session {
             .expect("an unused number always exists")
     }
 
-    fn show_live(&mut self, slot: usize) {
-        let Some(shape) = self.live[slot].and_then(|id| self.project().shapes.get(&id)) else {
-            return;
-        };
-        let shape = shape.clone();
-        let result = self
-            .engine
-            .live_on(slot, shape, self.look.effects(), &Targets::All);
-        self.report(result);
+    fn project_changed(&mut self) {
+        let project = Arc::new(self.project().clone());
+        self.control().set_project(project);
+        self.sync();
     }
 
     /// Brings the engine in line with the project.
@@ -440,30 +403,28 @@ impl Session {
             .collect();
         for id in outdated {
             self.running.remove(&id);
-            let result = self.engine.remove_interface(id);
+            let result = self.control().rig.engine.remove_interface(id);
             self.report(result);
         }
         for (id, config) in wanted {
             let result = match self.running.get(&id) {
                 Some(now) if *now == config => continue,
-                Some(_) => self.engine.update_interface(config.clone()),
+                Some(_) => self.control().rig.engine.update_interface(config.clone()),
                 None => self
                     .drivers
                     .open(&config.driver)
                     .map_err(EngineError::from)
-                    .and_then(|device| self.engine.add_interface(config.clone(), device)),
+                    .and_then(|device| {
+                        self.control()
+                            .rig
+                            .engine
+                            .add_interface(config.clone(), device)
+                    }),
             };
             if result.is_ok() {
                 self.running.insert(id, config);
             }
             self.report(result);
-        }
-        for slot in 0..DRAWING_SLOT {
-            if self.live[slot].is_some_and(|id| !self.project().shapes.contains_key(&id)) {
-                self.live[slot] = None;
-                let result = self.engine.live_off(slot);
-                self.report(result);
-            }
         }
     }
 
@@ -580,12 +541,12 @@ mod tests {
         let mut s = Session::unsaved("test");
         let id = s.add_interface();
         assert_eq!(s.project().interfaces[&id].name, "Laser 2");
-        assert!(s.engine.stats(id).is_some());
+        assert!(s.control().rig.engine.stats(id).is_some());
         s.execute(Command::RemoveInterface(id));
-        assert!(s.engine.stats(id).is_none());
+        assert!(s.control().rig.engine.stats(id).is_none());
         s.undo();
-        assert!(s.engine.stats(id).is_some());
-        assert!(!s.engine.is_armed(), "nothing arms by itself");
+        assert!(s.control().rig.engine.stats(id).is_some());
+        assert!(!s.control().rig.engine.is_armed(), "nothing arms by itself");
     }
 
     #[test]
@@ -596,8 +557,8 @@ mod tests {
         let id = broken.id;
         s.execute(Command::PutInterface(broken));
         assert!(s.error.is_some());
-        assert!(s.engine.stats(id).is_none());
-        assert!(s.engine.stats(only_running(&s)).is_some());
+        assert!(s.control().rig.engine.stats(id).is_none());
+        assert!(s.control().rig.engine.stats(only_running(&s)).is_some());
     }
 
     #[test]
@@ -616,8 +577,11 @@ mod tests {
 
         let mut s = Session::open(&library);
         assert_eq!(s.project(), &expected);
-        assert!(s.engine.stats(second).is_some(), "interfaces start again");
-        assert!(!s.engine.is_armed(), "but dark");
+        assert!(
+            s.control().rig.engine.stats(second).is_some(),
+            "interfaces start again"
+        );
+        assert!(!s.control().rig.engine.is_armed(), "but dark");
         s.undo(); // Nothing to undo after a restart.
         s.execute(Command::RemoveInterface(second));
         drop(s);
