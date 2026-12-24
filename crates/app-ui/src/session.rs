@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, MutexGuard};
 
-use audio_engine::{AudioError, DeckState, MixInput, probe, render_mix};
+use audio_engine::{AudioError, DeckState, MixInput, PlayerStatus, StemFiles, probe, render_mix};
 use core_model::{
     AnalysisState, Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo,
     Mix, ModelError, Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe,
@@ -22,6 +22,7 @@ use storage::{
 
 use crate::analysis::{Analyzer, Job, Loudness};
 use crate::assistant::Assistant;
+use crate::separation::{Separation, StemFolder};
 use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
 
 /// Quick effects for all live shapes.
@@ -126,6 +127,7 @@ pub struct Session {
     exporting: usize,
     mix: Option<MixJob>,
     backup: Option<Receiver<Result<Backup, PackageError>>>,
+    pub separation: Separation,
     analyzer: Analyzer,
     analyzing: BTreeSet<SongId>,
     /// Songs read since the program was started.
@@ -198,6 +200,10 @@ impl Session {
                 if is_new {
                     session.save();
                 }
+                session.keep_stems_beside(library);
+                if let Some(folder) = session.stem_folder() {
+                    folder.clean(session.project().songs.values());
+                }
                 session.remove_old_mixes();
                 // Whatever was not finished last time.
                 let songs: Vec<_> = session.project().songs.keys().copied().collect();
@@ -242,6 +248,7 @@ impl Session {
             exporting: 0,
             mix: None,
             backup: None,
+            separation: Separation::default(),
             analyzer: Analyzer::new(),
             analyzing: BTreeSet::new(),
             loudness: BTreeMap::new(),
@@ -395,6 +402,47 @@ impl Session {
         }
     }
 
+    pub(crate) fn keep_stems_beside(&mut self, library: &Path) {
+        self.control().rig.stems = StemFolder::beside(library);
+    }
+
+    fn stem_folder(&self) -> Option<StemFolder> {
+        self.control().rig.stems.clone()
+    }
+
+    /// Only if the song has been separated.
+    pub fn stems_of(&self, song: &Song) -> Option<StemFiles> {
+        self.stem_folder()?.files(song)
+    }
+
+    /// Splits a song into its stems, in the background.
+    pub fn separate(&mut self, id: SongId) {
+        if self.stem_folder().is_none() {
+            self.error = Some("Ohne Library lassen sich keine Stems speichern.".into());
+        } else if let Some(song) = self.project().songs.get(&id).cloned()
+            && self.stems_of(&song).is_none()
+        {
+            self.separation.add(&song);
+        }
+    }
+
+    fn poll_separation(&mut self) {
+        let folder = self.stem_folder();
+        let Some((id, error)) = self.separation.poll(folder.as_ref()) else {
+            return;
+        };
+        if error.is_some() {
+            self.error = error;
+            return;
+        }
+        // Music that is playing goes on, the window then says what to do.
+        let status = self.control().rig.player.as_ref().map(|p| p.status());
+        let waits = |s: &PlayerStatus| s.song == Some(id) && s.state != DeckState::Playing;
+        if status.as_ref().is_some_and(waits) {
+            self.act(&ShowAction::Load { song: id });
+        }
+    }
+
     /// Number of songs still being exported.
     pub fn exporting(&self) -> usize {
         self.exporting
@@ -542,6 +590,7 @@ impl Session {
         }
         self.poll_mix();
         self.poll_backup();
+        self.poll_separation();
         self.poll_analysis();
         self.poll_assistant();
         let mut control = self.control.lock();

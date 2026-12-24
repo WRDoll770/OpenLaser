@@ -46,7 +46,7 @@ impl App {
             .collect();
         songs.sort();
         let status = self.player_status();
-        let (mut remove, mut export, mut edit) = (None, None, None);
+        let (mut remove, mut export, mut edit, mut separate) = (None, None, None, None);
         for (title, id, is_mix) in songs {
             let preload = match status.preload {
                 PreloadState::Loading(song) if song == id => "Lädt",
@@ -72,7 +72,7 @@ impl App {
                 let response = ui
                     .add_sized(ui.available_size(), song)
                     .on_hover_text(format!(
-                        "{title}\nKlick: laden. Rechtsklick: exportieren oder entfernen."
+                        "{title}\nKlick: laden. Rechtsklick: Stems, Export, Entfernen."
                     ));
                 if response.clicked() {
                     self.session.act(&ShowAction::Load { song: id });
@@ -85,6 +85,9 @@ impl App {
                     if is_mix && ui.button("Mix bearbeiten").clicked() {
                         edit = Some(id);
                     }
+                    if ui.button("In Stems trennen").clicked() {
+                        separate = Some(id);
+                    }
                     if ui.button("Aus der Library entfernen").clicked() {
                         remove = Some(id);
                     }
@@ -93,6 +96,9 @@ impl App {
         }
         if let Some(id) = remove {
             self.session.execute(Command::RemoveSong(id));
+        }
+        if let Some(id) = separate {
+            self.separate(id);
         }
         if let Some(id) = edit {
             self.edit_mix(id);
@@ -114,6 +120,11 @@ impl App {
             0 => {}
             1 => drop(ui.weak("1 Song wird analysiert")),
             n => drop(ui.weak(format!("{n} Songs werden analysiert"))),
+        }
+        match self.session.separation.left() {
+            0 => {}
+            1 => drop(ui.weak("1 Song wird in Stems getrennt")),
+            n => drop(ui.weak(format!("{n} Songs werden in Stems getrennt"))),
         }
         if self.session.mix_progress().is_some() {
             ui.weak("Mix wird gerechnet");
@@ -221,7 +232,7 @@ pub(crate) mod tests {
     use crate::ui::tests::{click, harness, lit};
 
     /// Steps the window until something has happened in the background.
-    fn wait(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
+    pub(crate) fn wait(h: &mut Harness<'_, App>, done: impl Fn(&App) -> bool) {
         let start = Instant::now();
         while !done(h.state()) {
             assert!(start.elapsed() < Duration::from_secs(20), "nothing came");
