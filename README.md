@@ -10,6 +10,14 @@ Mit installiertem [Rust](https://rustup.rs) startet das Programm so:
 cargo run --release -p app-ui
 ```
 
+### Mac-App
+
+Nach jeder Änderung am Programm entsteht automatisch eine fertige App für Apple Silicon und Intel: [OpenLaser-Mac.zip](https://github.com/WRDoll770/OpenLaser/releases/download/mac/OpenLaser-Mac.zip). Sie ist nicht bei Apple beglaubigt. Beim ersten Öffnen deshalb die Warnung schließen und unter **Systemeinstellungen > Datenschutz & Sicherheit** auf **Dennoch öffnen** klicken.
+
+Selbst bauen: `scripts/build-mac-app.sh` legt `target/mac/OpenLaser.app` an.
+
+### Linux
+
 Unter Linux mit X11 wird zusätzlich `libxkbcommon-x11` gebraucht (Ubuntu: `libxkbcommon-x11-0`), zum Bauen die ALSA-Header (Ubuntu: `libasound2-dev`).
 
 Die Library `library.sqlite` liegt hier:
