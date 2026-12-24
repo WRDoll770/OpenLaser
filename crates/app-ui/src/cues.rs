@@ -427,7 +427,8 @@ mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
 
     use super::*;
-    use crate::timeline::tests::{song, with_song};
+    use crate::session::Session;
+    use crate::timeline::tests::{song, wait, with_song};
     use crate::ui::tests::click;
 
     fn cues(h: &Harness<'_, App>) -> Vec<(f64, f64)> {
@@ -502,6 +503,32 @@ mod tests {
         h.run_steps(2);
         assert_eq!(cues(&h).len(), 1);
         assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn exported_song_comes_back_with_its_cues() {
+        let (mut h, _dir) = with_song();
+        let dir = tempfile::tempdir().unwrap();
+        let shape = *h.state().session.project().shapes.keys().next().unwrap();
+        h.state_mut().add_cue_at_playhead(shape);
+        let before = song(h.state()).clone();
+        let session = &mut h.state_mut().session;
+        session.export(before.id, dir.path().join("Klicks"));
+        wait(&mut h, |app| app.session.exporting() == 0);
+        assert_eq!(h.state().session.error, None);
+
+        let library = dir.path().join("neu/library.sqlite");
+        h.state_mut().session = Session::open(&library);
+        let session = &mut h.state_mut().session;
+        session.import(vec![dir.path().join("Klicks.olsong")]);
+        wait(&mut h, |app| app.session.importing() == 0);
+        assert_eq!(h.state().session.error, None);
+        let after = song(h.state());
+        assert_eq!(after.tempo_map, before.tempo_map);
+        assert_eq!(after.cues, before.cues);
+        assert!(after.audio_file.starts_with(dir.path().join("neu/Songs")));
+        wait(&mut h, |app| app.session.analyses_left() == 0);
+        assert_eq!(song(h.state()).cues, before.cues);
     }
 
     #[test]

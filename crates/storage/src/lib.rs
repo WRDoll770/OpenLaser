@@ -5,6 +5,7 @@
 //! either the old or the new state, never a mixture.
 
 mod autosave;
+mod package;
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -14,6 +15,7 @@ use core_model::{Command, History, ModelError, Project};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 pub use autosave::Autosave;
+pub use package::{PACKAGE_EXTENSION, PackageError, SongPackage, file_name};
 
 /// Marks the file as ours ("OLSR").
 const APPLICATION_ID: i32 = 0x4F4C_5352;

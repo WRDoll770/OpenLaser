@@ -4,9 +4,21 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
+use storage::PACKAGE_EXTENSION;
+
 const TITLE: &str = "Songs importieren";
-const EXTENSIONS: [&str; 9] = [
-    "wav", "flac", "mp3", "m4a", "mp4", "aac", "ogg", "aif", "aiff",
+const EXPORT_TITLE: &str = "Song exportieren";
+const EXTENSIONS: [&str; 10] = [
+    "wav",
+    "flac",
+    "mp3",
+    "m4a",
+    "mp4",
+    "aac",
+    "ogg",
+    "aif",
+    "aiff",
+    PACKAGE_EXTENSION,
 ];
 
 #[derive(Default)]
@@ -24,6 +36,13 @@ impl FileDialog {
         let (tx, rx) = channel();
         self.answer = Some(rx);
         ask(tx);
+    }
+
+    /// Asks where to put an exported song. Also only on the main thread.
+    pub fn save(&mut self, name: &str) {
+        let (tx, rx) = channel();
+        self.answer = Some(rx);
+        ask_where(name, tx);
     }
 
     /// The chosen files, once.
@@ -55,6 +74,19 @@ fn ask(answer: Sender<Vec<PathBuf>>) {
     });
 }
 
+#[cfg(not(target_os = "macos"))]
+fn ask_where(name: &str, answer: Sender<Vec<PathBuf>>) {
+    let dialog = rfd::AsyncFileDialog::new()
+        .set_title(EXPORT_TITLE)
+        .add_filter("OpenLaser-Song", &[PACKAGE_EXTENSION])
+        .set_file_name(name)
+        .save_file();
+    std::thread::spawn(move || {
+        let file = pollster::block_on(dialog);
+        let _ = answer.send(file.iter().map(|f| f.path().to_owned()).collect());
+    });
+}
+
 /// `rfd` would attach the dialog to the window here, which then takes no clicks.
 /// This one is a window of its own.
 #[cfg(target_os = "macos")]
@@ -82,6 +114,27 @@ fn ask(answer: Sender<Vec<PathBuf>>) {
             files.extend(paths.map(|path| PathBuf::from(path.to_string())));
         }
         let _ = answer.send(files);
+    });
+    panel.beginWithCompletionHandler(&done);
+}
+
+#[cfg(target_os = "macos")]
+fn ask_where(name: &str, answer: Sender<Vec<PathBuf>>) {
+    use objc2::MainThreadMarker;
+    use objc2_app_kit::{NSModalResponseOK, NSSavePanel};
+    use objc2_foundation::NSString;
+
+    let Some(main) = MainThreadMarker::new() else {
+        return;
+    };
+    let panel = NSSavePanel::savePanel(main);
+    panel.setMessage(Some(&NSString::from_str(EXPORT_TITLE)));
+    panel.setNameFieldStringValue(&NSString::from_str(name));
+    let chosen = panel.clone();
+    let done = block2::RcBlock::new(move |response| {
+        let file = chosen.URL().filter(|_| response == NSModalResponseOK);
+        let path = file.and_then(|url| url.path());
+        let _ = answer.send(path.iter().map(|p| PathBuf::from(p.to_string())).collect());
     });
     panel.beginWithCompletionHandler(&done);
 }

@@ -21,7 +21,7 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 - [x] MIDI-Noten als Eingang
 - [x] Tempo-Map aus dem ganzen Song, Beatgrid von Hand korrigieren
 - [x] Timeline für Laser-Cues
-- [ ] Song-Export und -Import
+- [x] Song-Export und -Import
 
 **Fertig, wenn** eine Show aus mehreren Songs allein über MIDI-Noten durchläuft und die Laser dazu passen.
 
