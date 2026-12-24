@@ -20,10 +20,12 @@ fn main() -> Result<(), Box<dyn Error>> {
         println!("download: {:?}", start.elapsed());
     }
     let samples: Vec<f32> = std::fs::read(song)?
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
-    let song: Vec<Frame> = samples.chunks_exact(2).map(|f| [f[0], f[1]]).collect();
+    let song: &[Frame] = samples.as_chunks().0;
 
     let start = Instant::now();
     let threads = std::thread::available_parallelism()?.get();
@@ -31,7 +33,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     println!("load: {:?}", start.elapsed());
     let start = Instant::now();
     let mut all = Stems::default();
-    separator.run(&song, |mut stretch| {
+    separator.run(song, |mut stretch| {
         all.drums.append(&mut stretch.drums);
         all.bass.append(&mut stretch.bass);
         all.vocals.append(&mut stretch.vocals);

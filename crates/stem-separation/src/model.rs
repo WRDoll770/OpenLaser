@@ -47,8 +47,10 @@ fn assemble(mut recipe: &[u8], weights: &[u8]) -> Option<Vec<u8>> {
         let (rows, columns) = (number(&mut recipe)?, number(&mut recipe)?);
         let gap = weights.get(at..)?.get(..rows * columns * 2)?;
         let halves: Vec<f16> = gap
-            .chunks_exact(2)
-            .map(|b| f16::from_le_bytes([b[0], b[1]]))
+            .as_chunks()
+            .0
+            .iter()
+            .map(|b| f16::from_le_bytes(*b))
             .collect();
         let mut values = vec![0.0; halves.len()];
         halves.convert_to_f32_slice(&mut values);

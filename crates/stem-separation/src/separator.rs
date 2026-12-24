@@ -48,8 +48,11 @@ impl Separator {
             }
             let spectrum = self.spectrum.of(wave);
             let mut output = self.network.run(wave.to_vec(), spectrum)?;
-            let sources = output.wave.chunks_exact_mut(2 * SEGMENT);
-            for (wave, planes) in sources.zip(output.spectrum.chunks(PLANES * BINS * STEPS)) {
+            let sources = output.wave.as_chunks_mut::<{ 2 * SEGMENT }>().0;
+            for (wave, planes) in sources
+                .iter_mut()
+                .zip(output.spectrum.chunks(PLANES * BINS * STEPS))
+            {
                 self.spectrum.add_to(wave, planes);
                 wave.iter_mut().for_each(|sample| *sample *= deviation);
             }

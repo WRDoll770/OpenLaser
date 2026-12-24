@@ -38,8 +38,9 @@ impl Spectrum {
         let mut output = self.forward.make_output_vec();
         let mut scratch = self.forward.make_scratch_vec();
         let scale = 1.0 / (WINDOW as f32).sqrt();
-        let sides = wave.chunks_exact(SEGMENT);
-        for (side, planes) in sides.zip(planes.chunks_exact_mut(2 * BINS * STEPS)) {
+        let sides = wave.as_chunks::<SEGMENT>().0.iter();
+        let planes_of = planes.as_chunks_mut::<{ 2 * BINS * STEPS }>().0;
+        for (side, planes) in sides.zip(planes_of) {
             let (real, imaginary) = planes.split_at_mut(BINS * STEPS);
             for step in 0..STEPS {
                 for (i, (sample, window)) in input.iter_mut().zip(&self.window).enumerate() {
@@ -63,8 +64,8 @@ impl Spectrum {
         let mut output = self.backward.make_output_vec();
         let mut scratch = self.backward.make_scratch_vec();
         let scale = 1.0 / ((WINDOW as f32).sqrt() * OVERLAP);
-        let sides = wave.chunks_exact_mut(SEGMENT);
-        for (side, planes) in sides.zip(planes.chunks_exact(2 * BINS * STEPS)) {
+        let sides = wave.as_chunks_mut::<SEGMENT>().0.iter_mut();
+        for (side, planes) in sides.zip(planes.as_chunks::<{ 2 * BINS * STEPS }>().0) {
             let (real, imaginary) = planes.split_at(BINS * STEPS);
             for step in 0..STEPS {
                 for (bin, value) in input[..BINS].iter_mut().enumerate() {
