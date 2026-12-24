@@ -191,6 +191,9 @@ impl MidiInputs {
             report: report.clone(),
             thru: thru.clone(),
         };
+        // Windows has no inputs of our own.
+        #[cfg(not(unix))]
+        let _ = name;
         #[cfg(unix)]
         let own_input = open_virtual(report.clone(), thru, name);
         let (quit, end) = channel();
