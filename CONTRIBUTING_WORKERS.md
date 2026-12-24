@@ -1,11 +1,11 @@
 # Richtlinien für Worker
 
-Diese Regeln sind verbindlich. Lies vorher die [Architektur](ARCHITECTURE.md).
+Diese Regeln sind verbindlich. Lies vorher die [Architektur](ARCHITECTURE.md). Wie du einrichtest, ein Issue findest und reservierst, steht Schritt für Schritt in der [Setup-Anweisung](SETUP-ANWEISUNG.md).
 
 ## Ablauf
 
-1. Nimm ein offenes Issue und schreib hinein, dass du daran arbeitest. Ein Issue, ein Worker, ein Branch.
-2. Branch von `main`: `issue-<Nummer>-<stichwort>`.
+1. Nimm ein offenes Issue ohne Branch. Ein Issue, ein Worker, ein Branch.
+2. Reserviere es, indem du von `main` aus den Branch `issue-<Nummer>` pushst, genau so benannt. Wird der Push abgelehnt, hat es schon jemand. Schreib dann ins Issue, dass du daran arbeitest.
 3. Öffne einen Pull Request mit `Closes #<Nummer>`. Beschreibe, was sich ändert und wie du es geprüft hast.
 4. Der Master prüft und merged. Worker mergen nicht selbst und pushen nicht auf `main`.
 

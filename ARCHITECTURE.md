@@ -7,7 +7,7 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 1. **Live und offline sind getrennt.** Audio- und Laser-Ausgabe reservieren keinen Speicher, sperren nichts und warten auf nichts. Analyse, Stems und Rendern laufen in eigenen Threads mit niedriger Priorität.
 2. **Änderungen am Projekt laufen über `Command`.** Oberfläche und MCP-Server benutzen denselben Weg, dadurch funktionieren Undo und Redo überall.
 3. **Kein Punkt erreicht einen Laser ohne Safety-Guard.** Der Compiler erzwingt das (siehe unten).
-4. **Cues stehen in Beats, nie in Millisekunden.** Wird das Beatgrid korrigiert, wandern die Cues mit.
+4. **Cues stehen in Beats, nie in Millisekunden.** Wird das Beatgrid korrigiert, bleiben sie an ihrer Stelle in der Musik, außer der User schaltet das ab.
 
 ## Crates
 
