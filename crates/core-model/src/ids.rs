@@ -16,4 +16,4 @@ macro_rules! id {
     )*};
 }
 
-id!(ShapeId, SongId, CueId, InterfaceId);
+id!(ShapeId, SongId, CueId, InterfaceId, LaserId);

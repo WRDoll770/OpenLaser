@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AnalysisState, CueId, InterfaceConfig, InterfaceId, LaserCue, MidiBinding, MidiSettings,
-    ModelError, Shape, ShapeId, Song, SongId, TempoMap,
+    AnalysisState, CueId, InterfaceConfig, InterfaceId, LaserCue, LaserId, MidiBinding,
+    MidiSettings, ModelError, PlacedLaser, Shape, ShapeId, Song, SongId, TempoMap,
 };
 
 /// The complete editable state. Changed only through [`History::execute`].
@@ -14,6 +14,8 @@ pub struct Project {
     pub shapes: BTreeMap<ShapeId, Shape>,
     pub songs: BTreeMap<SongId, Song>,
     pub interfaces: BTreeMap<InterfaceId, InterfaceConfig>,
+    /// The lasers at the venue and what they hang on.
+    pub lasers: BTreeMap<LaserId, PlacedLaser>,
     pub midi_bindings: Vec<MidiBinding>,
     pub midi: MidiSettings,
     /// AI assistants on this computer may look at everything and edit it.
@@ -50,6 +52,8 @@ pub enum Command {
     },
     PutInterface(InterfaceConfig),
     RemoveInterface(InterfaceId),
+    PutLaser(PlacedLaser),
+    RemoveLaser(LaserId),
     PutMidiBinding(MidiBinding),
     RemoveMidiBinding {
         channel: u8,
@@ -162,6 +166,17 @@ impl Project {
                     .remove(&id)
                     .ok_or(missing("laser interface"))?,
             ),
+            Command::PutLaser(laser) => {
+                laser.validate()?;
+                let id = laser.id;
+                match self.lasers.insert(id, laser) {
+                    Some(old) => Command::PutLaser(old),
+                    None => Command::RemoveLaser(id),
+                }
+            }
+            Command::RemoveLaser(id) => {
+                Command::PutLaser(self.lasers.remove(&id).ok_or(missing("laser"))?)
+            }
             Command::PutMidiBinding(binding) => {
                 binding.validate()?;
                 match &binding.action {
@@ -227,10 +242,12 @@ impl Project {
         let songs = self.songs.into_values();
         let songs = songs.map(|s| Command::PutSong(Box::new(s)));
         let interfaces = self.interfaces.into_values().map(Command::PutInterface);
+        let lasers = self.lasers.into_values().map(Command::PutLaser);
         let bindings = self.midi_bindings.into_iter().map(Command::PutMidiBinding);
         shapes
             .chain(songs)
             .chain(interfaces)
+            .chain(lasers)
             .chain(bindings)
             .chain([Command::PutMidiSettings(self.midi)])
             .collect()
@@ -249,6 +266,7 @@ impl Project {
         commands.extend(self.shapes.keys().map(|id| Command::RemoveShape(*id)));
         let interfaces = self.interfaces.keys();
         commands.extend(interfaces.map(|id| Command::RemoveInterface(*id)));
+        commands.extend(self.lasers.keys().map(|id| Command::RemoveLaser(*id)));
         commands.extend(new.into_commands());
         Command::Batch(commands)
     }
@@ -392,6 +410,10 @@ mod tests {
             action: ShowAction::Load { song },
         }))
         .unwrap();
+        let laser = PlacedLaser::new("Links oben", None);
+        let laser_id = laser.id;
+        h.execute(Command::PutLaser(laser)).unwrap();
+        h.execute(Command::RemoveLaser(laser_id)).unwrap();
         h.execute(Command::Batch(vec![
             Command::RemoveCue { song, cue },
             Command::RemoveShape(shape),
@@ -402,7 +424,7 @@ mod tests {
         while h.undo() {
             steps += 1;
         }
-        assert_eq!(steps, 6);
+        assert_eq!(steps, 8);
         assert_eq!(h.project(), &Project::default());
         while h.redo() {}
         assert_eq!(h.project(), &end);
@@ -483,6 +505,26 @@ mod tests {
     }
 
     #[test]
+    fn impossible_lasers_are_turned_down() {
+        let good = PlacedLaser::new("Mitte", None);
+        assert_eq!(good.validate(), Ok(()));
+        type Edit = fn(&mut PlacedLaser);
+        let edits: [Edit; 6] = [
+            |l| l.power_w = 0.0,
+            |l| l.power_w = f32::NAN,
+            |l| l.position.z = f32::INFINITY,
+            |l| l.tilt = 91.0,
+            |l| l.spread = 180.0,
+            |l| l.pan = f32::NAN,
+        ];
+        for edit in edits {
+            let mut laser = good.clone();
+            edit(&mut laser);
+            assert!(laser.validate().is_err(), "{laser:?}");
+        }
+    }
+
+    #[test]
     fn project_survives_json() {
         let (h, ..) = sample();
         let json = serde_json::to_string(h.project()).unwrap();
@@ -520,6 +562,8 @@ mod tests {
     fn whole_project_is_replaced_in_one_undo_step() {
         let (mut h, ..) = sample();
         let (other, ..) = sample();
+        h.execute(Command::PutLaser(PlacedLaser::new("Alt", None)))
+            .unwrap();
         let before = h.project().clone();
         let new = other.project().clone();
         h.execute(before.replaced_by(new.clone())).unwrap();

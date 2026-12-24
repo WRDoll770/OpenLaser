@@ -35,9 +35,19 @@ const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE settings      (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
 ",
+    "
+    CREATE TABLE lasers        (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
+",
 ];
 
-const TABLES: [&str; 5] = ["songs", "shapes", "interfaces", "midi_bindings", "settings"];
+const TABLES: [&str; 6] = [
+    "songs",
+    "shapes",
+    "interfaces",
+    "lasers",
+    "midi_bindings",
+    "settings",
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StorageError {
@@ -181,13 +191,21 @@ fn read_rows(tx: &Transaction<'_>) -> Result<Rows, StorageError> {
 fn parse(rows: &Rows) -> Result<Project, StorageError> {
     let mut commands = Vec::with_capacity(rows.len());
     // Shapes first, because songs refer to them; MIDI notes last.
-    for wanted in ["shapes", "songs", "interfaces", "midi_bindings", "settings"] {
+    for wanted in [
+        "shapes",
+        "songs",
+        "interfaces",
+        "lasers",
+        "midi_bindings",
+        "settings",
+    ] {
         for ((table, id), (_, data)) in rows {
             if *table == wanted {
                 commands.push(match wanted {
                     "shapes" => Command::PutShape(serde_json::from_str(data)?),
                     "songs" => Command::PutSong(serde_json::from_str(data)?),
                     "interfaces" => Command::PutInterface(serde_json::from_str(data)?),
+                    "lasers" => Command::PutLaser(serde_json::from_str(data)?),
                     "settings" if id == "midi" => {
                         Command::PutMidiSettings(serde_json::from_str(data)?)
                     }
@@ -222,6 +240,13 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
             (interface.name.clone(), data),
         );
     }
+    for laser in project.lasers.values() {
+        let data = serde_json::to_string(laser)?;
+        rows.insert(
+            ("lasers", laser.id.0.to_string()),
+            (laser.name.clone(), data),
+        );
+    }
     for binding in &project.midi_bindings {
         // Zero-padded, so that they load in the order of channel and note.
         let id = format!("{:02}-{:03}", binding.channel, binding.note);
@@ -240,8 +265,8 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
 #[cfg(test)]
 mod tests {
     use core_model::{
-        Color, Geometry, InterfaceConfig, LaserCue, MidiBinding, MidiSettings, Point, SafetyZone,
-        Shape, ShowAction, Song, TempoMap, VectorPath,
+        Color, Geometry, InterfaceConfig, LaserCue, MidiBinding, MidiSettings, PlacedLaser, Point,
+        SafetyZone, Shape, ShowAction, Song, TempoMap, VectorPath,
     };
     use tempfile::TempDir;
 
@@ -283,6 +308,7 @@ mod tests {
             .execute(Command::Batch(vec![
                 Command::PutShape(shape),
                 Command::PutSong(Box::new(song)),
+                Command::PutLaser(PlacedLaser::new("Turm links", Some(interface.id))),
                 Command::PutInterface(interface),
                 Command::PutMidiBinding(MidiBinding {
                     channel: 0,
@@ -321,6 +347,21 @@ mod tests {
     #[test]
     fn everything_comes_back_identical() {
         let (_dir, path, project) = saved_library();
+        assert_eq!(load(&path), project);
+    }
+
+    #[test]
+    fn library_from_before_the_placed_lasers_still_opens() {
+        let (_dir, path, mut project) = saved_library();
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE lasers; PRAGMA user_version = 2;")
+            .unwrap();
+        project.lasers.clear();
+        assert_eq!(load(&path), project);
+        // And from then on it can hold them.
+        project = sample();
+        Store::open(&path).unwrap().0.save(&project).unwrap();
         assert_eq!(load(&path), project);
     }
 

@@ -63,15 +63,7 @@ pub fn draw(
     match state {
         State::Live => {}
         State::Blackout => {
-            let galley = painter.layout_no_wrap(
-                "BLACKOUT · nur Vorschau".into(),
-                FontId::proportional(14.0),
-                Color32::WHITE,
-            );
-            let size = galley.size() + Vec2::new(16.0, 8.0);
-            let badge = Rect::from_min_size(rect.min + Vec2::splat(8.0), size);
-            painter.rect_filled(badge, 4.0, Color32::from_rgb(150, 30, 30));
-            painter.galley(badge.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+            blackout_badge(&painter, rect);
         }
         State::Unavailable(why) => {
             let gray = Color32::from_gray(150);
@@ -87,8 +79,21 @@ pub fn draw(
     painter.rect_stroke(rect, 4.0, border, StrokeKind::Inside);
 }
 
+/// Says that the lasers are dark, whatever the picture in `rect` shows.
+pub(crate) fn blackout_badge(painter: &Painter, rect: Rect) {
+    let galley = painter.layout_no_wrap(
+        "BLACKOUT · nur Vorschau".into(),
+        FontId::proportional(14.0),
+        Color32::WHITE,
+    );
+    let size = galley.size() + Vec2::new(16.0, 8.0);
+    let badge = Rect::from_min_size(rect.min + Vec2::splat(8.0), size);
+    painter.rect_filled(badge, 4.0, Color32::from_rgb(150, 30, 30));
+    painter.galley(badge.min + Vec2::new(8.0, 4.0), galley, Color32::WHITE);
+}
+
 /// Dim light stays visible on a monitor.
-fn on_screen(color: Color) -> Color32 {
+pub(crate) fn on_screen(color: Color) -> Color32 {
     let channel = |v: f32| (v.sqrt() * 255.0) as u8;
     Color32::from_rgb(channel(color.r), channel(color.g), channel(color.b))
 }
