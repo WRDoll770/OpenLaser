@@ -1,7 +1,7 @@
 use core_model::{Color, GeometricCorrection, Geometry, Point, ResolvedEffects, Shape};
 
 const MAX_VERTICES: usize = 16_384;
-const MAX_SPANS: usize = 1024;
+pub(crate) const MAX_SPANS: usize = 1024;
 const CIRCLE_SEGMENTS: u32 = 72;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -45,6 +45,15 @@ impl PathBuffer {
     /// True if something was left out because the frame was too complex.
     pub fn overflowed(&self) -> bool {
         self.overflowed
+    }
+
+    pub fn len(&self) -> usize {
+        self.spans.len()
+    }
+
+    pub fn get(&self, index: usize) -> (Span, &[Point]) {
+        let span = self.spans[index];
+        (span, &self.vertices[span.start..span.end])
     }
 
     pub fn iter(&self) -> impl Iterator<Item = (Span, &[Point])> {

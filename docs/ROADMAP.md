@@ -8,7 +8,8 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 - [x] Laser-Engine mit mehreren Interfaces, Sync-Offset, Safety-Guard und simuliertem Gerät
 - [x] Library in SQLite
 - [x] App-Fenster mit Vorschau, Interface-Einstellungen, Scharf und Blackout
-- [ ] Reihenfolge der Pfade und Farbverzögerung
+- [x] Reihenfolge der Pfade
+- [ ] Farbverzögerung
 - [ ] Freihand-Zeichnen mit Glättung
 
 **Fertig, wenn** man in der App eine Form zeichnet, speichert und auf zwei simulierten Interfaces sieht.
