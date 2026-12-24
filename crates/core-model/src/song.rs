@@ -14,8 +14,6 @@ pub enum AnalysisState {
     Failed(String),
 }
 
-const NO_TEMPO: ModelError = ModelError::NotFound("tempo map");
-
 /// A playable library entry. A finished mix is stored as a song as well.
 ///
 /// Neither state blocks playback: a song without analysis simply plays as audio
@@ -68,41 +66,50 @@ impl Song {
         }
     }
 
-    /// Doubles (`2.0`) or halves (`0.5`) the tempo. Cues stay where they are in
-    /// the music.
-    pub fn with_tempo_times(&self, factor: f64) -> Result<Self, ModelError> {
-        self.renumbered(0.0, factor)
-    }
-
-    /// Makes the beat next to `time_s` the "one" of a bar. Neither beats nor cues
-    /// move, only the counting changes.
-    pub fn with_one_at(&self, time_s: f64) -> Result<Self, ModelError> {
-        let map = self.tempo_map.as_ref().ok_or(NO_TEMPO)?;
-        let beat = map.beat_at(time_s).round();
-        let (from, length) = match map.meters().iter().rev().find(|m| m.beat <= beat) {
-            Some(meter) => (meter.beat, meter.beats_per_bar()),
-            None => (map.meters()[0].beat, map.meters()[0].beats_per_bar()),
-        };
-        let mut zero = (beat - from).rem_euclid(length);
-        // No more than a pick-up in front of bar 1.
-        if map.time_at(from + zero - length) >= 0.0 {
-            zero -= length;
-        }
-        self.renumbered(zero, 1.0)
-    }
-
-    fn renumbered(&self, zero: f64, factor: f64) -> Result<Self, ModelError> {
-        let map = self.tempo_map.as_ref().ok_or(NO_TEMPO)?;
+    /// Another beat grid. With `hold`, cues and stem curves stay where they are in
+    /// the music. Otherwise they stay on their beats and move with the grid.
+    pub fn with_grid(&self, map: TempoMap, hold: bool) -> Self {
         let mut song = self.clone();
-        song.tempo_map = Some(map.renumbered(zero, factor)?);
+        let Some(old) = song.tempo_map.replace(map.clone()) else {
+            return song;
+        };
+        let same_sections = old.meters().len() == map.meters().len();
+        let moved = |beat: f64| {
+            if !hold && same_sections {
+                let section = old.section_of(beat);
+                return beat + map.meters()[section].beat - old.meters()[section].beat;
+            }
+            let beat = map.beat_at(old.time_at(beat));
+            // Rounding errors must not pile up.
+            let tidy = (beat * 4.0).round() / 4.0;
+            if (beat - tidy).abs() < 1e-6 {
+                tidy
+            } else {
+                beat
+            }
+        };
         for cue in &mut song.cues {
-            cue.start_beat = (cue.start_beat - zero) * factor;
-            cue.length_beats *= factor;
+            let (from_s, end) = (
+                old.time_at(cue.start_beat),
+                cue.start_beat + cue.length_beats,
+            );
+            cue.start_beat = moved(cue.start_beat);
+            if hold {
+                cue.length_beats = moved(end) - cue.start_beat;
+                // Counted twice as fast or half as fast, it still looks the same.
+                let times = map.bpm_at(from_s) / old.bpm_at(from_s);
+                if let Some(factor) = [0.5, 2.0]
+                    .into_iter()
+                    .find(|f| (times / f - 1.0).abs() < 0.02)
+                {
+                    cue.effects = cue.effects.with_periods_times(factor as f32);
+                }
+            }
         }
         for point in song.stem_curves.iter_mut().flat_map(|c| &mut c.points) {
-            point.beat = (point.beat - zero) * factor;
+            point.beat = moved(point.beat);
         }
-        Ok(song)
+        song
     }
 
     pub fn validate(&self) -> Result<(), ModelError> {
@@ -161,30 +168,69 @@ mod tests {
     }
 
     #[test]
-    fn cues_stay_in_the_music_when_the_counting_changes() {
+    fn cues_stay_in_the_music_when_the_grid_changes() {
         let song = song();
+        let map = song.tempo_map.as_ref().unwrap();
         for changed in [
-            song.with_tempo_times(2.0),
-            song.with_tempo_times(0.5),
-            song.with_one_at(10.6),
+            map.with_tempo_times(2.0),
+            map.with_tempo_times(0.5),
+            map.with_one_at(10.6),
+            map.moved(0.123),
+            map.steady(Some(61.3)),
+            map.with_new_one(5.5),
         ] {
-            let changed = changed.unwrap();
-            assert_eq!(cue_times(&changed), cue_times(&song));
-            let point = |s: &Song| s.stem_curves[0].in_seconds(s.tempo_map.as_ref().unwrap());
-            assert_eq!(point(&changed), point(&song));
+            let changed = song.with_grid(changed.unwrap(), true);
+            changed.validate().unwrap();
+            let (now, before) = (cue_times(&changed), cue_times(&song));
+            assert!((now.0 - before.0).abs() < 1e-6 && (now.1 - before.1).abs() < 1e-6);
+            let point = |s: &Song| {
+                let map = s.tempo_map.as_ref().unwrap();
+                map.time_at(s.stem_curves[0].points[0].beat)
+            };
+            assert!((point(&changed) - point(&song)).abs() < 1e-6);
         }
     }
 
     #[test]
-    fn beat_at_the_playhead_becomes_a_one() {
+    fn effects_keep_their_speed_when_the_tempo_is_counted_twice() {
+        let mut song = song();
+        song.cues[0].effects.strobe = Some(crate::Strobe {
+            period_beats: 0.5,
+            duty: 0.5,
+        });
+        let map = song.tempo_map.as_ref().unwrap().with_tempo_times(2.0);
+        let period = |s: &Song| s.cues[0].effects.strobe.unwrap().period_beats;
+        assert_eq!(period(&song.with_grid(map.unwrap(), true)), 1.0);
+        let map = song.tempo_map.as_ref().unwrap().steady(Some(61.0));
+        assert_eq!(period(&song.with_grid(map.unwrap(), true)), 0.5);
+    }
+
+    #[test]
+    fn cues_follow_the_grid_on_request() {
         let song = song();
+        let map = song.tempo_map.as_ref().unwrap();
+        let moved = song.with_grid(map.moved(0.2).unwrap(), false);
+        assert_eq!(moved.cues, song.cues);
+        // Cues behind the changed section stay on their beats, whatever these are
+        // called now.
+        let map = map.with_new_one(4.5).unwrap().with_new_one(7.5).unwrap();
+        let song = song.with_grid(map.clone(), true);
+        let map = map.with_section(1, |s| s.with_tempo_times(2.0)).unwrap();
+        let faster = song.with_grid(map, false);
+        assert_eq!(faster.cues[0].start_beat, 11.0);
+        assert!((cue_times(&faster).0 - cue_times(&song).0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn beat_at_the_playhead_becomes_a_one() {
+        let map = song().tempo_map.unwrap();
         for time_s in [1.4, 2.4, 3.6, 40.5] {
-            let map = song.with_one_at(time_s).unwrap().tempo_map.unwrap();
+            let map = map.with_one_at(time_s).unwrap();
             let beat = map.beat_at(time_s).round();
             let at = map.bar_at(beat).unwrap();
             assert_eq!(at.beat_in_bar, 0.0, "{time_s}");
             assert!(map.time_at(-4.0) < 0.0, "bar 1 is the first whole one");
         }
-        assert_eq!(song.with_one_at(4.4).unwrap(), song);
+        assert_eq!(map.with_one_at(4.4).unwrap(), map);
     }
 }

@@ -12,6 +12,7 @@ mod ids;
 mod interface;
 mod mix;
 mod project;
+mod sections;
 mod song;
 mod stems;
 mod stroke;

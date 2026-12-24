@@ -137,7 +137,7 @@ impl App {
         };
         let snapped = |x: f32| {
             let time_s = view.time(x).clamp(0.0, song.duration_s);
-            cues::snap(map.beat_at(time_s), cues::step(view, map, time_s))
+            cues::snap(map.beat_at(time_s), cues::step(view, map, time_s), map)
         };
         let hovered = response.hover_pos().and_then(|at| hit(&mut edit, at));
         let over_point = matches!(hovered, Some((_, _, Some(_))));

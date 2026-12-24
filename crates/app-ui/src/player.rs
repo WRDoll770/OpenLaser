@@ -2,12 +2,42 @@
 
 use audio_engine::{DeckState, PlayerStatus, PreloadState};
 use core_model::{Command, ShowAction};
-use eframe::egui::{Align, Button, Layout, RichText, Slider, Ui, Vec2};
+use eframe::egui::{
+    Align, Button, Layout, Response, RichText, Role, Shape, Slider, Stroke, Ui, Vec2, WidgetInfo,
+};
 
 use storage::{PACKAGE_EXTENSION, file_name};
 
 use crate::file_dialog::Question;
 use crate::ui::App;
+
+/// The fonts have no pencil, so it is drawn.
+fn pencil(ui: &mut Ui, title: &str, selected: bool) -> Response {
+    let button = Button::new("")
+        .selected(selected)
+        .min_size(Vec2::new(28.0, 28.0));
+    let response = ui.add(button);
+    let color = ui
+        .style()
+        .interact_selectable(&response, selected)
+        .text_color();
+    let at = |x: f32, y: f32| response.rect.center() + Vec2::new(x, y);
+    let outline = [
+        at(-6.0, 6.0),
+        at(-5.0, 2.0),
+        at(3.0, -6.0),
+        at(6.0, -3.0),
+        at(-2.0, 5.0),
+    ];
+    let painter = ui.painter();
+    painter.add(Shape::closed_line(
+        outline.to_vec(),
+        Stroke::new(1.3, color),
+    ));
+    painter.line_segment([at(1.0, -4.0), at(4.0, -1.0)], Stroke::new(1.3, color));
+    response.widget_info(|| WidgetInfo::labeled(Role::Button, true, format!("{title} bearbeiten")));
+    response.on_hover_text("Song bearbeiten: Name, BPM, Beatgrid, Eins")
+}
 
 impl App {
     pub(crate) fn player_status(&self) -> PlayerStatus {
@@ -47,6 +77,7 @@ impl App {
         songs.sort();
         let status = self.player_status();
         let (mut remove, mut export, mut edit, mut separate) = (None, None, None, None);
+        let mut edit_song = None;
         for (title, id, is_mix) in songs {
             let preload = match status.preload {
                 PreloadState::Loading(song) if song == id => "Lädt",
@@ -66,18 +97,24 @@ impl App {
                 {
                     self.session.act(&ShowAction::Preload { song: id });
                 }
+                if pencil(ui, &title, self.is_editing(id)).clicked() {
+                    edit_song = Some(id);
+                }
                 let song = Button::new(&title)
                     .selected(status.song == Some(id))
                     .truncate();
                 let response = ui
                     .add_sized(ui.available_size(), song)
                     .on_hover_text(format!(
-                        "{title}\nKlick: laden. Rechtsklick: Stems, Export, Entfernen."
+                        "{title}\nKlick: laden. Rechtsklick: Bearbeiten, Stems, Export, Entfernen."
                     ));
                 if response.clicked() {
                     self.session.act(&ShowAction::Load { song: id });
                 }
                 response.context_menu(|ui| {
+                    if ui.button("Song bearbeiten").clicked() {
+                        edit_song = Some(id);
+                    }
                     let button = Button::new("Exportieren mit Audio und Cues");
                     if ui.add_enabled(!self.export.0.is_open(), button).clicked() {
                         export = Some((id, title.clone()));
@@ -99,6 +136,9 @@ impl App {
         }
         if let Some(id) = separate {
             self.separate(id);
+        }
+        if let Some(id) = edit_song {
+            self.edit_song(id);
         }
         if let Some(id) = edit {
             self.edit_mix(id);

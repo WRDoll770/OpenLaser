@@ -1,10 +1,12 @@
 //! Sound of the loaded song with its beats, and the corrections to them.
 
 use audio_engine::DeckState;
-use core_model::{AnalysisState, Command, ModelError, Song, SongId, StemMix, TempoMap};
+use core_model::{
+    AnalysisState, Command, MeterChange, ModelError, ShowAction, Song, SongId, StemMix, TempoMap,
+};
 use eframe::egui::{
     Align2, Button, Color32, ComboBox, CursorIcon, DragValue, FontId, Painter, Panel, Rect,
-    Response, Sense, Stroke, Ui, Vec2, lerp, pos2, remap,
+    Response, Sense, Stroke, TextEdit, Ui, Vec2, lerp, pos2, remap,
 };
 
 use crate::analysis::Loudness;
@@ -15,6 +17,8 @@ use crate::ui::App;
 const SOUND: Color32 = Color32::from_rgb(70, 110, 150);
 const BAR: Color32 = Color32::from_rgb(200, 200, 200);
 const BEAT: Color32 = Color32::from_rgb(95, 95, 95);
+/// Where the counting begins anew in the middle of a song.
+const NEW_ONE: Color32 = Color32::from_rgb(255, 200, 60);
 pub(crate) const PLAYHEAD: Color32 = Color32::from_rgb(255, 90, 60);
 /// How close to a beat line the mouse has to be to take hold of it.
 const GRIP: f32 = 6.0;
@@ -31,6 +35,10 @@ pub struct Timeline {
     held: Option<(f64, f32)>,
     /// Edit in progress. Becomes one undo step when mouse and keyboard let go.
     draft: Option<TempoMap>,
+    /// Cues stay in the music when the grid changes.
+    hold: bool,
+    /// Title while it is being typed.
+    title: Option<String>,
 }
 
 impl Default for Timeline {
@@ -42,6 +50,8 @@ impl Default for Timeline {
             song: None,
             held: None,
             draft: None,
+            hold: true,
+            title: None,
         }
     }
 }
@@ -87,7 +97,10 @@ impl App {
             let song = self.session.project().songs.get(&id)?;
             Some(song.clone())
         });
-        let Some(song) = song else { return };
+        let Some(mut song) = song else { return };
+        if let Some(draft) = &self.timeline.draft {
+            song = song.with_grid(draft.clone(), self.timeline.hold);
+        }
         // The stems below each other need more height, which is remembered apart.
         let has_stems = |song| self.session.loudness(song).is_some_and(|l| l.has_stems());
         let (id, height, range) = match self.stem_lanes.open && has_stems(song.id) {
@@ -103,8 +116,11 @@ impl App {
             .size_range(range)
             .show(ui, |ui| {
                 ui.add_space(4.0);
-                let map = self.timeline.draft.clone().or(song.tempo_map.clone());
+                let map = song.tempo_map.clone();
                 self.grid_row(ui, &song, map.as_ref(), status.position_s);
+                if self.timeline.editing {
+                    self.song_tools(ui, &song, map.as_ref(), status.position_s);
+                }
                 if map.is_some() {
                     self.cue_row(ui, &song);
                 }
@@ -131,7 +147,7 @@ impl App {
                 let taken =
                     lanes.is_some_and(|map| self.edit_curves(ui, &sound, &view, &song, map));
                 if !taken {
-                    self.point(ui, &sound, &view, map.as_ref());
+                    self.point(ui, &sound, &view, &song);
                 }
                 let top = self.scroll_lanes(&cues, &lanes_of_cues);
                 if let Some(map) = &map {
@@ -148,7 +164,7 @@ impl App {
                     self.navigate(response, status.position_s, song, zooms);
                 }
                 let view = self.timeline.view(rect, status.position_s);
-                let map = self.timeline.draft.as_ref().or(map.as_ref());
+                let map = map.as_ref();
                 let everything = ui.painter_at(whole);
                 everything.rect_filled(whole, 0.0, Color32::BLACK);
                 let painter = ui.painter_at(all);
@@ -184,6 +200,7 @@ impl App {
                 ui.colored_label(ui.visuals().warn_fg_color, reason);
             }
             let Some(map) = map else {
+                self.edit_toggle(ui);
                 let hint = "Beginnt an der aktuellen Stelle, danach lässt es sich anpassen";
                 if ui
                     .button("Raster von Hand anlegen")
@@ -196,17 +213,24 @@ impl App {
                 }
                 return;
             };
-            ui.toggle_value(&mut self.timeline.editing, "Raster bearbeiten");
+            self.edit_toggle(ui);
             // A hair in front of a beat counts as the beat, also at the very beginning.
             let at = map.bar_at(map.beat_at(position_s) + 0.02);
             let at = at.map_or("Auftakt".to_owned(), |at| {
                 format!("Takt {}.{}", at.bar + 1, at.beat_in_bar as u32 + 1)
             });
             ui.monospace(at);
-            if self.timeline.editing {
-                self.grid_tools(ui, song, map, position_s);
-            } else {
-                ui.label(format!("{:.2} bpm", map.bpm_at(position_s)));
+            ui.label(format!("{:.2} bpm", map.bpm_at(position_s)));
+            let sections = map.meters().len();
+            if sections > 1 {
+                let text = format!(
+                    "Abschnitt {} von {sections}",
+                    map.section_at(position_s) + 1
+                );
+                ui.colored_label(NEW_ONE, text).on_hover_text(
+                    "Jede neue Eins beginnt einen Abschnitt. Tempo, Takt und Verschieben gelten \
+                     nur für den Abschnitt an der Abspielposition.",
+                );
             }
             if self.timeline.centre_s.is_some() && ui.button("Zur Wiedergabe").clicked() {
                 self.timeline.centre_s = None;
@@ -220,57 +244,137 @@ impl App {
         });
     }
 
+    fn edit_toggle(&mut self, ui: &mut Ui) {
+        ui.toggle_value(&mut self.timeline.editing, "Song bearbeiten")
+            .on_hover_text("Name, Tempo und Beatgrid. Schläge lassen sich dann auch ziehen.");
+    }
+
+    /// Opens or closes the tools for one song. It has to be loaded for that.
+    pub(crate) fn edit_song(&mut self, id: SongId) {
+        let loaded = self.player_status().song == Some(id);
+        self.timeline.editing = !(loaded && self.timeline.editing);
+        if !loaded {
+            self.session.act(&ShowAction::Load { song: id });
+        }
+    }
+
+    pub(crate) fn is_editing(&self, id: SongId) -> bool {
+        self.timeline.editing && self.timeline.song == Some(id)
+    }
+
+    fn song_tools(&mut self, ui: &mut Ui, song: &Song, map: Option<&TempoMap>, position_s: f64) {
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Name");
+            let mut title = self
+                .timeline
+                .title
+                .take()
+                .unwrap_or_else(|| song.title.clone());
+            let field = ui.add(TextEdit::singleline(&mut title).desired_width(180.0));
+            if field.has_focus() {
+                self.timeline.title = Some(title);
+            } else if field.lost_focus() && !title.trim().is_empty() && title != song.title {
+                self.put_song(Song {
+                    title: title.trim().to_owned(),
+                    ..song.clone()
+                });
+            }
+            if let Some(map) = map {
+                self.grid_tools(ui, song, map, position_s);
+            }
+        });
+    }
+
+    /// Everything here applies to the section at the playhead.
     fn grid_tools(&mut self, ui: &mut Ui, song: &Song, map: &TempoMap, position_s: f64) {
         let id = song.id;
+        let section = map.section_at(position_s);
+        let sections = map.meters().len();
+        let change = |change: &dyn Fn(&TempoMap) -> Result<TempoMap, ModelError>| {
+            map.with_section(section, change)
+        };
+        ui.separator();
         let mut bpm = map.bpm_at(position_s);
-        if map.markers().len() == 1 {
-            let field = DragValue::new(&mut bpm)
-                .range(20.0..=400.0)
-                .speed(0.02)
-                .fixed_decimals(2)
-                .suffix(" bpm");
-            if ui.add(field).changed() {
-                self.edit_grid(map.steady(Some(bpm)));
-            }
-        } else {
-            ui.label(format!("{bpm:.2} bpm"));
-            let hint =
-                "Ein einziges Tempo für den ganzen Song, richtig für fast alle elektronische Musik";
-            if ui.button("Festes Tempo").on_hover_text(hint).clicked() {
-                self.set_grid(id, map.steady(None));
-            }
+        let field = DragValue::new(&mut bpm)
+            .range(20.0..=400.0)
+            .speed(0.02)
+            .fixed_decimals(2)
+            .suffix(" bpm");
+        let hint = "Ziehen oder eintippen. Der erste Schlag bleibt, wo er ist.";
+        if ui.add(field).on_hover_text(hint).changed() {
+            self.edit_grid(change(&|s| s.steady(Some(bpm))));
+        }
+        let hint =
+            "Ein einziges Tempo ohne Schwankungen, richtig für fast alle elektronische Musik";
+        if ui.button("Festes Tempo").on_hover_text(hint).clicked() {
+            self.set_grid(id, change(&|s| s.steady(None)));
         }
         for (text, factor) in [("Tempo ÷2", 0.5), ("Tempo ×2", 2.0)] {
             if ui.button(text).clicked() {
-                self.put_song(song.with_tempo_times(factor));
+                self.set_grid(id, change(&|s| s.with_tempo_times(factor)));
             }
         }
-        let hint = "Der Schlag an der aktuellen Stelle wird die Eins im Takt";
-        if ui.button("Eins hier").on_hover_text(hint).clicked() {
-            self.put_song(song.with_one_at(position_s));
-        }
-        for (text, seconds) in [("−5 ms", -NUDGE_S), ("+5 ms", NUDGE_S)] {
-            let button = ui.button(text).on_hover_text("Ganzes Raster verschieben");
-            if button.clicked() {
-                self.set_grid(id, map.moved(seconds));
-            }
-        }
-        let mut beats = map.meters()[0].numerator;
+        let mut beats = map.meters()[section].numerator;
         let before = beats;
         ComboBox::from_id_salt("meter")
             .width(50.0)
-            .selected_text(format!("{beats}/{}", map.meters()[0].denominator))
+            .selected_text(format!("{beats}/{}", map.meters()[section].denominator))
             .show_ui(ui, |ui| {
                 for n in 2..=7 {
                     ui.selectable_value(&mut beats, n, format!("{n}/4"));
                 }
             });
         if beats != before {
-            self.set_grid(id, map.with_bars_of(beats));
+            self.set_grid(id, change(&|s| s.with_bars_of(beats)));
         }
+        ui.separator();
+        for (text, seconds) in [("−5 ms", -NUDGE_S), ("+5 ms", NUDGE_S)] {
+            let button = ui.button(text).on_hover_text("Raster verschieben");
+            if button.clicked() {
+                self.set_grid(id, change(&|s| s.moved(seconds)));
+            }
+        }
+        let hint = "Schiebt das Raster, bis der nächste Schlag genau an der Abspielposition liegt";
+        if ui.button("Raster hierher").on_hover_text(hint).clicked() {
+            let seconds = position_s - map.time_at(map.beat_at(position_s).round());
+            self.set_grid(id, change(&|s| s.moved(seconds)));
+        }
+        ui.separator();
+        let hint = "Der Schlag an der Abspielposition wird die Eins im Takt, für den ganzen Song";
+        let button = Button::new("Eins hier");
+        let button = ui.add_enabled(section == 0, button).on_hover_text(hint);
+        if button.clicked() {
+            self.set_grid(id, change(&|s| s.with_one_at(position_s)));
+        }
+        let hint = "Ab dem Schlag an der Abspielposition beginnt ein neuer Takt. Davor bleibt \
+                    alles gleich. Danach lassen sich Tempo und Raster eigens einstellen.";
+        if ui.button("Neue Eins ab hier").on_hover_text(hint).clicked() {
+            match map.with_new_one(position_s) {
+                Ok(map) => self.set_grid(id, Ok(map)),
+                Err(_) => {
+                    let text = "Vor einer neuen Eins muss schon ein Takt begonnen haben. Für den \
+                                Anfang des Songs gibt es „Eins hier“.";
+                    self.session.error = Some(text.into());
+                }
+            }
+        }
+        let hint = "Zählt ab hier wieder wie im Abschnitt davor. Kein Schlag bewegt sich.";
+        let button = Button::new("Neue Eins entfernen");
+        let button = ui.add_enabled(section > 0, button).on_hover_text(hint);
+        if button.clicked() {
+            self.set_grid(id, map.without_section(section));
+        }
+        ui.separator();
+        ui.checkbox(&mut self.timeline.hold, "Cues bleiben an der Musik")
+            .on_hover_text(
+                "Aus: Cues bleiben auf ihren Schlägen und wandern mit dem Raster mit, zum \
+                 Beispiel wenn sie auf ein falsches Raster gesetzt wurden.",
+            );
         let again = Button::new("Neu erkennen");
+        let may = sections == 1 && !self.session.is_analyzing(id);
         if ui
-            .add_enabled(!self.session.is_analyzing(id), again)
+            .add_enabled(may, again)
+            .on_disabled_hover_text("Erst die neuen Einsen entfernen, sie gingen sonst verloren")
             .clicked()
         {
             self.session.find_tempo_again(id);
@@ -279,19 +383,18 @@ impl App {
 
     fn set_grid(&mut self, song: SongId, map: Result<TempoMap, ModelError>) {
         match map {
-            Ok(map) => self.session.execute(Command::SetTempoMap {
-                song,
-                tempo_map: Some(map),
-            }),
+            Ok(map) => {
+                if let Some(song) = self.session.project().songs.get(&song) {
+                    let song = song.with_grid(map, self.timeline.hold);
+                    self.put_song(song);
+                }
+            }
             Err(error) => self.session.error = Some(error.to_string()),
         }
     }
 
-    fn put_song(&mut self, song: Result<Song, ModelError>) {
-        match song {
-            Ok(song) => self.session.execute(Command::PutSong(Box::new(song))),
-            Err(error) => self.session.error = Some(error.to_string()),
-        }
+    fn put_song(&mut self, song: Song) {
+        self.session.execute(Command::PutSong(Box::new(song)));
     }
 
     /// Impossible positions, such as one beat dragged past the next, are ignored.
@@ -366,7 +469,8 @@ impl App {
     }
 
     /// Jumping in the song, and moving beats while editing.
-    fn point(&mut self, ui: &Ui, response: &Response, view: &View, map: Option<&TempoMap>) {
+    fn point(&mut self, ui: &Ui, response: &Response, view: &View, song: &Song) {
+        let map = song.tempo_map.as_ref();
         let beat_near = |x: f32| {
             let map = map.filter(|_| self.timeline.editing)?;
             let beat = map.beat_at(view.time(x)).round();
@@ -390,10 +494,15 @@ impl App {
             }
         }
         if response.dragged()
-            && let (Some((beat, beside)), Some(map)) = (self.timeline.held, map)
+            && let Some((beat, beside)) = self.timeline.held
+            // Always from the grid as it was, where the beat still has its number.
+            && let Some(before) = self.session.project().songs.get(&song.id)
+            && let Some(map) = &before.tempo_map
             && let Some(pointer) = response.interact_pointer_pos()
         {
-            self.edit_grid(map.with_beat_at(beat, view.time(pointer.x - beside)));
+            let time_s = view.time(pointer.x - beside);
+            let section = map.section_of(beat);
+            self.edit_grid(map.with_section(section, |s| s.with_beat_at(beat, time_s)));
         }
         if response.clicked()
             && let Some(pointer) = response.interact_pointer_pos()
@@ -500,7 +609,18 @@ fn draw_beats(
         let beat = beat as f64;
         let x = view.x(map.time_at(beat));
         let at = map.bar_at(beat).filter(|at| at.beat_in_bar < 1e-6);
+        let is_new_one = |m: &MeterChange| (m.beat - beat).abs() < 1e-6;
         match at {
+            Some(at) if map.meters()[1..].iter().any(is_new_one) => {
+                line(x, view.rect.top(), Stroke::new(2.0, NEW_ONE));
+                painter.text(
+                    pos2(x + 4.0, view.rect.top() + 1.0),
+                    Align2::LEFT_TOP,
+                    format!("{} · Neue Eins", at.bar + 1),
+                    FontId::proportional(11.0),
+                    NEW_ONE,
+                );
+            }
             Some(at) if at.bar % lines == 0 => {
                 line(x, view.rect.top(), Stroke::new(1.0, BAR));
                 if at.bar % numbers == 0 {
@@ -525,7 +645,7 @@ pub(crate) mod tests {
     use std::time::{Duration, Instant};
 
     use audio_engine::AudioPlayer;
-    use core_model::ShowAction;
+    use eframe::egui::Event;
     use egui_kittest::{Harness, kittest::Queryable};
 
     use super::*;
@@ -608,7 +728,7 @@ pub(crate) mod tests {
     fn grid_is_corrected_by_hand() {
         let (mut h, _dir) = with_song();
         let before = map(&h);
-        click(&mut h, "Raster bearbeiten");
+        click(&mut h, "Song bearbeiten");
         click(&mut h, "Tempo ×2");
         assert!((map(&h).bpm_at(1.0) - 240.0).abs() < 0.2);
         click(&mut h, "Tempo ÷2");
@@ -624,13 +744,124 @@ pub(crate) mod tests {
         assert_eq!(h.state().session.error, None);
     }
 
+    /// A cue at 5.25 s, which is a beat of the clicks.
+    fn with_cue() -> (Harness<'static, App>, tempfile::TempDir) {
+        let (mut h, dir) = with_song();
+        let app = h.state_mut();
+        let shape = *app.session.project().shapes.keys().next().unwrap();
+        let (id, beat) = {
+            let song = song(app);
+            let map = song.tempo_map.as_ref().unwrap();
+            (song.id, map.beat_at(5.25).round())
+        };
+        let cue = core_model::LaserCue::new(shape, beat, 4.0);
+        app.session.execute(Command::PutCue { song: id, cue });
+        (h, dir)
+    }
+
+    fn cue_s(h: &Harness<'_, App>) -> f64 {
+        map(h).time_at(song(h.state()).cues[0].start_beat)
+    }
+
+    /// Pauses the song at a place, on a player of its own.
+    fn pause_at(h: &mut Harness<'_, App>, time_s: f64) {
+        let (player, mut output) = AudioPlayer::manual(48_000);
+        h.state().session.control().rig.player = Some(player);
+        let id = song(h.state()).id;
+        h.state_mut().session.act(&ShowAction::Load { song: id });
+        wait(h, |app| app.player_status().state == DeckState::Paused);
+        let seek = |app: &App| {
+            app.session
+                .control()
+                .rig
+                .player
+                .as_mut()
+                .unwrap()
+                .seek(time_s)
+        };
+        seek(h.state());
+        let start = Instant::now();
+        while (h.state().player_status().position_s - time_s).abs() > 0.01 {
+            assert!(start.elapsed() < Duration::from_secs(20));
+            output.render(480, 0.0);
+            h.step();
+        }
+        h.run_steps(3);
+    }
+
+    #[test]
+    fn cues_stay_in_the_music_unless_told_otherwise() {
+        let (mut h, _dir) = with_cue();
+        let before = cue_s(&h);
+        click(&mut h, "Klicks bearbeiten");
+        for button in ["+5 ms", "Tempo ×2", "Raster hierher"] {
+            click(&mut h, button);
+            assert!((cue_s(&h) - before).abs() < 1e-6, "{button}");
+        }
+        click(&mut h, "Cues bleiben an der Musik");
+        click(&mut h, "+5 ms");
+        assert!((cue_s(&h) - before - 0.005).abs() < 1e-6);
+        assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn new_one_leaves_everything_before_it_alone() {
+        let (mut h, _dir) = with_cue();
+        click(&mut h, "Klicks bearbeiten");
+        let (before, cue) = (map(&h), cue_s(&h));
+        click(&mut h, "Neue Eins ab hier");
+        assert!(h.state_mut().session.error.take().is_some(), "no bar yet");
+        // The third beat of a bar.
+        let one = before.meters()[0].beat + 10.0;
+        pause_at(&mut h, before.time_at(one));
+        click(&mut h, "Neue Eins ab hier");
+        assert_eq!(map(&h).meters()[1].beat, one);
+        assert!(h.query_by_label("Abschnitt 2 von 2").is_some());
+        click(&mut h, "+5 ms");
+        let now = map(&h);
+        let same = |beat: f64| (now.time_at(beat) - before.time_at(beat)).abs() < 1e-9;
+        assert!(same(0.0) && same(one - 1.0));
+        assert!((now.time_at(one) - before.time_at(one) - 0.005).abs() < 1e-9);
+        assert!((cue_s(&h) - cue).abs() < 1e-6);
+        click(&mut h, "Neue Eins entfernen");
+        assert_eq!(map(&h).meters().len(), 1);
+        for _ in 0..3 {
+            click(&mut h, "Rückgängig");
+        }
+        assert_eq!(map(&h), before);
+    }
+
+    #[test]
+    fn song_gets_another_name() {
+        let (mut h, _dir) = with_song();
+        click(&mut h, "Song bearbeiten");
+        let name = |h: &Harness<'_, App>| {
+            let role = eframe::egui::accesskit::Role::TextInput;
+            let mut fields = h.get_all_by_role(role);
+            let field = fields.find(|f| f.value().is_some_and(|v| v.starts_with("Klicks")));
+            field.expect("a field for the name").rect().center()
+        };
+        let at = name(&h);
+        h.drag_at(at);
+        h.drop_at(at);
+        h.run_steps(3);
+        h.key_press(eframe::egui::Key::End);
+        h.event(Event::Text(" 2".into()));
+        h.run_steps(3);
+        h.key_press(eframe::egui::Key::Enter);
+        h.run_steps(3);
+        assert_eq!(song(h.state()).title, "Klicks 2");
+        click(&mut h, "Rückgängig");
+        assert_eq!(song(h.state()).title, "Klicks");
+    }
+
     #[test]
     fn dragging_a_beat_is_one_undo_step() {
         let (mut h, _dir) = with_song();
         let before = map(&h);
-        click(&mut h, "Raster bearbeiten");
+        click(&mut h, "Song bearbeiten");
         // Position 0 is at a fifth of the picture, which spans 12 s.
-        let below = h.get_by_label("Raster bearbeiten").rect().bottom() + 40.0;
+        let below = h.get_by_label("Neu erkennen").rect().bottom() + 40.0;
         let beat = before.beat_at(2.3).round();
         let x = |time_s: f64| (16.0 + 1248.0 * (0.2 + time_s / 12.0)) as f32;
         let from = x(before.time_at(beat));

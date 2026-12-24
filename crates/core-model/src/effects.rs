@@ -137,6 +137,27 @@ impl Effects {
         )
     }
 
+    /// Everything that repeats takes `factor` times as many beats.
+    pub fn with_periods_times(&self, factor: f32) -> Self {
+        let mut effects = *self;
+        for param in [
+            &mut effects.rotation,
+            &mut effects.zoom,
+            &mut effects.offset_x,
+            &mut effects.offset_y,
+            &mut effects.hue_shift,
+            &mut effects.intensity,
+        ] {
+            if let Some(lfo) = &mut param.lfo {
+                lfo.period_beats *= factor;
+            }
+        }
+        if let Some(strobe) = &mut effects.strobe {
+            strobe.period_beats *= factor;
+        }
+        effects
+    }
+
     /// Evaluates all parameters for one moment. Allocation-free.
     pub fn resolve(&self, beat: f64) -> ResolvedEffects {
         let strobe_on = self
