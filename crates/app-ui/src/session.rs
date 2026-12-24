@@ -508,16 +508,17 @@ impl Session {
         let songs = &self.project().songs;
         let parts = mix.parts.iter().map(|part| songs.get(&part.song));
         let parts = parts.collect::<Option<Vec<_>>>()?;
-        let input = |song: &&Song| {
+        let by_stems = |i: usize| mix.parts.get(i).is_some_and(|p| p.by_stems);
+        let input = |(i, song): (usize, &&Song)| {
             Some(MixInput {
                 file: song.audio_file.clone(),
                 tempo_map: song.tempo_map.clone()?,
                 stems: Some(StemPlay::of(song))
-                    .filter(|play| !play.is_neutral())
+                    .filter(|play| !play.is_neutral() || by_stems(i) || by_stems(i + 1))
                     .and_then(|play| Some((self.stems_of(song)?, play))),
             })
         };
-        let inputs = parts.iter().map(input).collect::<Option<_>>()?;
+        let inputs = parts.iter().enumerate().map(input).collect::<Option<_>>()?;
         let old = edits.and_then(|id| songs.get(&id));
         // Cues made in the mix itself stay where they are.
         let own = old.iter().flat_map(|s| &s.cues);

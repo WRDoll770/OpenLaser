@@ -17,7 +17,7 @@ const DEFAULT_OVERLAP: f64 = 8.0;
 const AUTO_HINT: &str = "Sucht nach Aufbau und Tonart der Songs, wo der neue Song einsetzt und der \
                          alte aufhört. Danach lässt sich alles von Hand ändern.";
 /// Width of the settings beside a track.
-const HEAD: f32 = 226.0;
+const HEAD: f32 = 272.0;
 
 pub struct MixWindow {
     open: bool,
@@ -77,6 +77,8 @@ pub(crate) struct Row {
     overlap: f64,
     /// In percent.
     volume: i64,
+    /// The stems change over one after the other.
+    by_stems: bool,
 }
 
 /// Where songs can be placed and cut.
@@ -247,6 +249,7 @@ impl Row {
             to: whole_bars(song.duration_s, map),
             overlap: DEFAULT_OVERLAP * bar(map),
             volume: 100,
+            by_stems: false,
         }
     }
 
@@ -268,6 +271,7 @@ impl Row {
             to: place(part.from_beat + part.length_beats - origin),
             overlap: place(part.overlap_beats),
             volume: (part.volume * 100.0).round() as i64,
+            by_stems: part.by_stems,
         }
     }
 
@@ -284,6 +288,7 @@ impl Row {
             length_beats: origin + self.to - from_beat,
             overlap_beats: if is_first { 0.0 } else { self.overlap },
             volume: self.volume as f32 / 100.0,
+            by_stems: self.by_stems && !is_first,
         }
     }
 }
@@ -338,6 +343,7 @@ fn join(rows: &mut Vec<Row>, songs: impl Iterator<Item = usize>, lanes: &[Lane])
         changed[i - 1].to = f64::from(found.to) * bar(first.map);
         changed[i].from = f64::from(found.from) * bar(second.map);
         changed[i].overlap = f64::from(found.overlap) * bar(second.map);
+        changed[i].by_stems = first.loudness.has_stems() && second.loudness.has_stems();
         if fits(&changed, &maps) {
             *rows = changed;
         }
@@ -422,6 +428,13 @@ fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lanes: &[Lane], snap: Snap) 
             if auto.on_hover_text(AUTO_HINT).clicked() {
                 edit = Some(Edit::Join(i));
             }
+            let has_stems = |lane: &Lane| lane.loudness.has_stems();
+            let possible = row.by_stems || has_stems(lane) || before.is_some_and(has_stems);
+            ui.add_enabled_ui(possible, |ui| {
+                ui.toggle_value(&mut row.by_stems, "Stems").on_hover_text(
+                    "Erst wechseln die Drums, dann Melodie und Bass, zuletzt der Gesang",
+                )
+            });
         });
     }
     ui.horizontal(|ui| {
@@ -828,6 +841,7 @@ mod tests {
             to: 200.0,
             overlap: 32.0,
             volume: 100,
+            by_stems: false,
         };
         let rows = [row; 3];
         let held = |row, part| Held {
@@ -904,6 +918,7 @@ mod tests {
             to: 192.0,
             overlap: 0.0,
             volume: 100,
+            by_stems: false,
         };
         let mut rows = vec![row; 3];
         join(&mut rows, 1..3, &lanes);

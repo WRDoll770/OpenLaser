@@ -1,6 +1,6 @@
 //! The songs of a mix as tracks below each other, on a common time axis.
 
-use core_model::{Mix, TempoMap};
+use core_model::{Mix, TempoMap, curve_at};
 use eframe::egui::{
     Color32, CornerRadius, CursorIcon, FontId, Painter, PointerButton, Rect, Response, Sense,
     Stroke, StrokeKind, Ui, Vec2, pos2,
@@ -250,9 +250,16 @@ fn draw_song(
         .with_min_y(row.top() + 20.0);
     let shift = plan.mix.parts[part].from_beat - plan.starts[part];
     let song_s = |x: f32| lane.map.time_at(plan.map.beat_at(view.time(x)) + shift);
-    let gain = |x: f32| {
+    let has_stems = lane.loudness.has_stems();
+    let fades = plan.mix.stem_fades(part);
+    // Of the whole song, and of every stem on top of it.
+    let gains = |x: f32| {
         let beat = plan.map.beat_at(view.time(x)) - plan.starts[part];
-        plan.mix.gain(part, beat).rest
+        let stems = fades.each_ref().map(|fade| {
+            let fade = curve_at(fade, beat).filter(|_| has_stems);
+            fade.unwrap_or(1.0)
+        });
+        (plan.mix.gain(part, beat, has_stems).rest, stems)
     };
     let half = sound.height() / 2.0;
     let mut line = Vec::new();
@@ -260,10 +267,17 @@ fn draw_song(
     let mut from_s = song_s(x);
     while x < visible.right() {
         let to_s = song_s(x + 1.0);
-        let gain = gain(x);
+        let (gain, stems) = gains(x);
         let place = (x, sound.center().y, half);
         let moment = (from_s, to_s);
-        draw_moment(painter, place, &lane.loudness, moment, |_| gain, colour);
+        draw_moment(
+            painter,
+            place,
+            &lane.loudness,
+            moment,
+            |stem| gain * stems[stem as usize],
+            colour,
+        );
         line.push(pos2(x, sound.bottom() - gain.min(1.0) * sound.height()));
         from_s = to_s;
         x += 1.0;

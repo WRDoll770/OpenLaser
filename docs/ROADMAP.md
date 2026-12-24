@@ -37,7 +37,7 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 ## Phase 4: Übergänge, Timecode und MCP
 
 - [x] Automatische, editierbare Übergänge nach Aufbau, Tonart und Tempo-Map
-- [ ] Übergänge mit Stems: einzelne Stems früher oder später wechseln
+- [x] Übergänge mit Stems: erst wechseln die Drums, dann Melodie und Bass, zuletzt der Gesang
 - [x] MTC-Eingang mit Drift-Korrektur, MTC-Ausgang (Thru oder selbst erzeugt), MIDI-Noten als Ausgang
 - [x] MCP-Server, abschaltbar
 

@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CueId, CueOrigin, LaserCue, MeterChange, ModelError, Project, Song, SongId, TempoMap,
+    CueId, CueOrigin, LaserCue, MeterChange, ModelError, Project, Song, SongId, Stem, TempoMap,
     WarpMarker, ensure,
 };
 
@@ -27,6 +27,10 @@ pub struct MixPart {
     /// `1.0` = as in the song.
     #[serde(default = "unchanged")]
     pub volume: f32,
+    /// In the transition from the part before, the stems change over one after the
+    /// other. Songs without stems fade as usual.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub by_stems: bool,
 }
 
 fn unchanged() -> f32 {
@@ -62,6 +66,7 @@ impl Mix {
                 length_beats,
                 overlap_beats: 0.0,
                 volume: 1.0,
+                by_stems: false,
             })
         };
         let parts: Result<Vec<_>, ModelError> = songs.iter().enumerate().map(part).collect();
@@ -133,25 +138,64 @@ impl Mix {
         starts
     }
 
-    /// `position` in beats since the start of the part.
-    pub fn gain(&self, part: usize, position: f64) -> PartGain {
+    /// `position` in beats since the start of the part. With `has_stems` without
+    /// what [`Self::stem_fades`] does.
+    pub fn gain(&self, part: usize, position: f64, has_stems: bool) -> PartGain {
         let MixPart {
             length_beats: length,
             volume,
             ..
         } = self.parts[part];
-        let fade_in = if part > 0 {
-            self.parts[part].overlap_beats
-        } else {
-            0.0
+        let overlap = |part: usize| match self.parts.get(part) {
+            Some(part) if !(has_stems && part.by_stems) => part.overlap_beats,
+            _ => 0.0,
         };
-        let fade_out = self.parts.get(part + 1).map_or(0.0, |p| p.overlap_beats);
+        let fade_in = if part > 0 { overlap(part) } else { 0.0 };
+        let fade_out = overlap(part + 1);
         let up = fade(position, fade_in);
         let down = fade(length - position, fade_out);
         PartGain {
             bass: up.bass * down.bass * volume,
             rest: up.rest * down.rest * volume,
         }
+    }
+
+    /// Volume of every stem of a part over the beats since its start, as pairs of
+    /// both. Empty if no transition goes by stems.
+    pub fn stem_fades(&self, part: usize) -> [Vec<(f64, f32)>; 4] {
+        // The new beat comes first and the old singer leaves last.
+        let window = |stem| match stem {
+            Stem::Drums => (0.0, 0.25),
+            Stem::Other => (0.25, 0.75),
+            Stem::Bass => (0.45, 0.55),
+            Stem::Vocals => (0.6, 0.9),
+        };
+        let length = |part: usize| {
+            let part = self.parts.get(part).filter(|p| p.by_stems);
+            part.map(|p| p.overlap_beats).filter(|beats| *beats > 0.0)
+        };
+        let fade_in = length(part).filter(|_| part > 0);
+        let fade_out = length(part + 1);
+        let end = self.parts[part].length_beats;
+        const STEPS: u32 = 12;
+        Stem::ALL.map(|stem| {
+            let (from, to) = window(stem);
+            let steps = (0..=STEPS).map(|i| f64::from(i) / f64::from(STEPS));
+            let points = |start: f64, length: f64, down: bool| {
+                steps.clone().map(move |x| {
+                    let beat = start + (from + (to - from) * x) * length;
+                    // The sum of both songs stays equally loud.
+                    let x = if down { 1.0 - x } else { x };
+                    (beat, (x * std::f64::consts::FRAC_PI_2).sin() as f32)
+                })
+            };
+            let up = fade_in.map(|length| points(0.0, length, false));
+            let down = fade_out.map(|length| points(end - length, length, true));
+            up.into_iter()
+                .flatten()
+                .chain(down.into_iter().flatten())
+                .collect()
+        })
     }
 
     /// Tempo of the whole mix, with the start of the first part at time 0.
@@ -365,6 +409,45 @@ mod tests {
     }
 
     #[test]
+    fn stems_change_over_one_after_the_other() {
+        let songs = [song(120.0), song(120.0), song(120.0)];
+        let mut mix = Mix::of_whole_songs(&songs.each_ref(), 4).unwrap();
+        assert!(mix.stem_fades(0).iter().all(Vec::is_empty));
+        mix.parts[1].by_stems = true;
+        let length = mix.parts[0].length_beats;
+        let (old, new) = (mix.stem_fades(0), mix.stem_fades(1));
+        let at = |beat: f64| {
+            let gain = |fades: &[Vec<_>; 4], beat| {
+                fades.each_ref().map(|f| crate::curve_at(f, beat).unwrap())
+            };
+            (gain(&old, length - 16.0 + beat), gain(&new, beat))
+        };
+        // Drums, bass, vocals, other.
+        assert_eq!(at(0.0), ([1.0; 4], [0.0; 4]));
+        assert_eq!(at(4.0).1, [1.0, 0.0, 0.0, 0.0]);
+        assert_eq!(at(9.0).1[..3], [1.0, 1.0, 0.0]);
+        let end = at(16.0).0;
+        assert!(end.iter().all(|g| *g < 1e-6));
+        for i in 0..=32 {
+            let (old, new) = at(f64::from(i) / 2.0);
+            for (a, b) in old.iter().zip(new) {
+                assert!((a.hypot(b) - 1.0).abs() < 0.01);
+            }
+        }
+        // The usual fade then does nothing, except for songs without stems and in
+        // the next transition.
+        assert_eq!(mix.gain(1, 3.0, true).rest, 1.0);
+        assert!(mix.gain(1, 3.0, false).rest < 0.5);
+        let last = mix.parts[1].length_beats;
+        assert!(mix.gain(1, last, true).rest < 1e-6);
+        // Kept in the library, and older mixes can still be read.
+        let text = serde_json::to_string(&mix).unwrap();
+        assert_eq!(serde_json::from_str::<Mix>(&text).unwrap(), mix);
+        let old = text.replace(",\"by_stems\":true", "");
+        assert!(!serde_json::from_str::<Mix>(&old).unwrap().parts[1].by_stems);
+    }
+
+    #[test]
     fn mix_counts_from_bar_one_if_the_song_starts_on_the_beat() {
         // Found a hair late, so the song starts at beat -0.000136.
         let mut first = song(120.0);
@@ -384,11 +467,14 @@ mod tests {
         let (a, b) = (song(120.0), song(120.0));
         let mix = Mix::of_whole_songs(&[&a, &b], 4).unwrap();
         let length = mix.parts[0].length_beats;
-        assert_eq!(mix.gain(0, 0.0).rest, 1.0);
-        assert_eq!(mix.gain(1, 100.0).bass, 1.0);
+        assert_eq!(mix.gain(0, 0.0, false).rest, 1.0);
+        assert_eq!(mix.gain(1, 100.0, false).bass, 1.0);
         for i in 0..=16 {
             let beat = f64::from(i);
-            let (old, new) = (mix.gain(0, length - 16.0 + beat), mix.gain(1, beat));
+            let (old, new) = (
+                mix.gain(0, length - 16.0 + beat, false),
+                mix.gain(1, beat, false),
+            );
             assert!((old.rest.hypot(new.rest) - 1.0).abs() < 1e-5);
             assert!((old.bass.hypot(new.bass) - 1.0).abs() < 1e-5);
             if i != 8 {
