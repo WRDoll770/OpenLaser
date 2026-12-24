@@ -184,19 +184,20 @@ impl App {
 
     fn shapes(&mut self, ui: &mut Ui) {
         ui.heading("Formen");
-        let mut shapes: Vec<_> = self
-            .session
-            .project()
-            .shapes
-            .values()
-            .map(|s| (s.id, s.name.clone()))
-            .collect();
-        shapes.sort_by(|a, b| a.1.cmp(&b.1));
+        let mut shapes: Vec<_> = self.session.project().shapes.values().cloned().collect();
+        shapes.sort_by(|a, b| a.name.cmp(&b.name));
         let mut remove = None;
-        for (id, name) in shapes {
+        for shape in shapes {
+            let id = shape.id;
             let on = self.session.is_live(id);
-            let size = Vec2::new(ui.available_width(), 34.0);
-            let response = ui.add_sized(size, Button::new(name).selected(on));
+            let response = ui
+                .horizontal(|ui| {
+                    let (rect, picture) = ui.allocate_exact_size(Vec2::splat(44.0), Sense::click());
+                    preview::thumbnail(ui.painter(), rect, &shape);
+                    let button = Button::new(&shape.name).selected(on).truncate();
+                    picture | ui.add_sized(ui.available_size(), button)
+                })
+                .inner;
             if response.clicked() {
                 self.session.toggle_live(id);
             }

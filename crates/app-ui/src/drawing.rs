@@ -116,7 +116,7 @@ impl Drawing {
         };
         for stroke in &self.strokes {
             if let Some(path) = self.smoothing.apply(&stroke.raw, stroke.color) {
-                crate::preview::draw_path(&painter, &path, place);
+                crate::preview::draw_path(&painter, &path, 2.0, place);
             }
         }
         let raw: Vec<_> = self.current.iter().map(place).collect();

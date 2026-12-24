@@ -1,7 +1,9 @@
 //! Draws what an interface sends to its laser, or would send if it were armed.
 
 use core_model::{Color, Geometry, Point, SafetyZone, VectorPath};
-use eframe::egui::{Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2};
+use eframe::egui::{
+    self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
+};
 use laser_engine::LaserPoint;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -91,11 +93,21 @@ fn on_screen(color: Color) -> Color32 {
     Color32::from_rgb(channel(color.r), channel(color.g), channel(color.b))
 }
 
-/// Draws a path as stored, without going through the laser engine. Covers what
-/// hand drawing produces.
-pub fn draw_path(painter: &Painter, path: &VectorPath, place: impl Fn(&Point) -> Pos2) {
+/// Small picture of a stored shape.
+pub fn thumbnail(painter: &Painter, rect: Rect, shape: &core_model::Shape) {
+    painter.rect_filled(rect, 3.0, Color32::BLACK);
+    let painter = painter.with_clip_rect(rect);
+    let half = rect.width().min(rect.height()) / 2.0 - 2.0;
+    let place = |p: &Point| rect.center() + egui::vec2(p.x, -p.y) * half;
+    for path in &shape.paths {
+        draw_path(&painter, path, 1.3, place);
+    }
+}
+
+/// Draws a path as stored, without going through the laser engine.
+pub fn draw_path(painter: &Painter, path: &VectorPath, width: f32, place: impl Fn(&Point) -> Pos2) {
     let color = on_screen(path.color);
-    let stroke = Stroke::new(2.0, color);
+    let stroke = Stroke::new(width, color);
     match &path.geometry {
         Geometry::Polyline { points } => {
             painter.line(points.iter().map(place).collect(), stroke);
@@ -106,8 +118,14 @@ pub fn draw_path(painter: &Painter, path: &VectorPath, place: impl Fn(&Point) ->
                 stroke,
             ));
         }
-        Geometry::BeamFan { from, .. } => {
-            painter.circle_filled(place(from), 4.0, color);
+        Geometry::BeamFan { from, to, count } => {
+            let steps = f32::from(count.saturating_sub(1).max(1));
+            for i in 0..*count {
+                let at = f32::from(i) / steps;
+                let point =
+                    Point::new(from.x + (to.x - from.x) * at, from.y + (to.y - from.y) * at);
+                painter.circle_filled(place(&point), width * 1.5, color);
+            }
         }
         Geometry::Circle { center, radius } => {
             let edge = place(&Point::new(center.x + radius, center.y));
