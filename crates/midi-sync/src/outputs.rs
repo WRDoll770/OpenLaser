@@ -107,13 +107,13 @@ impl Ports for SystemPorts {
 /// An output of our own that other programs on this computer can listen to.
 /// Windows has no such thing.
 #[cfg(unix)]
-fn open_virtual() -> Option<MidiOutputConnection> {
+fn open_virtual(name: &str) -> Option<MidiOutputConnection> {
     use midir::os::unix::VirtualOutput;
-    MidiOutput::new(NAME).ok()?.create_virtual(NAME).ok()
+    MidiOutput::new(NAME).ok()?.create_virtual(name).ok()
 }
 
 #[cfg(not(unix))]
-fn open_virtual() -> Option<MidiOutputConnection> {
+fn open_virtual(_name: &str) -> Option<MidiOutputConnection> {
     None
 }
 
@@ -128,15 +128,20 @@ pub struct MidiOutputs {
 
 impl MidiOutputs {
     /// Call it on the main thread. `epoch` is the zero of the common clock.
-    /// `report` gets [`Event::Outputs`].
-    pub fn start(epoch: Instant, report: impl Fn(Event) + Send + 'static) -> Result<Self, String> {
+    /// `report` gets [`Event::Outputs`]. Other programs see `name`, usually
+    /// [`crate::NAME`].
+    pub fn start(
+        name: &str,
+        epoch: Instant,
+        report: impl Fn(Event) + Send + 'static,
+    ) -> Result<Self, String> {
         let (orders, incoming) = channel();
         let ports = SystemPorts {
             client: MidiOutput::new(NAME).map_err(|e| e.to_string())?,
             wanted: Vec::new(),
             orders: orders.clone(),
         };
-        let own = open_virtual();
+        let own = open_virtual(name);
         let (wanted, changes) = channel();
         let sender = std::thread::Builder::new()
             .name("midi out".into())

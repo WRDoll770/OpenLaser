@@ -488,7 +488,9 @@ impl App {
         let (rect, response) = ui.allocate_exact_size(ui.available_size(), sense);
         self.space.shown = rect;
         let lasers = self.lasers();
-        self.move_things(ui, &response, &lasers);
+        // In show mode only the camera moves.
+        let locked = self.session.show_mode();
+        self.move_things(ui, &response, if locked { &[] } else { &lasers });
         let lasers = self.lasers();
         let lens = self.space.camera.lens(rect);
 
@@ -521,13 +523,17 @@ impl App {
         }
         painter.add(Shape::mesh(mesh));
         for laser in &lasers {
-            let selected = self.space.selected == Some(laser.id);
+            let selected = !locked && self.space.selected == Some(laser.id);
             draw_laser(&painter, &lens, laser, selected);
         }
         if !armed && !lasers.is_empty() {
             blackout_badge(&painter, rect);
         }
-        let hint = "Laser ziehen: verschieben · mit Umschalt: Höhe · sonst Ziehen: drehen · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom";
+        let hint = if locked {
+            "Ziehen: drehen · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
+        } else {
+            "Laser ziehen: verschieben · mit Umschalt: Höhe · sonst Ziehen: drehen · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
+        };
         let font = FontId::proportional(11.0);
         let place = rect.left_bottom() + vec2(8.0, -6.0);
         painter.text(
@@ -542,7 +548,8 @@ impl App {
             ui.place(area, |ui: &mut Ui| {
                 ui.vertical_centered(|ui| {
                     ui.label("Hier steht noch kein Laser.");
-                    if ui.button("Für jedes Interface einen aufstellen").clicked() {
+                    let place = "Für jedes Interface einen aufstellen";
+                    if !locked && ui.button(place).clicked() {
                         self.place_all();
                     }
                 })

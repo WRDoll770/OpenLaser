@@ -8,8 +8,9 @@ use midir::{Ignore, MidiInput, MidiInputConnection};
 
 use crate::{Message, Thru, Tick, TimecodeReader};
 
-/// Name shown to other programs.
-pub(crate) const NAME: &str = "OpenLaser";
+/// Name shown to other programs. Names that begin with it are never taken for
+/// devices.
+pub const NAME: &str = "OpenLaser";
 pub(crate) const SCAN_EVERY: Duration = Duration::from_secs(1);
 
 #[derive(Debug, Clone, PartialEq)]
@@ -161,10 +162,11 @@ fn callback(report: impl Fn(Event), thru: Option<Thru>) -> impl FnMut(u64, &[u8]
 fn open_virtual(
     report: impl Fn(Event) + Send + 'static,
     thru: Option<Thru>,
+    name: &str,
 ) -> Option<MidiInputConnection<()>> {
     use midir::os::unix::VirtualInput;
     let client = new_client().ok()?;
-    client.create_virtual(NAME, callback(report, thru), ()).ok()
+    client.create_virtual(name, callback(report, thru), ()).ok()
 }
 
 /// All MIDI inputs of the computer, open until dropped.
@@ -177,8 +179,10 @@ pub struct MidiInputs {
 
 impl MidiInputs {
     /// Call it on the main thread. `report` is called on several threads and must
-    /// not wait for long. Timecode goes to `thru` as well. Fails if the system has no MIDI at all.
+    /// not wait for long. Timecode goes to `thru` as well. Fails if the system has no
+    /// MIDI at all. Other programs see `name`, usually [`NAME`].
     pub fn start(
+        name: &str,
         report: impl Fn(Event) + Clone + Send + 'static,
         thru: Option<Thru>,
     ) -> Result<Self, String> {
@@ -188,7 +192,7 @@ impl MidiInputs {
             thru: thru.clone(),
         };
         #[cfg(unix)]
-        let own_input = open_virtual(report.clone(), thru);
+        let own_input = open_virtual(report.clone(), thru, name);
         let (quit, end) = channel();
         let thread = std::thread::Builder::new()
             .name("midi devices".into())

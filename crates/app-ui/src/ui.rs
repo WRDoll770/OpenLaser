@@ -18,6 +18,7 @@ use crate::midi::MidiWindow;
 use crate::mixes::MixWindow;
 use crate::preview;
 use crate::session::Session;
+use crate::show_mode::ShowMode;
 use crate::space::Space;
 use crate::stem_lanes::StemLanes;
 use crate::stems::StemWindow;
@@ -46,6 +47,7 @@ pub struct App {
     pub(crate) stem_lanes: StemLanes,
     pub(crate) timecode: TimecodeWindow,
     pub(crate) space: Space,
+    pub(crate) show_mode: ShowMode,
 }
 
 impl App {
@@ -68,6 +70,7 @@ impl App {
             stem_lanes: StemLanes::default(),
             timecode: TimecodeWindow::default(),
             space: Space::default(),
+            show_mode: ShowMode::default(),
         }
     }
 
@@ -79,7 +82,10 @@ impl App {
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
-        self.take_files(ui);
+        let locked = self.session.show_mode();
+        if !locked {
+            self.take_files(ui);
+        }
         self.keyboard(ui);
         let top = Panel::top("top").show(ui, |ui| self.top_bar(ui));
         if let Some(problem) = self.session.save_problem() {
@@ -87,6 +93,11 @@ impl App {
             Panel::top("unsaved").show(ui, |ui| {
                 ui.colored_label(ui.visuals().warn_fg_color, text);
             });
+        }
+        // Leaving it with a button in the top bar still draws it once more.
+        if locked {
+            self.show_mode(ui);
+            return;
         }
         Panel::bottom("player").show(ui, |ui| self.player_bar(ui));
         self.timeline(ui);
@@ -106,14 +117,7 @@ impl App {
                 .default_size(430.0)
                 .show(ui, |ui| self.draw_panel(ui));
         }
-        egui::CentralPanel::default().show(ui, |ui| {
-            self.space_tools(ui);
-            if self.space.open {
-                self.space_view(ui);
-            } else {
-                self.previews(ui);
-            }
-        });
+        egui::CentralPanel::default().show(ui, |ui| self.stage_view(ui));
         self.midi_window(ui, top.response.rect.bottom());
         self.mix_window(ui, top.response.rect.bottom());
         self.stem_window(ui, top.response.rect.bottom());
@@ -123,10 +127,24 @@ impl App {
         // An edit ends when mouse and keyboard let go of the control.
         let ctx = ui.ctx();
         if !ctx.input(|i| i.pointer.any_down()) && !ctx.text_edit_focused() {
-            self.session.commit_draft();
-            self.commit_grid();
-            self.commit_stems();
-            self.commit_laser();
+            self.finish_edits();
+        }
+    }
+
+    pub(crate) fn finish_edits(&mut self) {
+        self.session.commit_draft();
+        self.commit_grid();
+        self.commit_stems();
+        self.commit_laser();
+    }
+
+    /// What the lasers show, flat or in 3D.
+    pub(crate) fn stage_view(&mut self, ui: &mut Ui) {
+        self.space_tools(ui);
+        if self.space.open {
+            self.space_view(ui);
+        } else {
+            self.previews(ui);
         }
     }
 
@@ -157,7 +175,7 @@ impl App {
         if blackout {
             self.session.control().rig.engine.blackout();
         }
-        if typing {
+        if typing || self.session.show_mode() {
             return;
         }
         // Redo first: the plain shortcut would also match with Shift held.
@@ -213,17 +231,22 @@ impl App {
                 ui.label(RichText::new("Laser aus").size(18.0));
             }
             ui.separator();
-            if ui.button("Rückgängig").clicked() {
-                self.session.undo();
+            if self.session.show_mode() {
+                self.leave_button(ui);
+            } else {
+                self.show_mode_button(ui);
+                if ui.button("Rückgängig").clicked() {
+                    self.session.undo();
+                }
+                if ui.button("Wiederholen").clicked() {
+                    self.session.redo();
+                }
+                self.stem_button(ui);
+                self.midi_button(ui);
+                self.timecode_button(ui);
+                self.library_menu(ui);
+                self.assistant_button(ui);
             }
-            if ui.button("Wiederholen").clicked() {
-                self.session.redo();
-            }
-            self.stem_button(ui);
-            self.midi_button(ui);
-            self.timecode_button(ui);
-            self.library_menu(ui);
-            self.assistant_button(ui);
             if let Some(error) = self.session.error.clone() {
                 ui.separator();
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -409,7 +432,7 @@ impl App {
         }
     }
 
-    fn show_drawing_live(&mut self) {
+    pub(crate) fn show_drawing_live(&mut self) {
         let shape = self
             .drawing
             .as_ref()

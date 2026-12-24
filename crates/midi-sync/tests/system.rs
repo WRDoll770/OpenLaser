@@ -9,15 +9,21 @@ use core_model::{CueNote, MidiSettings, SendTimecode, Transport};
 use midi_sync::{Event, Message, MidiInputs, MidiOutputs, Note, Song, Tick, TimecodeReader};
 use midir::{Ignore, MidiInput, MidiOutput};
 
+/// Never the one of an app that is open on the same computer.
+fn own_name(what: &str) -> String {
+    format!("{} Test {what} {}", midi_sync::NAME, std::process::id())
+}
+
 #[test]
 fn other_programs_can_play_to_us() {
+    let name = own_name("in");
     let (tx, rx) = channel();
-    let _inputs = MidiInputs::start(move |event| drop(tx.send(event)), None).unwrap();
+    let _inputs = MidiInputs::start(&name, move |event| drop(tx.send(event)), None).unwrap();
     let out = MidiOutput::new("test").unwrap();
     let ports = out.ports();
     let port = ports
         .iter()
-        .find(|p| out.port_name(p).is_ok_and(|n| n.contains("OpenLaser")))
+        .find(|p| out.port_name(p).is_ok_and(|n| n.contains(&name)))
         .expect("our input is visible");
     let mut out = out.connect(port, "test").unwrap();
     out.send(&[0x91, 60, 100]).unwrap();
@@ -33,14 +39,15 @@ fn other_programs_can_play_to_us() {
 
 #[test]
 fn other_programs_can_listen_to_us() {
+    let name = own_name("out");
     let epoch = Instant::now();
-    let mut outputs = MidiOutputs::start(epoch, |_| {}).unwrap();
+    let mut outputs = MidiOutputs::start(&name, epoch, |_| {}).unwrap();
     let mut listener = MidiInput::new("test").unwrap();
     listener.ignore(Ignore::None);
     let ports = listener.ports();
     let port = ports
         .iter()
-        .find(|p| listener.port_name(p).is_ok_and(|n| n.contains("OpenLaser")))
+        .find(|p| listener.port_name(p).is_ok_and(|n| n.contains(&name)))
         .expect("our output is visible");
     let (tx, rx) = channel();
     let hear =
