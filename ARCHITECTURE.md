@@ -21,7 +21,7 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 | `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang, gehaltene Formen | `core-model` | vorhanden |
 | `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | vorhanden |
 | `analysis-offline` | Tempo-Map, Stems über ONNX (`ort`), Übergänge | `core-model` | Phase 2 bis 4 |
-| `mcp-server` | MCP über stdio oder lokales HTTP, abschaltbar | `core-model` | Phase 4 |
+| `mcp-server` | Zugang für KI-Assistenten (MCP über stdio), abschaltbar | `core-model` | vorhanden |
 
 Crates werden angelegt, sobald ihr Arbeitspaket beginnt. `show-control` kommt gegenüber dem Briefing dazu, damit der automatische Show-Ablauf ohne Audio- und MIDI-Hardware testbar ist. Außer `app-ui` kennt kein Crate ein anderes als `core-model`.
 
@@ -64,6 +64,13 @@ Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songpositi
 - Bleibt der Timecode 150 ms aus, pausiert der Song. Bei mehreren Quellen zählt die erste, bis sie eine Sekunde still ist.
 - **Ausgang:** Ein eigener Thread sendet Timecode (die Stelle im Song oder den eingehenden unverändert) und die Noten der Cues. Er schaut jede Millisekunde nach. Pause, Sprung und gelöschte Cues beenden klingende Noten.
 - Die Ein- und Ausgänge der App selbst werden nie als Geräte benutzt, sonst liefe alles im Kreis.
+
+### KI-Zugang (MCP)
+
+- Der Assistent startet `openlaser --mcp`. Dieses Hilfsprogramm hat kein Fenster, spricht MCP über stdin und stdout (`rmcp`, alte und neue Protokollversionen) und reicht jeden Aufruf an die laufende App weiter.
+- Die App lauscht nur, wenn der Zugang eingeschaltet ist, und nur auf `127.0.0.1`. Port und ein zufälliges Kennwort stehen in einer Datei neben der Library, die nur der eigene Benutzer lesen kann. Webseiten und andere Benutzer kommen so nicht heran.
+- `plan` macht aus einem Aufruf einen `Step`. Änderungen laufen als `Command` durch die `History`, Undo geht also immer. Live gezeigte Formen gehen nach höchstens 30 s von selbst aus, das überwacht der Show-Thread.
+- Es gibt kein Werkzeug zum Scharfschalten. Ein Backup kann den Zugang nicht einschalten.
 
 ### Sync-Offset pro Interface
 

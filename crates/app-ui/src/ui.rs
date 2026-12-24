@@ -95,6 +95,7 @@ impl App {
         self.midi_window(ui, top.response.rect.bottom());
         self.mix_window(ui, top.response.rect.bottom());
         self.timecode_window(ui, top.response.rect.bottom());
+        self.assistant_window(ui, top.response.rect.bottom());
 
         // An edit ends when mouse and keyboard let go of the control.
         let ctx = ui.ctx();
@@ -196,6 +197,7 @@ impl App {
             self.midi_button(ui);
             self.timecode_button(ui);
             self.library_menu(ui);
+            self.assistant_button(ui);
             if let Some(error) = self.session.error.clone() {
                 ui.separator();
                 ui.colored_label(ui.visuals().error_fg_color, error);

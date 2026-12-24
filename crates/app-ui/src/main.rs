@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod analysis;
+mod assistant;
 mod cues;
 mod drawing;
 mod file_dialog;
@@ -14,20 +15,39 @@ mod timecode;
 mod timeline;
 mod ui;
 
+use std::path::PathBuf;
+
 use eframe::egui;
 
 /// `OPENLASER_LIBRARY` picks another file, for example for a second show.
-fn open_session() -> session::Session {
+fn library() -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("OPENLASER_LIBRARY") {
-        return session::Session::open(path.as_ref());
+        return Some(path.into());
     }
-    match directories::ProjectDirs::from("", "", "OpenLaser") {
-        Some(dirs) => session::Session::open(&dirs.data_dir().join("library.sqlite")),
+    let dirs = directories::ProjectDirs::from("", "", "OpenLaser")?;
+    Some(dirs.data_dir().join("library.sqlite"))
+}
+
+fn open_session() -> session::Session {
+    match library() {
+        Some(library) => session::Session::open(&library),
         None => session::Session::unsaved("Kein Benutzerordner gefunden."),
     }
 }
 
 fn main() -> eframe::Result {
+    // Started by an AI assistant: no window, only a go-between to the running app.
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|a| a == assistant::ARGUMENT)
+    {
+        let file = assistant::address_file(&library().unwrap_or_default());
+        if let Err(error) = mcp_server::run_helper(&file) {
+            eprintln!("{error}");
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([1280.0, 800.0])

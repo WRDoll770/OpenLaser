@@ -10,8 +10,8 @@ use std::sync::{Arc, MutexGuard};
 use audio_engine::{AudioError, DeckState, MixInput, probe, render_mix};
 use core_model::{
     AnalysisState, Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo,
-    Mix, Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe, Targets,
-    TempoMap, VectorPath, Waveform,
+    Mix, ModelError, Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe,
+    Targets, TempoMap, VectorPath, Waveform,
 };
 use laser_engine::{DriverRegistry, EngineError};
 use show_control::Trigger;
@@ -21,6 +21,7 @@ use storage::{
 };
 
 use crate::analysis::{Analyzer, Job, Loudness};
+use crate::assistant::Assistant;
 use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
 
 /// Quick effects for all live shapes.
@@ -106,6 +107,7 @@ pub struct Session {
     history: History,
     // Dropped before the control that it works on.
     show_thread: Option<ShowThread>,
+    pub assistant: Assistant,
     control: SharedControl,
     pub drivers: DriverRegistry,
     /// Settings each running interface was last given.
@@ -191,6 +193,7 @@ impl Session {
                 let is_new = project.is_none();
                 let mut session = Self::with_project(project.unwrap_or_else(starter_project));
                 session.autosave = Some(autosave);
+                session.assistant = Assistant::new(library);
                 session.audio_dir = library.parent().map(|dir| dir.join("Songs"));
                 if is_new {
                     session.save();
@@ -220,6 +223,7 @@ impl Session {
         let mut session = Self {
             history: History::new(project),
             show_thread: None,
+            assistant: Assistant::default(),
             control: SharedControl::new(),
             drivers: DriverRegistry::with_builtin(),
             running: BTreeMap::new(),
@@ -539,6 +543,7 @@ impl Session {
         self.poll_mix();
         self.poll_backup();
         self.poll_analysis();
+        self.poll_assistant();
         let mut control = self.control.lock();
         control.rig.poll();
         if let Some(error) = control.rig.error.take() {
@@ -680,14 +685,21 @@ impl Session {
     }
 
     fn run(&mut self, command: Command) {
-        match self.history.execute(command) {
-            Ok(()) => {
-                self.error = None;
-                self.save();
-            }
-            Err(e) => self.error = Some(e.to_string()),
+        // Beforehand, because the lasers may turn down what the project allows.
+        self.error = None;
+        if let Err(e) = self.try_run(command) {
+            self.error = Some(e.to_string());
+        }
+    }
+
+    /// Leaves it to the caller to tell somebody about the error.
+    pub fn try_run(&mut self, command: Command) -> Result<(), ModelError> {
+        let result = self.history.execute(command);
+        if result.is_ok() {
+            self.save();
         }
         self.project_changed();
+        result
     }
 
     pub fn undo(&mut self) {

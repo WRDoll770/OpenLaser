@@ -7,10 +7,10 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 use audio_engine::{AudioPlayer, PlayerEvent};
-use core_model::{Effects, LaserCue, Project, Shape, Song, SongId, Targets, Transport};
+use core_model::{Effects, LaserCue, Project, Shape, ShowAction, Song, SongId, Targets, Transport};
 use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
 use midi_sync::{Event, InputInfo, Message, MidiInputs, MidiOutputs, Note};
-use show_control::{Rig, ShowControl, Trigger};
+use show_control::{Rig, ShowControl, ShowError, Trigger};
 
 use crate::timecode::{TimecodeInput, follow_timecode};
 
@@ -29,6 +29,9 @@ pub struct Stage {
     pub sound_problem: Option<String>,
     pub midi: MidiState,
     pub timecode: TimecodeInput,
+    /// Shapes that go out by themselves, and when.
+    timed: Vec<(Trigger, f64)>,
+    timed_count: u32,
     /// `None` without MIDI.
     pub midi_out: Option<MidiOutputs>,
     transport: Transport,
@@ -48,6 +51,8 @@ impl Stage {
             sound_problem: None,
             midi: MidiState::default(),
             timecode: TimecodeInput::default(),
+            timed: Vec::new(),
+            timed_count: 0,
             midi_out: None,
             transport: Transport::default(),
             error: None,
@@ -115,6 +120,30 @@ impl Stage {
             .map_err(EngineError::from)
             .and_then(|show| self.engine.set_show(show));
         self.report(result);
+    }
+}
+
+/// Shows a shape that goes out by itself.
+pub fn show_for(control: &mut Control, action: &ShowAction, seconds: f64) -> Result<(), ShowError> {
+    let stage = &mut control.rig;
+    stage.timed_count = stage.timed_count.wrapping_add(1);
+    let trigger = Trigger::Timed(stage.timed_count);
+    let end_s = stage.engine.epoch().elapsed().as_secs_f64() + seconds;
+    stage.timed.push((trigger, end_s));
+    control.perform(trigger, action)
+}
+
+fn end_timed(control: &mut Control, now_s: f64) {
+    let mut ended = Vec::new();
+    control.rig.timed.retain(|(trigger, end_s)| {
+        let goes_on = now_s < *end_s;
+        if !goes_on {
+            ended.push(*trigger);
+        }
+        goes_on
+    });
+    for trigger in ended {
+        control.release(trigger);
     }
 }
 
@@ -332,6 +361,46 @@ fn run(control: &SharedControl, incoming: &Receiver<Input>) {
         let mut control = control.lock();
         control.rig.poll();
         let now_s = control.rig.engine.epoch().elapsed().as_secs_f64();
+        end_timed(&mut control, now_s);
         follow_timecode(&mut control, now_s);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timed_shape_goes_out_by_itself() {
+        let shared = SharedControl::new();
+        let mut control = shared.lock();
+        let shape = Shape::new(
+            "Kreis",
+            vec![core_model::VectorPath {
+                color: core_model::Color::WHITE,
+                geometry: core_model::Geometry::Circle {
+                    center: Default::default(),
+                    radius: 0.5,
+                },
+            }],
+        );
+        let action = ShowAction::HoldShape {
+            shape: shape.id,
+            effects: Effects::default(),
+            targets: Targets::All,
+        };
+        let mut project = Project::default();
+        project.shapes.insert(shape.id, shape);
+        control.set_project(Arc::new(project));
+        let now_s = control.rig.engine.epoch().elapsed().as_secs_f64();
+        show_for(&mut control, &action, 5.0).unwrap();
+        show_for(&mut control, &action, 20.0).unwrap();
+        let held = |control: &Control| [1, 2].map(|n| control.is_held(Trigger::Timed(n)));
+        end_timed(&mut control, now_s + 4.0);
+        assert_eq!(held(&control), [true, true]);
+        end_timed(&mut control, now_s + 10.0);
+        assert_eq!(held(&control), [false, true]);
+        end_timed(&mut control, now_s + 30.0);
+        assert_eq!(held(&control), [false, false]);
     }
 }

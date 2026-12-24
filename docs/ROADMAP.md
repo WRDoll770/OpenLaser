@@ -37,7 +37,7 @@ Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4
 
 - [ ] Automatische, editierbare Übergänge
 - [x] MTC-Eingang mit Drift-Korrektur, MTC-Ausgang (Thru oder selbst erzeugt), MIDI-Noten als Ausgang
-- [ ] MCP-Server, abschaltbar
+- [x] MCP-Server, abschaltbar
 
 ## Unabhängig von den Phasen: Treiber
 
