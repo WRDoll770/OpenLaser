@@ -17,6 +17,7 @@ mod engine;
 mod frame;
 mod optimizer;
 mod paths;
+mod preview;
 mod safety;
 mod scene;
 mod worker;

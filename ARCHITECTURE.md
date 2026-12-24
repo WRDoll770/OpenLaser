@@ -16,7 +16,7 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 | `core-model` | Datenmodell, Tempo-Map, Commands, Undo/Redo. Kein I/O, keine Threads. | – | vorhanden |
 | `laser-engine` | Effekte, Point-Optimizer, Safety-Guard, Treiber-Schnittstelle, ein Ausgabe-Thread pro Interface | `core-model` | vorhanden |
 | `storage` | SQLite-Library, Autosave, Export und Import | `core-model` | Phase 1 |
-| `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Phase 1 |
+| `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Fenster vorhanden, wächst mit |
 | `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload | `core-model` | Phase 2 |
 | `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang | `core-model` | Phase 2 |
 | `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | Phase 2 (Noten), 4 (MTC) |
@@ -70,6 +70,10 @@ Szene → Effekte → Geometrie-Korrektur → PointOptimizer → SafetyGuard →
 - **`SafeFrame`** kann nur der Guard erzeugen, und Treiber nehmen nichts anderes an.
 - **Start im Dunkeln:** Licht gibt es erst nach `arm()`. Pause schaltet die Song-Cues dunkel, damit kein Strahl stehen bleibt.
 
+### Vorschau
+
+Die Oberfläche zeigt genau die Bilder, die den Safety-Guard verlassen haben. Der Laser-Thread reicht sie in vier festen Puffern weiter, die im Kreis laufen. Kommt die Oberfläche nicht nach, werden Bilder ausgelassen, der Laser wartet nie.
+
 ### Treiber
 
 Hardware gibt es noch keine, mehrere Treiber sollen folgen. Ein neuer Treiber besteht aus:
@@ -79,6 +83,12 @@ Hardware gibt es noch keine, mehrere Treiber sollen folgen. Ein neuer Treiber be
 3. einem Aufruf von `DriverRegistry::register`
 
 Im Projekt steht pro Interface nur `driver.id` mit freien Optionen wie `address`. Kandidaten sind das eigene Interface, Ether Dream und IDN.
+
+## Oberfläche
+
+`session.rs` enthält den Zustand ohne Zeichnen: Nach jeder Änderung, auch nach Undo, gleicht es die Laser-Engine mit dem Projekt ab. `ui.rs` zeichnet nur. Ein Regler wirkt beim Ziehen sofort auf den Laser, wird aber erst beim Loslassen ein `Command` und damit ein einzelner Undo-Schritt.
+
+Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewertet. So kann die Leertaste nie „Scharf schalten“ auslösen.
 
 ## Datenmodell
 

@@ -7,6 +7,7 @@ use rtrb::Consumer;
 use crate::device::LaserDevice;
 use crate::optimizer::PointOptimizer;
 use crate::paths::PathBuffer;
+use crate::preview::PreviewWriter;
 use crate::safety::SafetyGuard;
 use crate::scene::{LiveShape, Scene, Show, Transport};
 
@@ -78,6 +79,7 @@ pub(crate) struct Worker {
     messages: Consumer<Message>,
     armed: Arc<AtomicBool>,
     counters: Arc<Counters>,
+    preview: PreviewWriter,
     scene: Scene,
     paths: PathBuffer,
     optimizer: PointOptimizer,
@@ -95,6 +97,7 @@ impl Worker {
         messages: Consumer<Message>,
         armed: Arc<AtomicBool>,
         counters: Arc<Counters>,
+        preview: PreviewWriter,
     ) -> Self {
         Self {
             config,
@@ -102,6 +105,7 @@ impl Worker {
             messages,
             armed,
             counters,
+            preview,
             scene: Scene::new(),
             paths: PathBuffer::new(),
             optimizer: PointOptimizer::new(),
@@ -168,6 +172,7 @@ impl Worker {
         if self.device.send(&frame).is_err() {
             return self.connection_lost(now_s);
         }
+        self.preview.publish(&frame);
         self.counters.frames.fetch_add(1, Relaxed);
         self.stream_s = Some(end_s);
         (end_s - now_s - BUFFER_S).max(0.0)
@@ -278,6 +283,7 @@ mod tests {
             rx,
             armed.clone(),
             counters.clone(),
+            crate::preview::channel().0,
         );
         (worker, tx, armed, counters)
     }
