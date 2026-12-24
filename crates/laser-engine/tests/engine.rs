@@ -62,6 +62,20 @@ fn several_interfaces_run_independently_and_need_arming() {
     assert!(engine.stats(configs[0].id).unwrap().connected);
     assert!(!engine.stats(configs[2].id).unwrap().connected);
 
+    // Added later, still gets what is already on. The preview shows real output.
+    let late = InterfaceConfig::new("late");
+    engine
+        .live_on(1, beam_fan(), Effects::default(), &Targets::All)
+        .unwrap();
+    engine
+        .add_interface(late.clone(), Box::new(SimulatedDevice::default()))
+        .unwrap();
+    sleep(Duration::from_millis(100));
+    assert!(engine.preview(late.id).iter().any(|p| p.color.is_lit()));
+    engine.blackout();
+    sleep(Duration::from_millis(100));
+    assert!(engine.preview(late.id).iter().all(|p| !p.color.is_lit()));
+
     engine.remove_interface(configs[0].id).unwrap();
     assert!(devices[0].stop_count() >= 1, "removed interface goes dark");
     assert!(engine.stats(configs[0].id).is_none());

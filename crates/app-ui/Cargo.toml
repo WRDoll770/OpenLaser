@@ -1,0 +1,21 @@
+[package]
+name = "app-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "openlaser"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+core-model = { version = "0.1.0", path = "../core-model" }
+eframe = "0.38.1"
+laser-engine = { version = "0.1.0", path = "../laser-engine" }
+
+[dev-dependencies]
+egui_kittest = { version = "0.38.1", features = ["snapshot", "wgpu"] }

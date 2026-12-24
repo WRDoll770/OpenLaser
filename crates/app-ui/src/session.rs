@@ -1,0 +1,373 @@
+//! Application state without any drawing: keeps the laser engine in step with
+//! the project, whichever way the project was changed.
+
+use std::collections::BTreeMap;
+
+use core_model::{
+    Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo, Param, Point,
+    Project, Shape, ShapeId, Strobe, Targets, VectorPath, Waveform,
+};
+use laser_engine::{DriverRegistry, EngineError, LIVE_SLOTS, LaserEngine};
+
+/// Quick effects for all live shapes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LiveLook {
+    pub bpm: f64,
+    pub rotate: bool,
+    pub pulse: bool,
+    pub strobe: bool,
+}
+
+impl LiveLook {
+    fn effects(self) -> Effects {
+        let mut effects = Effects::default();
+        if self.rotate {
+            effects.rotation = Param::modulated(0.0, lfo(Waveform::Saw, 8.0));
+        }
+        if self.pulse {
+            effects.zoom = Param::modulated(
+                0.8,
+                Lfo {
+                    amount: 0.2,
+                    ..lfo(Waveform::Sine, 2.0)
+                },
+            );
+        }
+        if self.strobe {
+            effects.strobe = Some(Strobe {
+                period_beats: 0.5,
+                duty: 0.5,
+            });
+        }
+        effects
+    }
+}
+
+fn lfo(wave: Waveform, period_beats: f32) -> Lfo {
+    Lfo {
+        wave,
+        period_beats,
+        amount: 1.0,
+        phase: 0.0,
+    }
+}
+
+pub struct Session {
+    history: History,
+    pub engine: LaserEngine,
+    pub drivers: DriverRegistry,
+    /// Settings each running interface was last given.
+    running: BTreeMap<InterfaceId, InterfaceConfig>,
+    /// Interface being edited. Already active on the laser, but not yet an undo step.
+    draft: Option<InterfaceConfig>,
+    live: [Option<ShapeId>; LIVE_SLOTS],
+    look: LiveLook,
+    /// Last problem, for display.
+    pub error: Option<String>,
+}
+
+impl Session {
+    pub fn new() -> Self {
+        let mut project = Project::default();
+        for shape in starter_shapes() {
+            project.shapes.insert(shape.id, shape);
+        }
+        let laser = InterfaceConfig::new("Laser 1");
+        project.interfaces.insert(laser.id, laser);
+        let mut session = Self {
+            history: History::new(project),
+            engine: LaserEngine::new(),
+            drivers: DriverRegistry::with_builtin(),
+            running: BTreeMap::new(),
+            draft: None,
+            live: [None; LIVE_SLOTS],
+            look: LiveLook {
+                bpm: 120.0,
+                rotate: false,
+                pulse: false,
+                strobe: false,
+            },
+            error: None,
+        };
+        session.sync();
+        session
+    }
+
+    pub fn project(&self) -> &Project {
+        self.history.project()
+    }
+
+    pub fn execute(&mut self, command: Command) {
+        self.commit_draft();
+        self.run(command);
+    }
+
+    fn run(&mut self, command: Command) {
+        match self.history.execute(command) {
+            Ok(()) => self.error = None,
+            Err(e) => self.error = Some(e.to_string()),
+        }
+        self.sync();
+    }
+
+    pub fn undo(&mut self) {
+        self.commit_draft();
+        self.history.undo();
+        self.sync();
+    }
+
+    pub fn redo(&mut self) {
+        self.commit_draft();
+        self.history.redo();
+        self.sync();
+    }
+
+    /// Current settings including an edit in progress.
+    pub fn interface(&self, id: InterfaceId) -> Option<&InterfaceConfig> {
+        self.draft
+            .as_ref()
+            .filter(|d| d.id == id)
+            .or_else(|| self.project().interfaces.get(&id))
+    }
+
+    /// Applies an edit to the laser at once. A whole slider movement becomes one
+    /// undo step through [`Self::commit_draft`].
+    pub fn edit_interface(&mut self, config: InterfaceConfig) {
+        if self.draft.as_ref().is_some_and(|d| d.id != config.id) {
+            self.commit_draft();
+        }
+        if let Err(e) = config.validate() {
+            self.error = Some(e.to_string());
+            return;
+        }
+        self.draft = Some(config);
+        self.sync();
+    }
+
+    pub fn commit_draft(&mut self) {
+        if let Some(draft) = self.draft.take()
+            && self.project().interfaces.get(&draft.id) != Some(&draft)
+        {
+            self.run(Command::PutInterface(draft));
+        }
+    }
+
+    pub fn add_interface(&mut self) -> InterfaceId {
+        let taken = |name: &str| self.project().interfaces.values().any(|i| i.name == name);
+        let name = (1..)
+            .map(|n| format!("Laser {n}"))
+            .find(|name| !taken(name))
+            .expect("an unused number always exists");
+        let config = InterfaceConfig::new(name);
+        let id = config.id;
+        self.execute(Command::PutInterface(config));
+        id
+    }
+
+    pub fn is_live(&self, shape: ShapeId) -> bool {
+        self.live.contains(&Some(shape))
+    }
+
+    pub fn toggle_live(&mut self, shape: ShapeId) {
+        if let Some(slot) = self.live.iter().position(|s| *s == Some(shape)) {
+            self.live[slot] = None;
+            let result = self.engine.live_off(slot);
+            self.report(result);
+        } else if let Some(slot) = self.live.iter().position(Option::is_none) {
+            self.live[slot] = Some(shape);
+            self.show_live(slot);
+        } else {
+            self.error = Some(format!(
+                "Mehr als {LIVE_SLOTS} Formen gleichzeitig gehen nicht."
+            ));
+        }
+    }
+
+    pub fn look(&self) -> LiveLook {
+        self.look
+    }
+
+    pub fn set_look(&mut self, look: LiveLook) {
+        if look.bpm != self.look.bpm {
+            let result = self.engine.set_live_bpm(look.bpm);
+            self.report(result);
+        }
+        let effects_changed = LiveLook {
+            bpm: look.bpm,
+            ..self.look
+        } != look;
+        self.look = look;
+        if effects_changed {
+            for slot in 0..LIVE_SLOTS {
+                self.show_live(slot);
+            }
+        }
+    }
+
+    fn show_live(&mut self, slot: usize) {
+        let Some(shape) = self.live[slot].and_then(|id| self.project().shapes.get(&id)) else {
+            return;
+        };
+        let shape = shape.clone();
+        let result = self
+            .engine
+            .live_on(slot, shape, self.look.effects(), &Targets::All);
+        self.report(result);
+    }
+
+    /// Brings the engine in line with the project.
+    fn sync(&mut self) {
+        let mut wanted = self.project().interfaces.clone();
+        if let Some(draft) = &self.draft {
+            wanted.insert(draft.id, draft.clone());
+        }
+        let outdated: Vec<_> = self
+            .running
+            .iter()
+            .filter(|(id, now)| wanted.get(id).is_none_or(|w| w.driver != now.driver))
+            .map(|(id, _)| *id)
+            .collect();
+        for id in outdated {
+            self.running.remove(&id);
+            let result = self.engine.remove_interface(id);
+            self.report(result);
+        }
+        for (id, config) in wanted {
+            let result = match self.running.get(&id) {
+                Some(now) if *now == config => continue,
+                Some(_) => self.engine.update_interface(config.clone()),
+                None => self
+                    .drivers
+                    .open(&config.driver)
+                    .map_err(EngineError::from)
+                    .and_then(|device| self.engine.add_interface(config.clone(), device)),
+            };
+            if result.is_ok() {
+                self.running.insert(id, config);
+            }
+            self.report(result);
+        }
+        for slot in 0..LIVE_SLOTS {
+            if self.live[slot].is_some_and(|id| !self.project().shapes.contains_key(&id)) {
+                self.live[slot] = None;
+                let result = self.engine.live_off(slot);
+                self.report(result);
+            }
+        }
+    }
+
+    fn report(&mut self, result: Result<(), EngineError>) {
+        if let Err(e) = result {
+            self.error = Some(e.to_string());
+        }
+    }
+}
+
+fn starter_shapes() -> Vec<Shape> {
+    let shape = |name: &str, (r, g, b), geometry| {
+        let color = Color::new(r, g, b);
+        Shape::new(name, vec![VectorPath { color, geometry }])
+    };
+    let points = |list: &[(f32, f32)]| list.iter().map(|(x, y)| Point::new(*x, *y)).collect();
+    vec![
+        shape(
+            "Tunnel",
+            (0.1, 0.5, 1.0),
+            Geometry::Circle {
+                center: Point::default(),
+                radius: 0.7,
+            },
+        ),
+        shape(
+            "Fächer",
+            (0.1, 1.0, 0.2),
+            Geometry::BeamFan {
+                from: Point::new(-0.8, 0.0),
+                to: Point::new(0.8, 0.0),
+                count: 9,
+            },
+        ),
+        shape(
+            "Quadrat",
+            (1.0, 0.1, 0.1),
+            Geometry::Polygon {
+                points: points(&[(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)]),
+            },
+        ),
+        shape(
+            "Dreieck",
+            (1.0, 0.8, 0.0),
+            Geometry::Polygon {
+                points: points(&[(-0.52, -0.3), (0.52, -0.3), (0.0, 0.6)]),
+            },
+        ),
+        shape(
+            "Welle",
+            (0.9, 0.1, 1.0),
+            Geometry::Polyline {
+                points: (0..=60)
+                    .map(|i| {
+                        let x = i as f32 / 30.0 - 1.0;
+                        Point::new(x * 0.8, 0.3 * (x * std::f32::consts::TAU).sin())
+                    })
+                    .collect(),
+            },
+        ),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn only_interface(s: &Session) -> InterfaceConfig {
+        s.project().interfaces.values().next().unwrap().clone()
+    }
+
+    #[test]
+    fn slider_movement_is_one_undo_step() {
+        let mut s = Session::new();
+        let mut config = only_interface(&s);
+        let id = config.id;
+        for ms in 1..=50 {
+            config.sync_offset_ms = ms as f32;
+            s.edit_interface(config.clone());
+            assert_eq!(s.running[&id].sync_offset_ms, ms as f32, "active at once");
+        }
+        s.commit_draft();
+        assert_eq!(only_interface(&s).sync_offset_ms, 50.0);
+        s.undo();
+        assert_eq!(only_interface(&s).sync_offset_ms, 0.0);
+        assert_eq!(s.running[&id].sync_offset_ms, 0.0);
+        assert_eq!(s.error, None);
+    }
+
+    #[test]
+    fn engine_follows_adding_removing_and_undo() {
+        let mut s = Session::new();
+        let id = s.add_interface();
+        assert_eq!(s.project().interfaces[&id].name, "Laser 2");
+        assert!(s.engine.stats(id).is_some());
+        s.execute(Command::RemoveInterface(id));
+        assert!(s.engine.stats(id).is_none());
+        s.undo();
+        assert!(s.engine.stats(id).is_some());
+        assert!(!s.engine.is_armed(), "nothing arms by itself");
+    }
+
+    #[test]
+    fn unknown_driver_is_reported_and_the_rest_keeps_running() {
+        let mut s = Session::new();
+        let mut broken = InterfaceConfig::new("Neu");
+        broken.driver.id = "gibt-es-nicht".into();
+        let id = broken.id;
+        s.execute(Command::PutInterface(broken));
+        assert!(s.error.is_some());
+        assert!(s.engine.stats(id).is_none());
+        assert!(s.engine.stats(only_running(&s)).is_some());
+    }
+
+    fn only_running(s: &Session) -> InterfaceId {
+        *s.running.keys().next().unwrap()
+    }
+}

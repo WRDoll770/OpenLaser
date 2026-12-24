@@ -9,6 +9,8 @@ use rtrb::{Producer, RingBuffer};
 use thread_priority::{ThreadPriority, set_current_thread_priority};
 
 use crate::device::{DeviceError, LaserDevice};
+use crate::frame::LaserPoint;
+use crate::preview::{self, PreviewReader};
 use crate::scene::{LiveShape, Show, Transport};
 use crate::worker::{Counters, InterfaceStats, LIVE_SLOTS, Message, Worker};
 
@@ -39,6 +41,7 @@ pub enum EngineError {
 struct Output {
     tx: Producer<Message>,
     counters: Arc<Counters>,
+    preview: PreviewReader,
     quit: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
     max_points_per_second: u32,
@@ -91,6 +94,7 @@ pub struct LaserEngine {
     show: Arc<Show>,
     transport: Transport,
     live_bpm: f64,
+    live: [Option<(LiveShape, Targets)>; LIVE_SLOTS],
 }
 
 impl Default for LaserEngine {
@@ -109,6 +113,7 @@ impl LaserEngine {
             show: Arc::default(),
             transport: Transport::default(),
             live_bpm: 120.0,
+            live: std::array::from_fn(|_| None),
         }
     }
 
@@ -142,15 +147,25 @@ impl LaserEngine {
         ] {
             tx.push(message).map_err(|_| EngineError::Stalled)?;
         }
+        for (slot, live) in self.live.iter().enumerate() {
+            if let Some((live, targets)) = live
+                && targets.includes(id)
+            {
+                tx.push(Message::LiveOn(slot, live.clone()))
+                    .map_err(|_| EngineError::Stalled)?;
+            }
+        }
         let config = Arc::new(config);
         let counters = Arc::<Counters>::default();
         let quit = Arc::<AtomicBool>::default();
+        let (writer, reader) = preview::channel();
         let mut worker = Worker::new(
             config.clone(),
             device,
             rx,
             self.armed.clone(),
             counters.clone(),
+            writer,
         );
         let thread = std::thread::Builder::new()
             .name(format!("laser {}", config.name))
@@ -174,6 +189,7 @@ impl LaserEngine {
             Output {
                 tx,
                 counters,
+                preview: reader,
                 quit,
                 thread: Some(thread),
                 max_points_per_second,
@@ -257,6 +273,7 @@ impl LaserEngine {
             on_s: self.now_s(),
             off_s: None,
         };
+        self.live[slot] = Some((live.clone(), targets.clone()));
         let mut result = Ok(());
         for (id, output) in &mut self.outputs {
             if targets.includes(*id) {
@@ -271,6 +288,7 @@ impl LaserEngine {
             return Err(EngineError::Slot);
         }
         let now = self.now_s();
+        self.live[slot] = None;
         self.broadcast(&Message::LiveOff(slot, now))
     }
 
@@ -290,6 +308,14 @@ impl LaserEngine {
 
     pub fn stats(&self, id: InterfaceId) -> Option<InterfaceStats> {
         self.outputs.get(&id).map(|o| o.counters.snapshot())
+    }
+
+    /// Newest frame sent to an interface, as it left the safety guard. Empty if
+    /// nothing has been sent yet.
+    pub fn preview(&mut self, id: InterfaceId) -> &[LaserPoint] {
+        self.outputs
+            .get_mut(&id)
+            .map_or(&[], |o| o.preview.latest())
     }
 
     /// One stalled interface must not keep the message from the others.
