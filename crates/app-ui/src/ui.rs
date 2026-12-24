@@ -356,14 +356,14 @@ impl App {
         };
         let stats = self.session.control().rig.engine.stats(id);
         let connected = stats.is_some_and(|s| s.connected);
-        let notice = if stats.is_none() {
-            Some("Treiber nicht gestartet")
+        let state = if stats.is_none() {
+            preview::State::Unavailable("Treiber nicht gestartet")
         } else if !connected {
-            Some("Keine Verbindung")
+            preview::State::Unavailable("Keine Verbindung")
         } else if !self.session.control().rig.engine.is_armed() {
-            Some("Blackout")
+            preview::State::Blackout
         } else {
-            None
+            preview::State::Live
         };
         ui.vertical(|ui| {
             ui.set_width(side);
@@ -383,7 +383,7 @@ impl App {
                 points,
                 &config.safety.zones,
                 selected,
-                notice,
+                state,
             );
             drop(control);
             if response.clicked() {
@@ -666,8 +666,10 @@ pub(crate) mod tests {
         ids.iter()
             .map(|id| {
                 let mut control = session.control();
+                // Without this the preview would show what is not really there.
+                let armed = control.rig.engine.is_armed();
                 let points = control.rig.engine.preview(*id);
-                points.iter().any(|p| p.color.is_lit())
+                armed && points.iter().any(|p| p.color.is_lit())
             })
             .collect()
     }
