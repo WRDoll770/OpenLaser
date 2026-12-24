@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{ModelError, ensure};
+use crate::{ModelError, TempoMap, ensure};
 
 /// How loud one part of a song is, and how it is filtered.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -99,9 +99,101 @@ impl StemMix {
     }
 }
 
+/// What a [`StemCurve`] changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StemParam {
+    /// From 0 to 1, multiplied with the volume of the [`StemMix`].
+    Volume,
+    /// From -1 to 1, added to the filter of the [`StemMix`].
+    Filter,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct CurvePoint {
+    pub beat: f64,
+    pub value: f32,
+}
+
+/// Changes one setting of a stem in the course of the song, with straight lines
+/// between the points. In front of the first and behind the last it stands still.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StemCurve {
+    pub stem: Stem,
+    pub param: StemParam,
+    /// In order.
+    pub points: Vec<CurvePoint>,
+}
+
+impl StemParam {
+    /// Smallest and largest value.
+    pub fn range(self) -> (f32, f32) {
+        match self {
+            Self::Volume => (0.0, 1.0),
+            Self::Filter => (-1.0, 1.0),
+        }
+    }
+
+    /// Value without any curve.
+    pub fn neutral(self) -> f32 {
+        match self {
+            Self::Volume => 1.0,
+            Self::Filter => 0.0,
+        }
+    }
+}
+
+impl StemCurve {
+    /// With the points in seconds, as pairs of time and value.
+    pub fn in_seconds(&self, map: &TempoMap) -> Vec<(f64, f32)> {
+        let points = self.points.iter();
+        points.map(|p| (map.time_at(p.beat), p.value)).collect()
+    }
+
+    pub fn validate(&self) -> Result<(), ModelError> {
+        let (least, most) = self.param.range();
+        let valid = |p: &CurvePoint| p.beat.is_finite() && (least..=most).contains(&p.value);
+        ensure(
+            self.points.iter().all(valid),
+            "stem curve",
+            "point is out of range",
+        )?;
+        ensure(
+            self.points.is_sorted_by(|a, b| a.beat <= b.beat),
+            "stem curve",
+            "points must be in order",
+        )
+    }
+}
+
+/// Value of a curve given as pairs of position and value; `None` without points.
+pub fn curve_at(points: &[(f64, f32)], at: f64) -> Option<f32> {
+    let next = points.partition_point(|p| p.0 <= at);
+    let Some(before) = next.checked_sub(1).map(|i| points[i]) else {
+        return points.first().map(|p| p.1);
+    };
+    let Some(after) = points.get(next) else {
+        return Some(before.1);
+    };
+    let share = (at - before.0) / (after.0 - before.0);
+    Some(before.1 + (after.1 - before.1) * share as f32)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn curve_goes_straight_from_point_to_point() {
+        let points = [(1.0, 0.0), (3.0, 1.0), (3.0, 0.5), (4.0, 0.5)];
+        let at = |x| curve_at(&points, x);
+        assert_eq!(
+            [at(0.0), at(1.0), at(2.0)],
+            [Some(0.0), Some(0.0), Some(0.5)]
+        );
+        assert_eq!([at(3.0), at(3.5), at(9.0)], [Some(0.5); 3]);
+        assert_eq!(curve_at(&[], 1.0), None);
+    }
 
     #[test]
     fn mute_and_solo_work_together() {

@@ -3,11 +3,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
 use std::time::Duration;
 
-use core_model::StemMix;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::decode::AudioError;
-use crate::stems::{LayerSource, Layers, Sound};
+use crate::stems::{LayerSource, Layers, Sound, StemPlay};
 
 /// Kept in memory for an instant start.
 const HEAD_S: f64 = 3.0;
@@ -49,7 +48,7 @@ impl Track {
         &self,
         id: u32,
         skip_s: f64,
-        mix: StemMix,
+        stems: StemPlay,
         errors: Sender<(u32, AudioError)>,
     ) -> Box<Stream> {
         let (tx, rx) = RingBuffer::new((AHEAD_S * f64::from(self.rate)) as usize);
@@ -78,7 +77,7 @@ impl Track {
         Box::new(Stream {
             id,
             rate: self.rate,
-            mix: self.has_stems.then_some(mix),
+            stems: self.has_stems.then_some(stems),
             first_frame: (self.start_s * f64::from(self.rate)).round() as u64,
             head: self.head.clone(),
             position: ((skip_s * f64::from(self.rate)).round() as usize).min(self.head.len()),
@@ -141,8 +140,8 @@ pub(crate) enum Next {
 pub(crate) struct Stream {
     pub id: u32,
     pub rate: u32,
-    /// At the beginning of the playback. `None` without stems.
-    pub mix: Option<StemMix>,
+    /// `None` if there are none.
+    pub stems: Option<StemPlay>,
     first_frame: u64,
     head: Arc<[Layers]>,
     position: usize,

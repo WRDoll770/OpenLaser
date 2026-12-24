@@ -89,7 +89,7 @@ fn rows<'a>(cues: impl Iterator<Item = &'a LaserCue>) -> Vec<usize> {
 }
 
 /// Beats between the positions that cues snap to, finer when zoomed in.
-fn step(view: &View, map: &TempoMap, at_s: f64) -> f64 {
+pub(crate) fn step(view: &View, map: &TempoMap, at_s: f64) -> f64 {
     let beat = map.beat_at(at_s);
     let width = view.x(map.time_at(beat + 1.0)) - view.x(map.time_at(beat));
     match width {
@@ -100,7 +100,7 @@ fn step(view: &View, map: &TempoMap, at_s: f64) -> f64 {
     }
 }
 
-fn snap(beat: f64, step: f64) -> f64 {
+pub(crate) fn snap(beat: f64, step: f64) -> f64 {
     (beat / step).round() * step
 }
 

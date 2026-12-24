@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use audio_engine::{AudioPlayer, MixSound, PlayerEvent, Sound};
+use audio_engine::{AudioPlayer, MixSound, PlayerEvent, Sound, StemPlay};
 use core_model::{Effects, LaserCue, Project, Shape, ShowAction, Song, SongId, Targets, Transport};
 use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
 use midi_sync::{Event, InputInfo, Message, MidiInputs, MidiOutputs, Note};
@@ -192,7 +192,7 @@ impl Rig for Stage {
             return;
         };
         player.load(song.id, sound(song, self.stems.as_ref()));
-        player.set_stem_mix(song.id, song.stem_mix);
+        player.set_stems(song.id, &StemPlay::of(song));
         // Stops the lasers' transport before they get the new cues.
         self.poll();
         self.song = Some(song.id);
@@ -202,7 +202,7 @@ impl Rig for Stage {
     fn preload(&mut self, song: &Song) {
         if let Some(player) = &mut self.player {
             player.preload(song.id, sound(song, self.stems.as_ref()));
-            player.set_stem_mix(song.id, song.stem_mix);
+            player.set_stems(song.id, &StemPlay::of(song));
         }
     }
 
@@ -251,7 +251,7 @@ impl Rig for Stage {
         }
         if let Some(player) = &mut self.player {
             for song in project.songs.values() {
-                player.set_stem_mix(song.id, song.stem_mix);
+                player.set_stems(song.id, &StemPlay::of(song));
             }
         }
         let songs = project.songs.values();

@@ -1,9 +1,8 @@
-use core_model::StemMix;
 use rtrb::{Consumer, Producer, RingBuffer};
 
 use crate::decode::Frame;
 use crate::sinc::Sinc;
-use crate::stems::Mixer;
+use crate::stems::{Mixer, StemPlay};
 use crate::track::{Next, Stream};
 
 /// Short fade against clicks when the sound is interrupted.
@@ -19,7 +18,7 @@ pub(crate) enum Command {
     Speed(f64),
     Volume(f32),
     /// For the stems of the current song.
-    Stems(StemMix),
+    Stems(Box<StemPlay>),
 }
 
 /// State at the first frame of one callback.
@@ -46,7 +45,13 @@ pub(crate) struct Report {
 pub(crate) struct RendererLink {
     pub commands: Producer<Command>,
     pub reports: Consumer<Report>,
-    pub garbage: Consumer<Box<Stream>>,
+    pub garbage: Consumer<Garbage>,
+}
+
+/// Only there to be freed elsewhere.
+pub(crate) enum Garbage {
+    Stream(#[expect(dead_code)] Box<Stream>),
+    Stems(#[expect(dead_code)] Box<StemPlay>),
 }
 
 /// Like [`Next`], but mixed.
@@ -83,7 +88,10 @@ impl Voice {
             after_end: 0,
             frame: stream.song_frame(),
             phase: 0.0,
-            mixer: Mixer::new(&stream.mix.unwrap_or_default(), stream.rate),
+            mixer: match &stream.stems {
+                Some(stems) => Mixer::new(stems, stream.rate, stream.song_frame()),
+                None => Mixer::new(&StemPlay::default(), stream.rate, 0),
+            },
             stream,
         }
     }
@@ -94,8 +102,12 @@ impl Voice {
 
     fn next(&mut self, sinc: &Sinc, speed: f64) -> Sound {
         while self.missing > 0 {
+            let position = self.stream.song_frame();
             let frame = match self.stream.next() {
-                Next::Frame(layers) => self.mixer.run(layers),
+                Next::Frame(layers) => match &self.stream.stems {
+                    Some(stems) => self.mixer.run(stems, position, layers),
+                    None => layers[0],
+                },
                 Next::NotReady => return Sound::NotReady,
                 Next::End => {
                     self.after_end += 1;
@@ -122,8 +134,8 @@ impl Voice {
 pub(crate) struct Renderer {
     commands: Consumer<Command>,
     reports: Producer<Report>,
-    /// Finished streams travel back, because freeing memory is not allowed here.
-    garbage: Producer<Box<Stream>>,
+    /// Whatever is no longer needed travels back, because freeing memory is not allowed here.
+    garbage: Producer<Garbage>,
     current: Option<Voice>,
     /// Previous song while it fades out.
     leaving: Option<Voice>,
@@ -248,12 +260,14 @@ impl Renderer {
             Command::StartAt(at) => self.start_at = Some(at),
             Command::Speed(speed) => self.speed = speed,
             Command::Volume(volume) => self.volume = volume,
-            Command::Stems(mix) => {
+            Command::Stems(mut stems) => {
                 if let Some(voice) = &mut self.current
-                    && voice.stream.mix.is_some()
+                    && let Some(current) = &mut voice.stream.stems
                 {
-                    voice.mixer.set(&mix);
+                    std::mem::swap(current, &mut *stems);
+                    voice.mixer.changed(current);
                 }
+                self.throw_away(Garbage::Stems(stems));
             }
         }
     }
@@ -304,12 +318,16 @@ impl Renderer {
     }
 
     fn discard(&mut self, voice: Option<Voice>) {
-        if let Some(voice) = voice
-            && let Err(rtrb::PushError::Full(stream)) = self.garbage.push(voice.stream)
-        {
-            // Only if the player has not looked for many song changes. Leaking a
-            // little is better than freeing memory during playback.
-            std::mem::forget(stream);
+        if let Some(voice) = voice {
+            self.throw_away(Garbage::Stream(voice.stream));
+        }
+    }
+
+    fn throw_away(&mut self, garbage: Garbage) {
+        if let Err(rtrb::PushError::Full(garbage)) = self.garbage.push(garbage) {
+            // Only if the player has not looked for many changes. Leaking a little
+            // is better than freeing memory during playback.
+            std::mem::forget(garbage);
         }
     }
 }
@@ -325,7 +343,7 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::{Duration, Instant};
 
-    use core_model::StemLevel;
+    use core_model::{StemLevel, StemMix};
 
     use super::*;
     use crate::track::Track;
@@ -341,18 +359,20 @@ mod tests {
             filter: -0.5,
             ..StemLevel::default()
         };
+        let mix = StemMix {
+            bass: filtered,
+            ..StemMix::default()
+        };
+        let play = StemPlay::new(mix, &[], None);
         for id in 0..100 {
             // More song changes than the way back can hold.
-            let stream = track.stream(id, 0.0, StemMix::default(), errors.clone());
+            let stream = track.stream(id, 0.0, StemPlay::default(), errors.clone());
             let commands = [
                 Command::Switch(Some(stream)),
                 Command::Playing(true),
                 Command::Volume(0.5),
                 Command::Speed(1.001),
-                Command::Stems(StemMix {
-                    bass: filtered,
-                    ..StemMix::default()
-                }),
+                Command::Stems(Box::new(play.clone())),
             ];
             for command in commands {
                 assert!(link.commands.push(command).is_ok());

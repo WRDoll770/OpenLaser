@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use audio_engine::{
     AudioError, AudioPlayer, DeckState, ManualOutput, PlayerEvent, PreloadState, Sound, StemFiles,
-    StemWriter, probe, read_stereo,
+    StemPlay, StemWriter, probe, read_stereo,
 };
 use core_model::{SongId, StemMix, Transport};
 
@@ -479,7 +479,7 @@ fn stems_run_in_step_with_the_song() {
             assert!(loudest(rig.render(second * 3 / 2)) > 0.5);
             let mut mix = StemMix::default();
             mix.drums.mute = true;
-            rig.player.set_stem_mix(song, mix);
+            rig.player.set_stems(song, &StemPlay::new(mix, &[], None));
             rig.render(second / 50);
             for start_s in [0.0, 0.9, 0.4321] {
                 rig.player.seek(start_s);
@@ -509,7 +509,7 @@ fn song_plays_without_its_stems() {
     // Settings from before the files were lost.
     let mut mix = StemMix::default();
     mix.other.mute = true;
-    rig.player.set_stem_mix(song, mix);
+    rig.player.set_stems(song, &StemPlay::new(mix, &[], None));
     rig.player.play();
     rig.render(1000);
     rig.player.return_to_start();

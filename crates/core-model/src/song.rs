@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{LaserCue, Mix, ModelError, SongId, StemMix, TempoMap, ensure};
+use crate::{LaserCue, Mix, ModelError, SongId, StemCurve, StemMix, TempoMap, ensure};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -34,6 +34,9 @@ pub struct Song {
     /// found by the song's id.
     #[serde(default)]
     pub stem_mix: StemMix,
+    /// At most one for each setting of each stem.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stem_curves: Vec<StemCurve>,
     /// Present once analysed or once the user has set a grid by hand.
     #[serde(default)]
     pub tempo_map: Option<TempoMap>,
@@ -57,6 +60,7 @@ impl Song {
             duration_s,
             analysis: AnalysisState::default(),
             stem_mix: StemMix::default(),
+            stem_curves: Vec::new(),
             tempo_map: None,
             cues: Vec::new(),
             mix: None,
@@ -95,6 +99,9 @@ impl Song {
             cue.start_beat = (cue.start_beat - zero) * factor;
             cue.length_beats *= factor;
         }
+        for point in song.stem_curves.iter_mut().flat_map(|c| &mut c.points) {
+            point.beat = (point.beat - zero) * factor;
+        }
         Ok(song)
     }
 
@@ -109,6 +116,12 @@ impl Song {
             "song",
             "cues need a tempo map",
         )?;
+        ensure(
+            self.stem_curves.is_empty() || self.tempo_map.is_some(),
+            "song",
+            "stem curves need a tempo map",
+        )?;
+        self.stem_curves.iter().try_for_each(StemCurve::validate)?;
         ensure(
             self.timecode_start_s
                 .is_none_or(|s| (0.0..=24.0 * 3600.0).contains(&s)),
@@ -130,6 +143,14 @@ mod tests {
         let mut song = Song::new("Test", "a.wav", 100.0);
         song.tempo_map = Some(TempoMap::constant(60.0, 0.5).unwrap());
         song.cues = vec![LaserCue::new(ShapeId::new(), 8.0, 4.0)];
+        song.stem_curves = vec![StemCurve {
+            stem: crate::Stem::Bass,
+            param: crate::StemParam::Volume,
+            points: vec![crate::CurvePoint {
+                beat: 8.0,
+                value: 0.0,
+            }],
+        }];
         song
     }
 
@@ -147,7 +168,10 @@ mod tests {
             song.with_tempo_times(0.5),
             song.with_one_at(10.6),
         ] {
-            assert_eq!(cue_times(&changed.unwrap()), cue_times(&song));
+            let changed = changed.unwrap();
+            assert_eq!(cue_times(&changed), cue_times(&song));
+            let point = |s: &Song| s.stem_curves[0].in_seconds(s.tempo_map.as_ref().unwrap());
+            assert_eq!(point(&changed), point(&song));
         }
     }
 

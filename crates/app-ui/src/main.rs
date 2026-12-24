@@ -13,6 +13,7 @@ mod preview;
 mod separation;
 mod session;
 mod stage;
+mod stem_lanes;
 mod stems;
 mod timecode;
 mod timeline;

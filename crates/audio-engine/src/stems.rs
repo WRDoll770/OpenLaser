@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use core_model::{Stem, StemMix};
+use core_model::{Song, Stem, StemCurve, StemMix, StemParam, TempoMap, curve_at};
 
 use crate::decode::{AudioError, Frame, Source};
 use crate::flac::FlacFile;
@@ -86,6 +86,52 @@ impl StemWriter {
 
     pub fn finish(self) -> Result<(), AudioError> {
         self.files.into_iter().try_for_each(FlacFile::finish)
+    }
+}
+
+/// How the stems of a song are played from its beginning to its end.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StemPlay {
+    mix: StemMix,
+    /// Volume and filter of every stem over the time in seconds.
+    curves: [[Vec<(f64, f32)>; 2]; 4],
+}
+
+impl StemPlay {
+    pub fn new(mix: StemMix, curves: &[StemCurve], map: Option<&TempoMap>) -> Self {
+        let find = |stem, param| {
+            let curve = curves.iter().find(|c| c.stem == stem && c.param == param);
+            curve.zip(map).map(|(curve, map)| curve.in_seconds(map))
+        };
+        Self {
+            mix,
+            curves: Stem::ALL.map(|stem| {
+                [StemParam::Volume, StemParam::Filter]
+                    .map(|param| find(stem, param).unwrap_or_default())
+            }),
+        }
+    }
+
+    pub fn of(song: &Song) -> Self {
+        Self::new(song.stem_mix, &song.stem_curves, song.tempo_map.as_ref())
+    }
+
+    fn has_curves(&self) -> bool {
+        self.curves.as_flattened().iter().any(|c| !c.is_empty())
+    }
+
+    /// Volume and filter of every stem.
+    fn at(&self, time_s: f64) -> [(f32, f32); 4] {
+        std::array::from_fn(|n| {
+            let stem = Stem::ALL[n];
+            let [volume, filter] = &self.curves[n];
+            let volume = curve_at(volume, time_s).unwrap_or(1.0);
+            let filter = curve_at(filter, time_s).unwrap_or(0.0);
+            (
+                self.mix.gain(stem) * volume,
+                (self.mix.get(stem).filter + filter).clamp(-1.0, 1.0),
+            )
+        })
     }
 }
 
@@ -196,21 +242,31 @@ pub(crate) struct Mixer {
     /// Nothing is changed, so the original can be played as it is.
     neutral: bool,
     step: f32,
+    rate: f64,
+    /// Frames until the curves are looked at again.
+    wait: u32,
+    has_curves: bool,
 }
 
 impl Mixer {
     /// Time to go from silence to full volume.
     const FADE_S: f32 = 0.01;
+    const EVERY: u32 = 32;
 
-    pub fn new(mix: &StemMix, rate: u32) -> Self {
+    /// `frame`: where in the song the playback begins.
+    pub fn new(play: &StemPlay, rate: u32, frame: u64) -> Self {
         let mut mixer = Self {
             goal: [(1.0, 0.0); 4],
             gain: [1.0; 4],
             filters: [Filter::new(rate); 4],
             neutral: true,
             step: 1.0 / (Self::FADE_S * rate as f32),
+            rate: f64::from(rate),
+            wait: 0,
+            has_curves: false,
         };
-        mixer.set(mix);
+        mixer.changed(play);
+        mixer.look(play, frame);
         // No fade at the beginning of a song.
         for ((gain, filter), goal) in mixer
             .gain
@@ -224,12 +280,33 @@ impl Mixer {
         mixer
     }
 
-    pub fn set(&mut self, mix: &StemMix) {
-        self.goal = Stem::ALL.map(|stem| (mix.gain(stem), mix.get(stem).filter));
-        self.neutral = false;
+    /// The next frame is played differently.
+    pub fn changed(&mut self, play: &StemPlay) {
+        self.has_curves = play.has_curves();
+        self.wait = 0;
     }
 
-    pub fn run(&mut self, [song, drums, bass, vocals]: Layers) -> Frame {
+    fn look(&mut self, play: &StemPlay, frame: u64) {
+        self.goal = play.at(frame as f64 / self.rate);
+        self.neutral &= self.goal == [(1.0, 0.0); 4];
+        self.wait = if self.has_curves {
+            Self::EVERY
+        } else {
+            u32::MAX
+        };
+    }
+
+    /// `play` as for the frame before, unless [`Self::changed`] was called.
+    pub fn run(
+        &mut self,
+        play: &StemPlay,
+        frame: u64,
+        [song, drums, bass, vocals]: Layers,
+    ) -> Frame {
+        if self.wait == 0 {
+            self.look(play, frame);
+        }
+        self.wait -= 1;
         if self.neutral {
             return song;
         }
@@ -335,6 +412,8 @@ impl Filter {
 
 #[cfg(test)]
 mod tests {
+    use core_model::CurvePoint;
+
     use super::*;
 
     const RATE: u32 = 48_000;
@@ -345,8 +424,9 @@ mod tests {
 
     /// How loud a tone in the drums still is.
     fn through(mix: &StemMix, hz: f32) -> f32 {
-        let mut mixer = Mixer::new(mix, RATE);
-        let out = tone(hz).map(|s| mixer.run([[s; 2], [s; 2], [0.0; 2], [0.0; 2]])[0]);
+        let play = StemPlay::new(*mix, &[], None);
+        let mut mixer = Mixer::new(&play, RATE, 0);
+        let out = tone(hz).map(|s| mixer.run(&play, 0, [[s; 2], [s; 2], [0.0; 2], [0.0; 2]])[0]);
         let late: Vec<f32> = out.skip(RATE as usize / 2).collect();
         late.iter().fold(0.0, |max, s| max.max(s.abs()))
     }
@@ -364,22 +444,47 @@ mod tests {
 
     #[test]
     fn untouched_mix_is_exactly_the_original() {
-        let mut mixer = Mixer::new(&StemMix::default(), RATE);
+        let play = StemPlay::default();
+        let mut mixer = Mixer::new(&play, RATE, 0);
         for s in tone(300.0) {
             let layers = [[s, -s], [s * 0.3; 2], [0.123; 2], [-s * 0.7; 2]];
-            let out = mixer.run(layers);
+            let out = mixer.run(&play, 0, layers);
             assert!((out[0] - s).abs() < 1e-6 && (out[1] + s).abs() < 1e-6);
         }
         assert!(mixer.neutral);
         assert_eq!(
-            mixer.run([[0.1, 0.2], [0.7; 2], [0.9; 2], [0.3; 2]]),
+            mixer.run(&play, 0, [[0.1, 0.2], [0.7; 2], [0.9; 2], [0.3; 2]]),
             [0.1, 0.2]
         );
     }
 
     #[test]
+    fn curves_follow_the_song() {
+        let map = TempoMap::constant(60.0, 0.0).unwrap();
+        let points = [(1.0, 1.0), (2.0, 0.0), (3.0, 0.0)];
+        let points = points.map(|(beat, value)| CurvePoint { beat, value });
+        let curve = StemCurve {
+            stem: Stem::Bass,
+            param: StemParam::Volume,
+            points: points.to_vec(),
+        };
+        let play = StemPlay::new(StemMix::default(), &[curve], Some(&map));
+        // From the start, and from the middle of the slope without a fade.
+        for start_s in [0.0, 1.5] {
+            let start = (start_s * f64::from(RATE)) as u64;
+            let mut mixer = Mixer::new(&play, RATE, start);
+            for frame in start..u64::from(RATE) * 5 / 2 {
+                let out = mixer.run(&play, frame, [[1.0; 2], [0.0; 2], [1.0; 2], [0.0; 2]])[0];
+                let wanted = 2.0 - (frame as f32 / RATE as f32).clamp(1.0, 2.0);
+                assert!((out - wanted).abs() < 0.002, "{frame}: {out} {wanted}");
+            }
+        }
+    }
+
+    #[test]
     fn turning_and_muting_does_not_click() {
-        let mut mixer = Mixer::new(&StemMix::default(), RATE);
+        let mut play = StemPlay::default();
+        let mut mixer = Mixer::new(&play, RATE, 0);
         let mut mix = StemMix::default();
         let mut before = 0.0;
         for (i, s) in tone(100.0).enumerate() {
@@ -391,9 +496,10 @@ mod tests {
                 _ => {}
             }
             if i % 10_000 == 0 {
-                mixer.set(&mix);
+                play = StemPlay::new(mix, &[], None);
+                mixer.changed(&play);
             }
-            let out = mixer.run([[s; 2], [s; 2], [0.0; 2], [0.0; 2]])[0];
+            let out = mixer.run(&play, 0, [[s; 2], [s; 2], [0.0; 2], [0.0; 2]])[0];
             assert!((out - before).abs() < 0.04, "{i}: {before} {out}");
             before = out;
         }

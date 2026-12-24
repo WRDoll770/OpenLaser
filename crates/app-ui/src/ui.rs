@@ -18,6 +18,7 @@ use crate::midi::MidiWindow;
 use crate::mixes::MixWindow;
 use crate::preview;
 use crate::session::Session;
+use crate::stem_lanes::StemLanes;
 use crate::stems::StemWindow;
 use crate::timecode::TimecodeWindow;
 use crate::timeline::Timeline;
@@ -41,6 +42,7 @@ pub struct App {
     pub(crate) cues: CueEditor,
     pub(crate) mixes: MixWindow,
     pub(crate) stems: StemWindow,
+    pub(crate) stem_lanes: StemLanes,
     pub(crate) timecode: TimecodeWindow,
 }
 
@@ -61,6 +63,7 @@ impl App {
             cues: CueEditor::default(),
             mixes: MixWindow::default(),
             stems: StemWindow::default(),
+            stem_lanes: StemLanes::default(),
             timecode: TimecodeWindow::default(),
         }
     }
