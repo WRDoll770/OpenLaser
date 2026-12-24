@@ -1,12 +1,13 @@
-//! A song with everything it needs in one file, for another computer or as a
-//! backup: a ZIP with `song.json` and the untouched audio file.
+//! Files for other computers and for safekeeping, all of them ZIPs with JSON and
+//! the untouched audio: a song with everything it needs, or the whole library.
 
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 
-use core_model::{Command, InterfaceId, Project, Shape, ShapeId, Song, SongId, Targets};
+use core_model::{Command, History, InterfaceId, Project, Shape, ShapeId, Song, SongId, Targets};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zip::result::ZipError;
 use zip::write::SimpleFileOptions;
@@ -14,7 +15,10 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 /// Extension of these files.
 pub const PACKAGE_EXTENSION: &str = "olsong";
+/// Extension of a whole library.
+pub const BACKUP_EXTENSION: &str = "olbackup";
 const VERSION: u32 = 1;
+const LIBRARY: &str = "library.json";
 const CONTENT: &str = "song.json";
 /// More than any song needs. Keeps a broken file from filling the memory.
 const MAX_CONTENT: u64 = 256 << 20;
@@ -23,9 +27,11 @@ const MAX_CONTENT: u64 = 256 << 20;
 pub enum PackageError {
     #[error("Die Audiodatei fehlt: {0}")]
     NoAudio(PathBuf),
-    #[error("Das ist kein vollständiger OpenLaser-Song.")]
-    NotASong,
-    #[error("Der Song stammt von einer neueren Programmversion. Bitte das Programm aktualisieren.")]
+    #[error("Das ist keine vollständige OpenLaser-Datei.")]
+    Incomplete,
+    #[error(
+        "Die Datei stammt von einer neueren Programmversion. Bitte das Programm aktualisieren."
+    )]
     TooNew,
     #[error("Dateifehler: {0}")]
     Io(#[from] io::Error),
@@ -35,7 +41,7 @@ impl From<ZipError> for PackageError {
     fn from(error: ZipError) -> Self {
         match error {
             ZipError::Io(error) => Self::Io(error),
-            _ => Self::NotASong,
+            _ => Self::Incomplete,
         }
     }
 }
@@ -45,7 +51,7 @@ impl From<serde_json::Error> for PackageError {
         if error.is_io() {
             Self::Io(error.into())
         } else {
-            Self::NotASong
+            Self::Incomplete
         }
     }
 }
@@ -57,6 +63,108 @@ pub struct SongPackage {
     shapes: Vec<Shape>,
     /// Names of the interfaces that cues are limited to.
     interfaces: BTreeMap<InterfaceId, String>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Library {
+    version: u32,
+    project: Project,
+}
+
+/// Writes the whole library into one file. Returns the titles of songs whose
+/// audio is missing; everything else about them is saved nevertheless. Takes a
+/// while, so not for the main thread.
+pub fn write_backup(project: Project, path: &Path) -> Result<Vec<String>, PackageError> {
+    let library = Library {
+        version: VERSION,
+        project,
+    };
+    let mut missing = Vec::new();
+    whole_file(path, |file| {
+        let mut zip = ZipWriter::new(BufWriter::new(file));
+        zip.start_file(LIBRARY, stored(0))?;
+        serde_json::to_writer(&mut zip, &library)?;
+        for song in library.project.songs.values() {
+            let Ok(mut audio) = File::open(&song.audio_file) else {
+                missing.push(song.title.clone());
+                continue;
+            };
+            zip.start_file(backup_name(song), stored(audio.metadata()?.len()))?;
+            io::copy(&mut audio, &mut zip)?;
+        }
+        let file = zip.finish()?.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        Ok(())
+    })?;
+    Ok(missing)
+}
+
+/// Reads a library back. Audio that is not where it used to be goes into
+/// `audio_dir`. Takes a while, so not for the main thread.
+pub fn read_backup(path: &Path, audio_dir: &Path) -> Result<Project, PackageError> {
+    let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
+    let library: Library = read_content(&mut zip, LIBRARY)?;
+    // The same checks as for every edit.
+    let mut history = History::default();
+    history
+        .execute(Command::Batch(library.project.into_commands()))
+        .map_err(|_| PackageError::Incomplete)?;
+    let mut project = history.project().clone();
+    fs::create_dir_all(audio_dir)?;
+    for song in project.songs.values_mut() {
+        let mut audio = match zip.by_name(&backup_name(song)) {
+            Ok(audio) => audio,
+            // It was missing already when the backup was made.
+            Err(ZipError::FileNotFound) => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let size = audio.size();
+        let is_there = |file: &Path| fs::metadata(file).is_ok_and(|m| m.len() == size);
+        if is_there(&song.audio_file) {
+            continue;
+        }
+        let ending = audio_name(&song.audio_file);
+        let ending = ending.trim_start_matches("audio");
+        let name = |id: SongId| format!("{} {}{ending}", file_name(&song.title), id.0);
+        let mut target = audio_dir.join(name(song.id));
+        if target.exists() && !is_there(&target) {
+            target = audio_dir.join(name(SongId::new()));
+        }
+        if !target.exists() {
+            whole_file(&target, |mut file| {
+                io::copy(&mut audio, &mut file)?;
+                file.sync_all()?;
+                Ok(())
+            })?;
+        }
+        song.audio_file = target;
+    }
+    Ok(project)
+}
+
+fn backup_name(song: &Song) -> String {
+    let name = audio_name(&song.audio_file);
+    format!("audio/{}{}", song.id.0, name.trim_start_matches("audio"))
+}
+
+fn stored(size: u64) -> SimpleFileOptions {
+    SimpleFileOptions::default()
+        .compression_method(CompressionMethod::Stored)
+        .large_file(size > u64::from(u32::MAX / 2))
+}
+
+fn read_content<T: DeserializeOwned>(
+    zip: &mut ZipArchive<BufReader<File>>,
+    name: &str,
+) -> Result<T, PackageError> {
+    let mut content = Vec::new();
+    zip.by_name(name)?
+        .take(MAX_CONTENT)
+        .read_to_end(&mut content)?;
+    if serde_json::from_slice::<Version>(&content)?.version > VERSION {
+        return Err(PackageError::TooNew);
+    }
+    Ok(serde_json::from_slice(&content)?)
 }
 
 /// Enough to tell a newer file from a broken one.
@@ -87,9 +195,7 @@ impl SongPackage {
         let audio_file = &self.song.audio_file;
         let mut audio =
             File::open(audio_file).map_err(|_| PackageError::NoAudio(audio_file.clone()))?;
-        let options = SimpleFileOptions::default()
-            .compression_method(CompressionMethod::Stored)
-            .large_file(audio.metadata()?.len() > u64::from(u32::MAX / 2));
+        let options = stored(audio.metadata()?.len());
         whole_file(path, |file| {
             let mut zip = ZipWriter::new(BufWriter::new(file));
             zip.start_file(CONTENT, options)?;
@@ -106,18 +212,11 @@ impl SongPackage {
     /// for the main thread.
     pub fn read(path: &Path, audio_dir: &Path) -> Result<Self, PackageError> {
         let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
-        let mut content = Vec::new();
-        zip.by_name(CONTENT)?
-            .take(MAX_CONTENT)
-            .read_to_end(&mut content)?;
-        if serde_json::from_slice::<Version>(&content)?.version > VERSION {
-            return Err(PackageError::TooNew);
-        }
-        let mut package: Self = serde_json::from_slice(&content)?;
+        let mut package: Self = read_content(&mut zip, CONTENT)?;
         package
             .song
             .validate()
-            .map_err(|_| PackageError::NotASong)?;
+            .map_err(|_| PackageError::Incomplete)?;
 
         // The names inside the archive never become a path; only the extension
         // is used, and only if it is a plain one.
@@ -217,7 +316,7 @@ fn whole_file(
 
 #[cfg(test)]
 mod tests {
-    use core_model::{Geometry, History, InterfaceConfig, LaserCue, Point, TempoMap, VectorPath};
+    use core_model::{Geometry, InterfaceConfig, LaserCue, Point, TempoMap, VectorPath};
 
     use super::*;
 
@@ -342,5 +441,40 @@ mod tests {
         let result = SongPackage::new(&project, id).unwrap().write(&good);
         assert!(matches!(result, Err(PackageError::NoAudio(_))));
         assert_eq!(fs::read(&good).unwrap(), bytes, "the old file survives");
+    }
+
+    #[test]
+    fn library_survives_a_new_computer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut project, id) = sample(dir.path());
+        let lost = Song::new("Weg", dir.path().join("weg.wav"), 9.0);
+        project.songs.insert(lost.id, lost.clone());
+        let file = dir.path().join("alles.olbackup");
+        let missing = write_backup(project.clone(), &file).unwrap();
+        assert_eq!(missing, ["Weg"]);
+
+        // On the same computer nothing is copied.
+        let songs = dir.path().join("Songs");
+        assert_eq!(read_backup(&file, &songs).unwrap(), project);
+        assert_eq!(fs::read_dir(&songs).unwrap().count(), 0);
+
+        fs::remove_file(&project.songs[&id].audio_file).unwrap();
+        let mut restored = read_backup(&file, &songs).unwrap();
+        let audio = &mut restored.songs.get_mut(&id).unwrap().audio_file;
+        assert_eq!(fs::read(&*audio).unwrap(), b"not really music");
+        // Twice does not make two copies.
+        read_backup(&file, &songs).unwrap();
+        assert_eq!(fs::read_dir(&songs).unwrap().count(), 1);
+        audio.clone_from(&project.songs[&id].audio_file);
+        assert_eq!(restored, project);
+
+        // A song is no backup.
+        let song = dir.path().join("Lied.olsong");
+        fs::write(&project.songs[&id].audio_file, b"x").unwrap();
+        SongPackage::new(&project, id)
+            .unwrap()
+            .write(&song)
+            .unwrap();
+        assert!(read_backup(&song, &songs).is_err());
     }
 }

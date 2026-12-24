@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::{CueId, Effects, InterfaceId, ModelError, ShapeId, ensure};
+use crate::{CueId, Effects, InterfaceId, ModelError, ShapeId, SongId, ensure};
 
 /// Which laser interfaces play something.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -20,6 +20,13 @@ impl Targets {
     }
 }
 
+/// Where a cue in a mix was taken from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CueOrigin {
+    pub song: SongId,
+    pub cue: CueId,
+}
+
 /// A shape on the song timeline. Positions are beats, never milliseconds, so a
 /// corrected beat grid moves the cue along with the music.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -32,6 +39,8 @@ pub struct LaserCue {
     pub effects: Effects,
     #[serde(default)]
     pub targets: Targets,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<CueOrigin>,
 }
 
 impl LaserCue {
@@ -43,6 +52,7 @@ impl LaserCue {
             shape,
             effects: Effects::default(),
             targets: Targets::All,
+            origin: None,
         }
     }
 

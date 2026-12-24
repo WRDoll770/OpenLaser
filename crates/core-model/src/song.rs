@@ -2,7 +2,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{LaserCue, ModelError, SongId, TempoMap, ensure};
+use crate::{LaserCue, Mix, ModelError, SongId, TempoMap, ensure};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -48,6 +48,9 @@ pub struct Song {
     pub tempo_map: Option<TempoMap>,
     #[serde(default)]
     pub cues: Vec<LaserCue>,
+    /// How the audio file was made, if it is a mix of other songs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix: Option<Mix>,
 }
 
 impl Song {
@@ -62,6 +65,7 @@ impl Song {
             stems: StemState::default(),
             tempo_map: None,
             cues: Vec::new(),
+            mix: None,
         }
     }
 
@@ -110,6 +114,7 @@ impl Song {
             "song",
             "cues need a tempo map",
         )?;
+        self.mix.as_ref().map_or(Ok(()), Mix::validate)?;
         self.cues.iter().try_for_each(LaserCue::validate)
     }
 }

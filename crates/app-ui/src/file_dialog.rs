@@ -4,22 +4,46 @@
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 
-use storage::PACKAGE_EXTENSION;
+use storage::{BACKUP_EXTENSION, PACKAGE_EXTENSION};
 
-const TITLE: &str = "Songs importieren";
-const EXPORT_TITLE: &str = "Song exportieren";
-const EXTENSIONS: [&str; 10] = [
-    "wav",
-    "flac",
-    "mp3",
-    "m4a",
-    "mp4",
-    "aac",
-    "ogg",
-    "aif",
-    "aiff",
-    PACKAGE_EXTENSION,
-];
+/// What the user is asked for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Question {
+    ImportSongs,
+    ExportSong,
+    SaveBackup,
+    OpenBackup,
+}
+
+impl Question {
+    fn title(self) -> &'static str {
+        match self {
+            Self::ImportSongs => "Songs importieren",
+            Self::ExportSong => "Song exportieren",
+            Self::SaveBackup => "Backup der Library sichern",
+            Self::OpenBackup => "Backup der Library einspielen",
+        }
+    }
+
+    fn extensions(self) -> &'static [&'static str] {
+        match self {
+            Self::ImportSongs => &[
+                "wav",
+                "flac",
+                "mp3",
+                "m4a",
+                "mp4",
+                "aac",
+                "ogg",
+                "aif",
+                "aiff",
+                PACKAGE_EXTENSION,
+            ],
+            Self::ExportSong => &[PACKAGE_EXTENSION],
+            Self::SaveBackup | Self::OpenBackup => &[BACKUP_EXTENSION],
+        }
+    }
+}
 
 #[derive(Default)]
 pub struct FileDialog {
@@ -32,17 +56,17 @@ impl FileDialog {
     }
 
     /// Call it on the main thread, macOS insists on that.
-    pub fn open(&mut self) {
+    pub fn open(&mut self, question: Question) {
         let (tx, rx) = channel();
         self.answer = Some(rx);
-        ask(tx);
+        ask(question, tx);
     }
 
-    /// Asks where to put an exported song. Also only on the main thread.
-    pub fn save(&mut self, name: &str) {
+    /// Asks where to put a file. Also only on the main thread.
+    pub fn save(&mut self, question: Question, name: &str) {
         let (tx, rx) = channel();
         self.answer = Some(rx);
-        ask_where(name, tx);
+        ask_where(question, name, tx);
     }
 
     /// The chosen files, once.
@@ -62,10 +86,10 @@ impl FileDialog {
 
 /// Without a parent window the dialog blocks nothing here.
 #[cfg(not(target_os = "macos"))]
-fn ask(answer: Sender<Vec<PathBuf>>) {
+fn ask(question: Question, answer: Sender<Vec<PathBuf>>) {
     let dialog = rfd::AsyncFileDialog::new()
-        .set_title(TITLE)
-        .add_filter("Audio", &EXTENSIONS)
+        .set_title(question.title())
+        .add_filter("OpenLaser", question.extensions())
         .pick_files();
     std::thread::spawn(move || {
         let files = pollster::block_on(dialog).unwrap_or_default();
@@ -75,10 +99,10 @@ fn ask(answer: Sender<Vec<PathBuf>>) {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn ask_where(name: &str, answer: Sender<Vec<PathBuf>>) {
+fn ask_where(question: Question, name: &str, answer: Sender<Vec<PathBuf>>) {
     let dialog = rfd::AsyncFileDialog::new()
-        .set_title(EXPORT_TITLE)
-        .add_filter("OpenLaser-Song", &[PACKAGE_EXTENSION])
+        .set_title(question.title())
+        .add_filter("OpenLaser", question.extensions())
         .set_file_name(name)
         .save_file();
     std::thread::spawn(move || {
@@ -90,7 +114,7 @@ fn ask_where(name: &str, answer: Sender<Vec<PathBuf>>) {
 /// `rfd` would attach the dialog to the window here, which then takes no clicks.
 /// This one is a window of its own.
 #[cfg(target_os = "macos")]
-fn ask(answer: Sender<Vec<PathBuf>>) {
+fn ask(question: Question, answer: Sender<Vec<PathBuf>>) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSModalResponseOK, NSOpenPanel};
     use objc2_foundation::{NSArray, NSString};
@@ -101,10 +125,11 @@ fn ask(answer: Sender<Vec<PathBuf>>) {
         return;
     };
     let panel = NSOpenPanel::openPanel(main);
-    panel.setMessage(Some(&NSString::from_str(TITLE)));
-    panel.setAllowsMultipleSelection(true);
-    let types = EXTENSIONS.map(|e| UTType::typeWithFilenameExtension(&NSString::from_str(e)));
-    let types: Vec<_> = types.into_iter().flatten().collect();
+    panel.setMessage(Some(&NSString::from_str(question.title())));
+    panel.setAllowsMultipleSelection(question == Question::ImportSongs);
+    let types = question.extensions().iter();
+    let types = types.filter_map(|e| UTType::typeWithFilenameExtension(&NSString::from_str(e)));
+    let types: Vec<_> = types.collect();
     panel.setAllowedContentTypes(&NSArray::from_retained_slice(&types));
     let chosen = panel.clone();
     let done = block2::RcBlock::new(move |response| {
@@ -119,7 +144,7 @@ fn ask(answer: Sender<Vec<PathBuf>>) {
 }
 
 #[cfg(target_os = "macos")]
-fn ask_where(name: &str, answer: Sender<Vec<PathBuf>>) {
+fn ask_where(question: Question, name: &str, answer: Sender<Vec<PathBuf>>) {
     use objc2::MainThreadMarker;
     use objc2_app_kit::{NSModalResponseOK, NSSavePanel};
     use objc2_foundation::NSString;
@@ -128,7 +153,7 @@ fn ask_where(name: &str, answer: Sender<Vec<PathBuf>>) {
         return;
     };
     let panel = NSSavePanel::savePanel(main);
-    panel.setMessage(Some(&NSString::from_str(EXPORT_TITLE)));
+    panel.setMessage(Some(&NSString::from_str(question.title())));
     panel.setNameFieldStringValue(&NSString::from_str(name));
     let chosen = panel.clone();
     let done = block2::RcBlock::new(move |response| {

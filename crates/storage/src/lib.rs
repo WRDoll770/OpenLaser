@@ -15,7 +15,10 @@ use core_model::{Command, History, ModelError, Project};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 
 pub use autosave::Autosave;
-pub use package::{PACKAGE_EXTENSION, PackageError, SongPackage, file_name};
+pub use package::{
+    BACKUP_EXTENSION, PACKAGE_EXTENSION, PackageError, SongPackage, file_name, read_backup,
+    write_backup,
+};
 
 /// Marks the file as ours ("OLSR").
 const APPLICATION_ID: i32 = 0x4F4C_5352;

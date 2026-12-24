@@ -107,7 +107,10 @@ Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewert
 - **`Song`:** `analysis` und `stems` sind zwei getrennte Zustände. **(geändert)** Keiner davon sperrt die Wiedergabe: Ohne Analyse ist der Song reiner Player, Cues brauchen eine Tempo-Map.
 - **`TempoMap`:** Warp-Marker (Beat und Zeit) plus Taktwechsel. Ein Beat ist immer eine Viertelnote.
 - **Tempo-Erkennung:** Liest immer den ganzen Song und liefert möglichst wenige Abschnitte mit festem Tempo, dazu Taktart und die erste „Eins“. Findet sie keinen durchgehenden Takt, meldet sie das, statt zu raten. Halbes oder doppeltes Tempo und eine falsche „Eins“ sind nie ganz auszuschließen, deshalb lässt sich das Raster von Hand korrigieren. Neue Songs werden nach dem Import nacheinander in einem Hintergrund-Thread gelesen, der geladene Song kommt zuerst dran. Das Ergebnis ist kein Undo-Schritt und überschreibt nie ein vorhandenes Raster. Beim Umzählen (doppeltes Tempo, andere „Eins“) bleiben Cues an ihrer Stelle in der Musik, beim Verschieben des Rasters wandern sie mit.
-- **Mix (Phase 3):** wird als `Song` mit eigener `SongId` gespeichert, dazu die Herkunft: enthaltene Songs, Beat-Offsets und Übergänge. Dadurch gelten Laden, Preload und Cues ohne Sonderfälle. Übernommene Cues merken sich ihre Original-`CueId`, damit Änderungen gezielt in ausgewählte Mixes übertragen werden können.
+- **Mix:** ein `Song` mit eigener `SongId`, dazu das Rezept (`Mix`): Ausschnitt je Song in Beats und Länge des Übergangs. Dadurch gelten Laden, Preload und Cues ohne Sonderfälle. **(geändert)** Mixe werden immer vorab gerendert (`audio_engine::render_mix`), damit live nur eine Datei läuft.
+  - Jeder Song behält sein Tempo. Im Übergang gleitet es von einem zum anderen, beide laufen dabei etwas schneller oder langsamer, die Tonhöhe also auch. Der Bass wechselt in der Mitte des Übergangs.
+  - Übernommene Cues merken sich Song und Cue, aus denen sie stammen. So lassen sich spätere Änderungen in ausgewählte Mixe übertragen, Cues aus dem Mix selbst bleiben unberührt.
+  - Jedes Rendern schreibt eine neue Datei, damit Undo zurückkann. Unbenutzte werden beim nächsten Start gelöscht.
 - **`MidiBinding`:** höchstens eine Aktion pro Kanal und Note.
 - Verwendete Formen und Songs lassen sich nicht löschen, damit keine Show ins Leere läuft.
 
@@ -118,6 +121,8 @@ SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `midi_bindings
 Eine beschädigte, fremde oder zu neue Datei wird nicht angefasst: Das Programm startet dann ohne Speichern und zeigt den Grund an. Ein zweites Fenster kann dieselbe Library nicht öffnen. `MIGRATIONS` bringt ältere Dateien auf den neuen Stand.
 
 Der Export eines Songs (`.olsong`) ist ein ZIP mit demselben JSON, den benutzten Formen und der unveränderten Audiodatei. Beim Import entsteht immer ein neuer Song. Gleiche Formen werden wiederverwendet, inzwischen geänderte bringt der Song als eigene mit. Laser werden über ihre ID und sonst über ihren Namen zugeordnet. Das Audio landet im Ordner `Songs` neben der Library.
+
+Das Backup (`.olbackup`) enthält ebenso die ganze Library. Einspielen ersetzt alles in einem Undo-Schritt und schaltet die Laser vorher dunkel.
 
 ## Automatische Show **(neu)**
 

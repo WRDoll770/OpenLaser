@@ -6,6 +6,7 @@ use eframe::egui::{Align, Button, Layout, RichText, Slider, Ui, Vec2};
 
 use storage::{PACKAGE_EXTENSION, file_name};
 
+use crate::file_dialog::Question;
 use crate::ui::App;
 
 impl App {
@@ -26,6 +27,12 @@ impl App {
         if let (Some(file), Some(song)) = (self.export.0.take().pop(), self.export.1) {
             self.session.export(song, file);
         }
+        if let Some(file) = self.backup.0.take().pop() {
+            match self.backup.1 {
+                Question::OpenBackup => self.session.restore_backup(file),
+                _ => self.session.save_backup(file),
+            }
+        }
     }
 
     pub(crate) fn songs(&mut self, ui: &mut Ui) {
@@ -35,12 +42,12 @@ impl App {
             .project()
             .songs
             .values()
-            .map(|s| (s.title.clone(), s.id))
+            .map(|s| (s.title.clone(), s.id, s.mix.is_some()))
             .collect();
         songs.sort();
         let status = self.player_status();
-        let (mut remove, mut export) = (None, None);
-        for (title, id) in songs {
+        let (mut remove, mut export, mut edit) = (None, None, None);
+        for (title, id, is_mix) in songs {
             let preload = match status.preload {
                 PreloadState::Loading(song) if song == id => "Lädt",
                 PreloadState::Ready(song) if song == id => "Bereit",
@@ -75,6 +82,9 @@ impl App {
                     if ui.add_enabled(!self.export.0.is_open(), button).clicked() {
                         export = Some((id, title.clone()));
                     }
+                    if is_mix && ui.button("Mix bearbeiten").clicked() {
+                        edit = Some(id);
+                    }
                     if ui.button("Aus der Library entfernen").clicked() {
                         remove = Some(id);
                     }
@@ -84,10 +94,13 @@ impl App {
         if let Some(id) = remove {
             self.session.execute(Command::RemoveSong(id));
         }
+        if let Some(id) = edit {
+            self.edit_mix(id);
+        }
         if let Some((id, title)) = export {
             let name = format!("{}.{}", file_name(&title), PACKAGE_EXTENSION);
             self.export.1 = Some(id);
-            self.export.0.save(&name);
+            self.export.0.save(Question::ExportSong, &name);
         }
         if self.session.exporting() > 0 {
             ui.weak("Song wird exportiert");
@@ -102,13 +115,19 @@ impl App {
             1 => drop(ui.weak("1 Song wird analysiert")),
             n => drop(ui.weak(format!("{n} Songs werden analysiert"))),
         }
+        if self.session.mix_progress().is_some() {
+            ui.weak("Mix wird gerechnet");
+        }
+        if !self.session.project().songs.is_empty() && ui.button("+ Mix erstellen").clicked() {
+            self.new_mix();
+        }
         let import = Button::new("+ Songs importieren");
         if ui
             .add_enabled(!self.files.is_open(), import)
             .on_hover_text("Oder Dateien ins Fenster ziehen")
             .clicked()
         {
-            self.files.open();
+            self.files.open(Question::ImportSongs);
         }
     }
 
@@ -176,7 +195,7 @@ impl App {
     }
 }
 
-fn clock(seconds: f64) -> String {
+pub(crate) fn clock(seconds: f64) -> String {
     let total = seconds.max(0.0) as u64;
     format!("{}:{:02}", total / 60, total % 60)
 }
@@ -260,6 +279,7 @@ mod tests {
             shape: tunnel,
             effects: Default::default(),
             targets: Targets::All,
+            origin: None,
         }];
         session.act(&ShowAction::Load { song: id });
         session.execute(Command::PutSong(Box::new(song)));

@@ -3,18 +3,22 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, MutexGuard};
 
-use audio_engine::probe;
+use audio_engine::{AudioError, DeckState, MixInput, probe, render_mix};
 use core_model::{
     AnalysisState, Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo,
-    Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe, Targets, VectorPath,
-    Waveform,
+    Mix, Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe, Targets,
+    TempoMap, VectorPath, Waveform,
 };
 use laser_engine::{DriverRegistry, EngineError};
 use show_control::Trigger;
-use storage::{Autosave, PACKAGE_EXTENSION, PackageError, SongPackage, StorageError, Store};
+use storage::{
+    Autosave, BACKUP_EXTENSION, PACKAGE_EXTENSION, PackageError, SongPackage, StorageError, Store,
+    file_name, read_backup, write_backup,
+};
 
 use crate::analysis::{Analyzer, Job, Loudness};
 use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
@@ -118,6 +122,8 @@ pub struct Session {
     /// Finished exports: title and result.
     exports: (Sender<Exported>, Receiver<Exported>),
     exporting: usize,
+    mix: Option<MixJob>,
+    backup: Option<Receiver<Result<Backup, PackageError>>>,
     analyzer: Analyzer,
     analyzing: BTreeSet<SongId>,
     /// Songs read since the program was started.
@@ -129,8 +135,35 @@ pub struct Session {
     save_failed: Option<String>,
 }
 
+/// How the files of rendered mixes end.
+const MIX_ENDING: &str = ".mix.wav";
+
 type Imported = (PathBuf, Result<Found, String>);
 type Exported = (String, Result<(), PackageError>);
+
+/// A mix that is being rendered.
+struct MixJob {
+    /// The finished song, except for its length.
+    song: Song,
+    /// It takes the place of an existing one.
+    replaces: bool,
+    /// In thousandths.
+    progress: Arc<AtomicU32>,
+    cancel: Arc<AtomicBool>,
+    result: Receiver<Result<Option<f64>, AudioError>>,
+}
+
+impl Drop for MixJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Relaxed);
+    }
+}
+
+enum Backup {
+    /// With the titles of the songs whose audio is missing.
+    Saved(Vec<String>),
+    Read(Box<Project>),
+}
 
 enum Found {
     Audio(Song),
@@ -162,6 +195,7 @@ impl Session {
                 if is_new {
                     session.save();
                 }
+                session.remove_old_mixes();
                 // Whatever was not finished last time.
                 let songs: Vec<_> = session.project().songs.keys().copied().collect();
                 for id in songs {
@@ -202,6 +236,8 @@ impl Session {
             audio_dir: None,
             exports: channel(),
             exporting: 0,
+            mix: None,
+            backup: None,
             analyzer: Analyzer::new(),
             analyzing: BTreeSet::new(),
             loudness: BTreeMap::new(),
@@ -270,15 +306,8 @@ impl Session {
 
     /// Writes a song with its audio and cues into one file, in the background.
     pub fn export(&mut self, song: SongId, mut file: PathBuf) {
-        let extension = file.extension().unwrap_or_default();
-        if !extension.eq_ignore_ascii_case(PACKAGE_EXTENSION) {
-            // Without it nobody could import the file again.
-            file.as_mut_os_string()
-                .push(format!(".{PACKAGE_EXTENSION}"));
-            if file.exists() {
-                self.error = Some(format!("{} gibt es schon.", file.display()));
-                return;
-            }
+        if !self.complete_name(&mut file, PACKAGE_EXTENSION) {
+            return;
         }
         let Some(package) = SongPackage::new(self.project(), song) else {
             return;
@@ -292,9 +321,189 @@ impl Session {
         });
     }
 
+    /// Without its extension nobody could open the file again. `false` if the
+    /// complete name is taken, about which the dialog did not ask.
+    fn complete_name(&mut self, file: &mut PathBuf, wanted: &str) -> bool {
+        let extension = file.extension().unwrap_or_default();
+        if extension.eq_ignore_ascii_case(wanted) {
+            return true;
+        }
+        file.as_mut_os_string().push(format!(".{wanted}"));
+        if file.exists() {
+            self.error = Some(format!("{} gibt es schon.", file.display()));
+            return false;
+        }
+        true
+    }
+
+    /// Writes the whole library into one file, in the background.
+    pub fn save_backup(&mut self, mut file: PathBuf) {
+        if !self.complete_name(&mut file, BACKUP_EXTENSION) {
+            return;
+        }
+        let (sender, result) = channel();
+        self.backup = Some(result);
+        let project = self.project().clone();
+        std::thread::spawn(move || {
+            let result = write_backup(project, &file);
+            // The program may be closed already.
+            let _ = sender.send(result.map(Backup::Saved));
+        });
+    }
+
+    /// Replaces everything by a backup, once it has been read completely.
+    pub fn restore_backup(&mut self, file: PathBuf) {
+        let Some(dir) = self.audio_dir.clone() else {
+            self.error = Some("Ohne Library lässt sich kein Backup einspielen.".into());
+            return;
+        };
+        let (sender, result) = channel();
+        self.backup = Some(result);
+        std::thread::spawn(move || {
+            let result = read_backup(&file, &dir).map(|p| Backup::Read(Box::new(p)));
+            let _ = sender.send(result);
+        });
+    }
+
+    pub fn is_saving_backup(&self) -> bool {
+        self.backup.is_some()
+    }
+
+    fn poll_backup(&mut self) {
+        let Some(result) = self.backup.as_ref().and_then(|b| b.try_recv().ok()) else {
+            return;
+        };
+        self.backup = None;
+        match result {
+            Ok(Backup::Saved(missing)) if missing.is_empty() => {}
+            Ok(Backup::Saved(missing)) => {
+                let titles = missing.join(", ");
+                let text =
+                    format!("Backup gesichert, aber ohne die fehlenden Audiodateien: {titles}");
+                self.error = Some(text);
+            }
+            Ok(Backup::Read(project)) => {
+                // Nobody has seen yet what the backup would show.
+                self.control().rig.engine.blackout();
+                self.execute(self.project().replaced_by(*project));
+            }
+            Err(error) => self.error = Some(format!("Backup: {error}")),
+        }
+    }
+
     /// Number of songs still being exported.
     pub fn exporting(&self) -> usize {
         self.exporting
+    }
+
+    /// Renders a mix in the background and then adds it to the library, or puts it
+    /// in the place of `edits`. `map` is the tempo map of the mix.
+    pub fn render_mix(&mut self, title: String, mix: Mix, map: TempoMap, edits: Option<SongId>) {
+        let Some(dir) = self.audio_dir.clone() else {
+            self.error = Some("Ohne Library lässt sich kein Mix speichern.".into());
+            return;
+        };
+        let songs = &self.project().songs;
+        let parts = mix.parts.iter().map(|part| songs.get(&part.song));
+        let Some(parts) = parts.collect::<Option<Vec<_>>>() else {
+            return; // The window only offers songs that exist.
+        };
+        let input = |song: &&Song| {
+            Some(MixInput {
+                file: song.audio_file.clone(),
+                tempo_map: song.tempo_map.clone()?,
+            })
+        };
+        let inputs: Vec<_> = parts.iter().filter_map(input).collect();
+        let name = format!("{} {}{MIX_ENDING}", file_name(&title), SongId::new().0);
+        let file = dir.join(name);
+        let old = edits.and_then(|id| songs.get(&id));
+        // Cues made in the mix itself stay where they are.
+        let own = old.iter().flat_map(|s| &s.cues);
+        let own = own.filter(|cue| cue.origin.is_none()).cloned();
+        let song = Song {
+            id: old.map_or_else(SongId::new, |s| s.id),
+            analysis: AnalysisState::Ready,
+            cues: mix.cues(&parts).into_iter().chain(own).collect(),
+            tempo_map: Some(map.clone()),
+            mix: Some(mix.clone()),
+            ..Song::new(title, &file, 1.0)
+        };
+        let (sender, result) = channel();
+        let (progress, cancel) = (
+            Arc::new(AtomicU32::new(0)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        self.mix = Some(MixJob {
+            song,
+            replaces: old.is_some(),
+            progress: progress.clone(),
+            cancel: cancel.clone(),
+            result,
+        });
+        std::thread::spawn(move || {
+            let report = |share: f64| {
+                progress.store((share * 1000.0) as u32, Relaxed);
+                !cancel.load(Relaxed)
+            };
+            let result = std::fs::create_dir_all(&dir)
+                .map_err(|e| AudioError::Write(e.to_string()))
+                .and_then(|()| render_mix(&mix, &inputs, &map, &file, report));
+            // The program may be closed already.
+            let _ = sender.send(result);
+        });
+    }
+
+    /// From 0 to 1 while a mix is being rendered.
+    pub fn mix_progress(&self) -> Option<f32> {
+        let job = self.mix.as_ref()?;
+        Some(job.progress.load(Relaxed) as f32 / 1000.0)
+    }
+
+    pub fn cancel_mix(&mut self) {
+        self.mix = None;
+    }
+
+    fn poll_mix(&mut self) {
+        let Some(result) = self.mix.as_ref().and_then(|m| m.result.try_recv().ok()) else {
+            return;
+        };
+        let Some(job) = self.mix.take() else { return };
+        match result {
+            Ok(Some(duration_s)) => {
+                let song = Song {
+                    duration_s,
+                    ..job.song.clone()
+                };
+                // Reads the new sound for the timeline.
+                self.loudness.remove(&song.id);
+                // Removed in the meantime, so nobody wants it any more.
+                if !job.replaces || self.project().songs.contains_key(&song.id) {
+                    let id = song.id;
+                    self.execute(Command::PutSong(Box::new(song)));
+                    self.reload(id);
+                }
+            }
+            Ok(None) => {}
+            Err(error) => self.error = Some(format!("{}: {error}", job.song.title)),
+        }
+    }
+
+    /// Lets the player use the new sound of a song. Music that is playing goes on.
+    fn reload(&mut self, id: SongId) {
+        let status = self.control().rig.player.as_ref().map(|p| p.status());
+        match status {
+            Some(status) if status.song == Some(id) => {
+                if status.state == DeckState::Playing {
+                    let text =
+                        "Der Mix ist neu gerechnet, es läuft noch der alte Stand. Bitte neu laden.";
+                    self.error = Some(text.into());
+                } else {
+                    self.act(&ShowAction::Load { song: id });
+                }
+            }
+            _ => {}
+        }
     }
 
     /// Number of files still being imported.
@@ -327,6 +536,8 @@ impl Session {
                 self.error = Some(format!("{title}: {error}"));
             }
         }
+        self.poll_mix();
+        self.poll_backup();
         self.poll_analysis();
         let mut control = self.control.lock();
         control.rig.poll();
@@ -372,6 +583,25 @@ impl Session {
                 self.analyzer.hurry(id);
             } else {
                 self.analyze(id, true);
+            }
+        }
+    }
+
+    /// Every rendering has a file of its own, so that undo can go back to it. At
+    /// the next start nothing can be undone and the unused ones may go.
+    fn remove_old_mixes(&self) {
+        let files = self
+            .audio_dir
+            .as_ref()
+            .and_then(|d| std::fs::read_dir(d).ok());
+        for file in files.into_iter().flatten().flatten() {
+            let (path, name) = (file.path(), file.file_name());
+            let is_mix = name.to_string_lossy().ends_with(MIX_ENDING);
+            // The name alone, because the whole folder may have been moved.
+            let used = |song: &Song| song.audio_file.file_name() == Some(&name);
+            if is_mix && !self.project().songs.values().any(used) {
+                // It is tried again next time.
+                let _ = std::fs::remove_file(path);
             }
         }
     }
