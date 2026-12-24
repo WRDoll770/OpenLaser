@@ -114,6 +114,8 @@ Im Projekt steht pro Interface nur `driver.id` mit freien Optionen wie `address`
 
 `session.rs` enthält den Zustand ohne Zeichnen: Nach jeder Änderung, auch nach Undo, gleicht es die Laser-Engine mit dem Projekt ab. `ui.rs` zeichnet nur. Ein Regler wirkt beim Ziehen sofort auf den Laser, wird aber erst beim Loslassen ein `Command` und damit ein einzelner Undo-Schritt.
 
+Ab zwei Interfaces hat die Timeline eine Spur „Alle Laser“ und je eine pro Interface. Das ist nur eine Ansicht von `Targets`: Ein Cue für zwei Laser steht in beiden Spuren. „Alle Laser“ gilt auch für Interfaces, die später dazukommen.
+
 Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewertet. So kann die Leertaste nie „Scharf schalten“ auslösen.
 
 ## Datenmodell

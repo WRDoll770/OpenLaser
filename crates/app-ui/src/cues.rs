@@ -1,8 +1,8 @@
 //! Laser cues on the timeline: when which shape is shown.
 
 use core_model::{
-    Color, Command, CueId, CueNote, LaserCue, MeterChange, Project, Shape, ShapeId, Song, SongId,
-    Targets, TempoMap,
+    Color, Command, CueId, CueNote, InterfaceId, LaserCue, MeterChange, Project, Shape, ShapeId,
+    Song, SongId, Targets, TempoMap,
 };
 use eframe::egui::containers::menu::{MenuButton, MenuConfig};
 use eframe::egui::{
@@ -19,6 +19,8 @@ use crate::ui::App;
 const ROW: f32 = 26.0;
 /// How far from its end a cue can be taken to change its length.
 const EDGE: f32 = 7.0;
+/// Room for the names left of the lanes.
+const NAMES: f32 = 96.0;
 
 #[derive(Default)]
 pub struct CueEditor {
@@ -26,10 +28,13 @@ pub struct CueEditor {
     held: Option<Held>,
     /// Edit in progress. Becomes one undo step when the mouse lets go.
     draft: Option<LaserCue>,
+    /// How far the lanes are scrolled up if there is not enough room for them.
+    scroll: f32,
 }
 
 struct Held {
     part: Part,
+    lane: Who,
     /// Beat under the mouse when it took hold.
     from: f64,
     before: LaserCue,
@@ -60,12 +65,101 @@ impl CueEditor {
     }
 }
 
-/// Height the cues need below the sound.
-pub fn height(song: &Song) -> f32 {
-    let mut cues: Vec<_> = song.cues.iter().collect();
-    cues.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
-    let rows = rows(cues.into_iter()).into_iter().max().unwrap_or(0) + 1;
-    rows as f32 * ROW + 6.0
+/// Whose cues a lane shows.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Who {
+    /// There is only this lane.
+    Everything,
+    /// Cues for all lasers, also for those added later.
+    All,
+    One(InterfaceId),
+    /// Cues whose lasers have all been removed.
+    Nobody,
+}
+
+/// The lanes of the cues below the sound, one for each interface.
+pub struct Lanes(Vec<Lane>);
+
+#[derive(Debug, Clone, PartialEq)]
+struct Lane {
+    who: Who,
+    name: String,
+    height: f32,
+}
+
+impl Lanes {
+    pub fn new(interfaces: &[(InterfaceId, String)], song: &Song) -> Self {
+        let mut cues: Vec<_> = song.cues.iter().collect();
+        cues.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
+        let shown = |lane: &Who, cue: &LaserCue| shows(*lane, cue, interfaces);
+        let mut lanes = vec![(Who::Everything, "")];
+        if interfaces.len() > 1 {
+            lanes = vec![(Who::All, "Alle Laser")];
+            lanes.extend(interfaces.iter().map(|(id, name)| (Who::One(*id), &**name)));
+            if cues.iter().any(|cue| shown(&Who::Nobody, cue)) {
+                lanes.push((Who::Nobody, "Kein Laser"));
+            }
+        }
+        let lanes = lanes.into_iter().map(|(who, name)| {
+            let mine = cues.iter().copied().filter(|cue| shown(&who, cue));
+            let rows = rows(mine).into_iter().max().unwrap_or(0) + 1;
+            Lane {
+                who,
+                name: name.to_owned(),
+                height: rows as f32 * ROW + 6.0,
+            }
+        });
+        Self(lanes.collect())
+    }
+
+    pub fn height(&self) -> f32 {
+        self.0.iter().map(|lane| lane.height).sum()
+    }
+
+    /// Room needed at the left for the names. A single lane has none.
+    pub fn names_width(&self) -> f32 {
+        if self.0.len() > 1 { NAMES } else { 0.0 }
+    }
+
+    /// Each lane with its place, the first one at `top`.
+    fn places(&self, area: Rect, top: f32) -> impl Iterator<Item = (&Lane, Rect)> {
+        let mut top = top;
+        self.0.iter().map(move |lane| {
+            let min = pos2(area.left(), top);
+            top += lane.height;
+            (lane, Rect::from_min_max(min, pos2(area.right(), top)))
+        })
+    }
+
+    fn at(&self, area: Rect, top: f32, y: f32) -> Option<(Who, Rect)> {
+        let mut places = self.places(area, top);
+        let found = places.find(|(_, place)| place.y_range().contains(y));
+        found.map(|(lane, place)| (lane.who, place))
+    }
+}
+
+fn shows(lane: Who, cue: &LaserCue, interfaces: &[(InterfaceId, String)]) -> bool {
+    match (lane, &cue.targets) {
+        (Who::Everything, _) | (Who::All, Targets::All) => true,
+        (Who::One(id), Targets::Only(ids)) => ids.contains(&id),
+        (Who::Nobody, Targets::Only(ids)) => !interfaces.iter().any(|(id, _)| ids.contains(id)),
+        _ => false,
+    }
+}
+
+/// Lasers of a cue that is taken from one lane to another.
+fn moved_to(targets: &Targets, from: Who, to: Who) -> Targets {
+    match (targets, from, to) {
+        _ if from == to => targets.clone(),
+        (_, _, Who::All) => Targets::All,
+        // Its other lasers keep it.
+        (Targets::Only(ids), Who::One(old), Who::One(new)) => {
+            let others = ids.iter().copied().filter(|id| *id != old && *id != new);
+            Targets::Only(others.chain([new]).collect())
+        }
+        (_, _, Who::One(new)) => Targets::Only(vec![new]),
+        (_, _, Who::Everything | Who::Nobody) => targets.clone(),
+    }
 }
 
 /// Puts cues that overlap below each other. They have to come sorted by start.
@@ -175,6 +269,7 @@ impl App {
                 };
                 self.put_cue(song.id, next);
             }
+            self.split_button(ui, song.id, &cue);
             let ctx = ui.ctx();
             let key = !ctx.text_edit_focused()
                 && ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
@@ -185,6 +280,29 @@ impl App {
                 self.session.execute(Command::RemoveCue { song, cue });
             }
         });
+    }
+
+    /// Gives every laser of a cue a copy of its own.
+    fn split_button(&mut self, ui: &mut Ui, song: SongId, cue: &LaserCue) {
+        let interfaces = self.interfaces().into_iter().map(|(id, _)| id);
+        let lasers: Vec<_> = interfaces.filter(|id| cue.targets.includes(*id)).collect();
+        if lasers.len() < 2 {
+            return;
+        }
+        let hint = "Jeder Laser bekommt eine eigene Kopie, die sich einzeln ändern lässt";
+        if ui.button("Aufteilen").on_hover_text(hint).clicked() {
+            let copy = |(at, id): (usize, &InterfaceId)| {
+                let cue = LaserCue {
+                    id: if at == 0 { cue.id } else { CueId::new() },
+                    targets: Targets::Only(vec![*id]),
+                    ..cue.clone()
+                };
+                Command::PutCue { song, cue }
+            };
+            let copies = lasers.iter().enumerate().map(copy).collect();
+            self.cues.draft = None;
+            self.session.execute(Command::Batch(copies));
+        }
     }
 
     fn cue_form(&self, ui: &mut Ui, cue: &mut LaserCue) {
@@ -253,23 +371,35 @@ impl App {
         });
     }
 
+    /// Scrolls the lanes if they do not all fit. Returns where the first one starts.
+    pub(crate) fn scroll_lanes(&mut self, response: &Response, lanes: &Lanes) -> f32 {
+        let hidden = (lanes.height() - response.rect.height()).max(0.0);
+        if hidden > 0.0 && response.hovered() {
+            let turned = response.ctx.input(|i| i.smooth_scroll_delta().y);
+            self.cues.scroll -= turned;
+        }
+        self.cues.scroll = self.cues.scroll.clamp(0.0, hidden);
+        response.rect.top() - self.cues.scroll
+    }
+
     /// Selecting, moving and stretching, and shapes dropped from the list.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn cue_lane(
         &mut self,
         ui: &Ui,
         response: &Response,
+        (lanes, top): (&Lanes, f32),
         view: &View,
         song: &Song,
         map: &TempoMap,
     ) {
         let cues = self.cues.cues(song);
-        let boxes = boxes(&cues, response.rect, view, map);
+        let interfaces = self.interfaces();
+        let area = response.rect;
+        let boxes = boxes(&cues, lanes, (area, top), &interfaces, view, map);
         let take = |x: f32, y: f32| {
-            let (at, frame) = boxes
-                .iter()
-                .enumerate()
-                .rev()
-                .find(|(_, r)| r.contains(pos2(x, y)))?;
+            let hit = |found: &&CueBox| found.frame.contains(pos2(x, y));
+            let CueBox { at, lane, frame } = *boxes.iter().rev().find(hit)?;
             // Short cues still need a middle to be moved by.
             let edge = EDGE.min(frame.width() / 4.0);
             let part = match x {
@@ -277,11 +407,11 @@ impl App {
                 x if x > frame.right() - edge => Part::End,
                 _ => Part::Middle,
             };
-            Some((at, part))
+            Some((at, lane, part))
         };
         let part = match (&self.cues.held, response.hover_pos()) {
             (Some(held), _) => Some(held.part),
-            (None, Some(p)) => take(p.x, p.y).map(|(_, part)| part),
+            (None, Some(p)) => take(p.x, p.y).map(|(_, _, part)| part),
             _ => None,
         };
         match part {
@@ -292,15 +422,16 @@ impl App {
         if response.clicked()
             && let Some(p) = response.interact_pointer_pos()
         {
-            self.cues.selected = take(p.x, p.y).map(|(at, _)| cues[at].id);
+            self.cues.selected = take(p.x, p.y).map(|(at, ..)| cues[at].id);
         }
         if response.drag_started()
             && let Some(p) = ui.input(|i| i.pointer.press_origin())
-            && let Some((at, part)) = take(p.x, p.y)
+            && let Some((at, lane, part)) = take(p.x, p.y)
         {
             self.cues.selected = Some(cues[at].id);
             self.cues.held = Some(Held {
                 part,
+                lane,
                 from: map.beat_at(view.time(p.x)),
                 before: cues[at].clone(),
             });
@@ -317,7 +448,12 @@ impl App {
             let mut cue = held.before.clone();
             let (start, end) = (cue.start_beat, cue.start_beat + cue.length_beats);
             match held.part {
-                Part::Middle => cue.start_beat = snapped(start + moved),
+                Part::Middle => {
+                    cue.start_beat = snapped(start + moved);
+                    if let Some((lane, _)) = lanes.at(area, top, p.y) {
+                        cue.targets = moved_to(&cue.targets, held.lane, lane);
+                    }
+                }
                 Part::End => cue.length_beats = snapped(end + moved).max(start + 0.25) - start,
                 Part::Start => {
                     cue.start_beat = snapped(start + moved).min(end - 0.25);
@@ -333,6 +469,7 @@ impl App {
         &mut self,
         ui: &Ui,
         area: &Response,
+        (lanes, place, top): (&Lanes, Rect, f32),
         view: &View,
         song: &Song,
         map: &TempoMap,
@@ -342,49 +479,103 @@ impl App {
         };
         let time_s = view.time(p.x);
         let beat = snap(map.beat_at(time_s), step(view, map, time_s).max(1.0));
+        let lane = lanes.at(place, top, p.y).filter(|_| place.contains(p));
         if area.dnd_hover_payload::<ShapeId>().is_some() {
+            if let Some((Who::All | Who::One(_), lane)) = lane {
+                let color = Color32::from_white_alpha(25);
+                ui.painter_at(place).rect_filled(lane, 0.0, color);
+            }
             let x = view.x(map.time_at(beat));
             let line = [pos2(x, area.rect.top()), pos2(x, area.rect.bottom())];
             ui.painter()
                 .line_segment(line, Stroke::new(2.0, Color32::WHITE));
         }
         if let Some(shape) = area.dnd_release_payload::<ShapeId>() {
-            self.put_cue(song.id, self.new_cue(*shape, beat, map));
+            let mut cue = self.new_cue(*shape, beat, map);
+            if let Some((Who::One(id), _)) = lane {
+                cue.targets = Targets::Only(vec![id]);
+            }
+            self.put_cue(song.id, cue);
         }
     }
 
+    /// `area` is where the cues are, `names` the place left of it.
     pub(crate) fn draw_cues(
         &self,
         painter: &Painter,
-        lane: Rect,
+        (lanes, area, top): (&Lanes, Rect, f32),
+        names: Rect,
         view: &View,
         song: &Song,
         map: &TempoMap,
     ) {
         let cues = self.cues.cues(song);
         let project = self.session.project();
-        for (cue, frame) in cues.iter().zip(boxes(&cues, lane, view, map)) {
-            if frame.right() < lane.left() || frame.left() > lane.right() {
+        let line = Stroke::new(1.0, Color32::from_gray(60));
+        let above = painter.with_clip_rect(area.union(names));
+        for (i, (lane, place)) in lanes.places(area, top).enumerate() {
+            if i > 0 {
+                above.hline(names.left()..=area.right(), place.top(), line);
+            }
+            let room = Rect::from_x_y_ranges(names.x_range(), place.y_range());
+            let text = pos2(names.left() + 6.0, place.top() + ROW / 2.0 + 2.0);
+            let font = FontId::proportional(12.0);
+            let color = Color32::from_gray(190);
+            let left = above.with_clip_rect(
+                above
+                    .clip_rect()
+                    .intersect(room.shrink2(Vec2::new(4.0, 0.0))),
+            );
+            left.text(text, Align2::LEFT_CENTER, &lane.name, font, color);
+        }
+        let painter = painter.with_clip_rect(area);
+        let interfaces = self.interfaces();
+        for CueBox { at, frame, .. } in boxes(&cues, lanes, (area, top), &interfaces, view, map) {
+            if !frame.intersects(area) {
                 continue;
             }
-            let selected = self.cues.selected == Some(cue.id);
-            draw_cue(painter, cue, frame, project, selected);
+            let selected = self.cues.selected == Some(cues[at].id);
+            draw_cue(&painter, &cues[at], frame, project, selected);
         }
     }
 }
 
-fn boxes(cues: &[LaserCue], lane: Rect, view: &View, map: &TempoMap) -> Vec<Rect> {
-    let rows = rows(cues.iter());
-    let place = |(cue, row): (&LaserCue, usize)| {
-        let left = view.x(map.time_at(cue.start_beat));
-        let right = view.x(map.time_at(cue.start_beat + cue.length_beats));
-        let top = lane.top() + 3.0 + row as f32 * ROW;
-        Rect::from_min_max(
-            pos2(left + 0.5, top),
-            pos2(right.max(left + 4.0) - 0.5, top + ROW - 3.0),
-        )
-    };
-    cues.iter().zip(rows).map(place).collect()
+/// A cue as it is seen in one lane.
+#[derive(Clone, Copy)]
+struct CueBox {
+    /// Its place in the list.
+    at: usize,
+    lane: Who,
+    frame: Rect,
+}
+
+/// A cue for several lasers is in the lane of each of them.
+fn boxes(
+    cues: &[LaserCue],
+    lanes: &Lanes,
+    (area, top): (Rect, f32),
+    interfaces: &[(InterfaceId, String)],
+    view: &View,
+    map: &TempoMap,
+) -> Vec<CueBox> {
+    let mut boxes = Vec::new();
+    for (Lane { who, .. }, place) in lanes.places(area, top) {
+        let mine = |(_, cue): &(usize, &LaserCue)| shows(*who, cue, interfaces);
+        let cues: Vec<_> = cues.iter().enumerate().filter(mine).collect();
+        let rows = rows(cues.iter().map(|(_, cue)| *cue));
+        for ((at, cue), row) in cues.into_iter().zip(rows) {
+            let left = view.x(map.time_at(cue.start_beat));
+            let right = view.x(map.time_at(cue.start_beat + cue.length_beats));
+            let top = place.top() + 3.0 + row as f32 * ROW;
+            let frame = Rect::from_min_max(
+                pos2(left + 0.5, top),
+                pos2(right.max(left + 4.0) - 0.5, top + ROW - 3.0),
+            );
+            let lane = *who;
+            boxes.push(CueBox { at, lane, frame });
+        }
+    }
+    boxes
 }
 
 fn draw_cue(painter: &Painter, cue: &LaserCue, frame: Rect, project: &Project, selected: bool) {
@@ -585,6 +776,77 @@ mod tests {
         assert!(!h.state().session.control().rig.engine.is_armed());
         click(&mut h, "Rückgängig");
         assert_eq!(h.state().session.project(), &other);
+    }
+
+    fn targets(h: &Harness<'_, App>) -> Vec<Targets> {
+        let cues = h.state().cues.cues(song(h.state()));
+        cues.into_iter().map(|c| c.targets).collect()
+    }
+
+    #[test]
+    fn every_interface_has_a_lane_of_its_own() {
+        let (mut h, _dir) = with_song();
+        click(&mut h, "+ Neues Interface");
+        let ids: Vec<_> = h.state().interfaces().iter().map(|(id, _)| *id).collect();
+        // The names take their part of the width, the lanes are 32 points high.
+        let place = |h: &Harness<'_, App>, beat: f64, lane: usize| {
+            let map = song(h.state()).tempo_map.as_ref().unwrap();
+            let width = 1248.0 - f64::from(NAMES);
+            let x = 1264.0 - width + width * (0.2 + map.time_at(beat) / 12.0);
+            let end = h.get_by_label("Play").rect().top() - 25.0;
+            pos2(x as f32, end - 32.0 * (2 - lane) as f32)
+        };
+        let from = h.get_by_label("Tunnel").rect().center();
+        let to = place(&h, 4.1, 0);
+        drag(&mut h, from, to);
+        let to = place(&h, 8.1, 2);
+        drag(&mut h, from, to);
+        let only = |ids: &[InterfaceId]| Targets::Only(ids.to_vec());
+        assert_eq!(cues(&h), [(4.0, 4.0), (8.0, 4.0)]);
+        assert_eq!(targets(&h), [Targets::All, only(&ids[1..])]);
+
+        // Up into the other lane, without moving in time.
+        let (from, to) = (place(&h, 10.0, 2), place(&h, 10.0, 1));
+        drag(&mut h, from, to);
+        assert_eq!(targets(&h), [Targets::All, only(&ids[..1])]);
+        let (from, to) = (place(&h, 10.0, 1), place(&h, 10.0, 0));
+        drag(&mut h, from, to);
+        assert_eq!(targets(&h), [Targets::All, Targets::All]);
+        assert_eq!(cues(&h), [(4.0, 4.0), (8.0, 4.0)]);
+
+        click(&mut h, "Aufteilen");
+        assert_eq!(cues(&h), [(4.0, 4.0), (8.0, 4.0), (8.0, 4.0)]);
+        let [_, a, b] = &targets(&h)[..] else {
+            panic!("three cues")
+        };
+        assert_eq!([a, b], [&only(&ids[..1]), &only(&ids[1..])]);
+        click(&mut h, "Rückgängig");
+        assert_eq!(targets(&h), [Targets::All, Targets::All]);
+        assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn no_cue_is_ever_hidden() {
+        let interfaces = ["A", "B"].map(|name| (InterfaceId::new(), name.to_owned()));
+        let [a, b] = [interfaces[0].0, interfaces[1].0];
+        let mut song = Song::new("Test", "x.wav", 10.0);
+        let mut add = |targets| {
+            let cue = LaserCue::new(ShapeId::new(), 0.0, 1.0);
+            song.cues.push(LaserCue { targets, ..cue });
+        };
+        add(Targets::All);
+        add(Targets::Only(vec![a, b]));
+        add(Targets::Only(vec![InterfaceId::new()]));
+        let in_lane = |lane: &Lane| {
+            let mine = song.cues.iter().enumerate();
+            let mine = mine.filter(|(_, cue)| shows(lane.who, cue, &interfaces));
+            mine.map(|(i, _)| i).collect::<Vec<_>>()
+        };
+        let lanes = |n: usize| Lanes::new(&interfaces[..n], &song);
+        let content: Vec<_> = lanes(2).0.iter().map(in_lane).collect();
+        assert_eq!(content, [vec![0], vec![1], vec![1], vec![2]]);
+        let content: Vec<_> = lanes(1).0.iter().map(in_lane).collect();
+        assert_eq!(content, [vec![0, 1, 2]]);
     }
 
     #[test]
