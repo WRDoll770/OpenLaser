@@ -8,7 +8,7 @@ use eframe::egui::{
 };
 
 use crate::analysis::Loudness;
-use crate::cues;
+use crate::cues::Lanes;
 use crate::stems;
 use crate::ui::App;
 
@@ -94,9 +94,12 @@ impl App {
             true => ("stem timeline", 360.0, 260.0..=600.0),
             false => ("timeline", 190.0, 130.0..=500.0),
         };
-        Panel::bottom(id)
+        // Every interface has its own cues, and with them the timeline grows.
+        let interfaces = self.interfaces();
+        let more = 32.0 * interfaces.len().saturating_sub(1).min(4) as f32;
+        Panel::bottom((id, interfaces.len()))
             .resizable(true)
-            .default_size(height)
+            .default_size(height + more)
             .size_range(range)
             .show(ui, |ui| {
                 ui.add_space(4.0);
@@ -108,8 +111,11 @@ impl App {
                 let loudness = self.session.loudness(song.id).unwrap_or_default();
                 let playing = status.state == DeckState::Playing;
                 // The cues have their own place below the sound.
-                let (all, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-                let lane = map.as_ref().map_or(0.0, |_| cues::height(&song));
+                let (whole, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                let lanes_of_cues = Lanes::new(&interfaces, &song);
+                let names = map.as_ref().map_or(0.0, |_| lanes_of_cues.names_width());
+                let (names, all) = whole.split_left_right_at_x(whole.left() + names);
+                let lane = map.as_ref().map_or(0.0, |_| lanes_of_cues.height());
                 let (rect, lane) = all.split_top_bottom_at_y(
                     (all.bottom() - lane)
                         .max(all.top() + 50.0)
@@ -127,20 +133,25 @@ impl App {
                 if !taken {
                     self.point(ui, &sound, &view, map.as_ref());
                 }
+                let top = self.scroll_lanes(&cues, &lanes_of_cues);
                 if let Some(map) = &map {
-                    self.cue_lane(ui, &cues, &view, &song, map);
+                    self.cue_lane(ui, &cues, (&lanes_of_cues, top), &view, &song, map);
                     let area = sound.union(cues.clone());
-                    self.drop_shape(ui, &area, &view, &song, map);
+                    let place = (&lanes_of_cues, lane, top);
+                    self.drop_shape(ui, &area, place, &view, &song, map);
                 }
                 // Afterwards, because dragging moves the view only if nothing else
                 // was taken hold of.
-                for response in [&sound, &cues] {
-                    self.navigate(response, status.position_s, song.duration_s, playing);
+                let hidden = lanes_of_cues.height() > lane.height();
+                for (response, zooms) in [(&sound, true), (&cues, !hidden)] {
+                    let song = (song.duration_s, playing);
+                    self.navigate(response, status.position_s, song, zooms);
                 }
                 let view = self.timeline.view(rect, status.position_s);
                 let map = self.timeline.draft.as_ref().or(map.as_ref());
+                let everything = ui.painter_at(whole);
+                everything.rect_filled(whole, 0.0, Color32::BLACK);
                 let painter = ui.painter_at(all);
-                painter.rect_filled(all, 0.0, Color32::BLACK);
                 let mix = self.stem_edit(&song).mix;
                 match lanes.is_some() {
                     true => {
@@ -151,8 +162,11 @@ impl App {
                     false => draw(&painter, &view, &loudness, &mix, map, song.duration_s),
                 }
                 if let Some(map) = map {
-                    painter.hline(lane.x_range(), lane.top(), Stroke::new(1.0, BEAT));
-                    self.draw_cues(&painter, lane, &view, &song, map);
+                    let across = whole.x_range();
+                    everything.hline(across, lane.top(), Stroke::new(1.0, BEAT));
+                    let place = (&lanes_of_cues, lane, top);
+                    let names = Rect::from_x_y_ranges(names.x_range(), lane.y_range());
+                    self.draw_cues(&everything, place, names, &view, &song, map);
                 }
                 let playhead = view.x(status.position_s);
                 painter.vline(playhead, all.y_range(), Stroke::new(2.0, PLAYHEAD));
@@ -301,8 +315,14 @@ impl App {
         }
     }
 
-    /// Scrolling and zooming.
-    fn navigate(&mut self, response: &Response, position_s: f64, duration_s: f64, playing: bool) {
+    /// Scrolling and zooming. The wheel only zooms if it has nothing else to do.
+    fn navigate(
+        &mut self,
+        response: &Response,
+        position_s: f64,
+        (duration_s, playing): (f64, bool),
+        wheel_zooms: bool,
+    ) {
         let rect = response.rect;
         let holding =
             self.timeline.held.is_some() || self.cues.is_holding() || self.stem_lanes.is_holding();
@@ -313,7 +333,8 @@ impl App {
             let (scroll, zoom) = response
                 .ctx
                 .input(|i| (i.smooth_scroll_delta(), i.zoom_delta()));
-            let zoom = f64::from(zoom) * f64::from(scroll.y / 200.0).exp();
+            let wheel = if wheel_zooms { scroll.y } else { 0.0 };
+            let zoom = f64::from(zoom) * f64::from(wheel / 200.0).exp();
             if zoom != 1.0 {
                 // The playhead stays in place while following, otherwise whatever
                 // is under the mouse.
