@@ -19,7 +19,7 @@ pub struct MeterChange {
 }
 
 impl MeterChange {
-    fn beats_per_bar(&self) -> f64 {
+    pub fn beats_per_bar(&self) -> f64 {
         f64::from(self.numerator) * 4.0 / f64::from(self.denominator)
     }
 }
@@ -150,6 +150,76 @@ impl TempoMap {
         (from, rate)
     }
 
+    /// The same grid, `seconds` later.
+    pub fn moved(&self, seconds: f64) -> Result<Self, ModelError> {
+        let mut markers = self.markers.clone();
+        for marker in &mut markers {
+            marker.time_s += seconds;
+        }
+        Self::new(markers, self.tail_bpm, self.meters.clone())
+    }
+
+    /// Puts one beat at another time. Its neighbours among the markers stay where
+    /// they are, the tempo in between follows. The only marker takes the whole
+    /// grid along.
+    pub fn with_beat_at(&self, beat: f64, time_s: f64) -> Result<Self, ModelError> {
+        const SAME: f64 = 1e-6;
+        let mut markers = self.markers.clone();
+        let moved = WarpMarker { beat, time_s };
+        match markers.iter_mut().find(|m| (m.beat - beat).abs() < SAME) {
+            Some(marker) => *marker = moved,
+            None => {
+                let at = markers.partition_point(|m| m.beat < beat);
+                markers.insert(at, moved);
+            }
+        }
+        let is_last = markers.last() == Some(&moved);
+        let tail_bpm = match markers.len().checked_sub(2).map(|i| markers[i]) {
+            Some(from) if is_last => (beat - from.beat) / (time_s - from.time_s) * 60.0,
+            _ => self.tail_bpm,
+        };
+        Self::new(markers, tail_bpm, self.meters.clone())
+    }
+
+    /// One steady tempo from the first marker to the last one, for music made on
+    /// a computer. `bpm` replaces the average that comes out.
+    pub fn steady(&self, bpm: Option<f64>) -> Result<Self, ModelError> {
+        let (first, last) = (self.markers[0], self.markers[self.markers.len() - 1]);
+        let average = if last.beat > first.beat {
+            (last.beat - first.beat) / (last.time_s - first.time_s) * 60.0
+        } else {
+            self.tail_bpm
+        };
+        Self::new(vec![first], bpm.unwrap_or(average), self.meters.clone())
+    }
+
+    /// Bars of `beats` quarter notes throughout.
+    pub fn with_bars_of(&self, beats: u8) -> Result<Self, ModelError> {
+        let meter = MeterChange {
+            beat: self.meters[0].beat,
+            numerator: beats,
+            denominator: 4,
+        };
+        Self::new(self.markers.clone(), self.tail_bpm, vec![meter])
+    }
+
+    /// Counts differently without moving the sound: a beat `b` is called
+    /// `(b - zero) * factor` afterwards.
+    pub(crate) fn renumbered(&self, zero: f64, factor: f64) -> Result<Self, ModelError> {
+        let markers = self.markers.iter().map(|m| WarpMarker {
+            beat: (m.beat - zero) * factor,
+            time_s: m.time_s,
+        });
+        // The first bar line may move against the beats, the lengths of the bars
+        // may not.
+        let first = self.meters[0].beat;
+        let meters = self.meters.iter().map(|m| MeterChange {
+            beat: first + (m.beat - first) * factor,
+            ..*m
+        });
+        Self::new(markers.collect(), self.tail_bpm * factor, meters.collect())
+    }
+
     pub fn beat_at(&self, time_s: f64) -> f64 {
         let (from, rate) = self.segment(self.markers.partition_point(|m| m.time_s <= time_s));
         from.beat + (time_s - from.time_s) * rate
@@ -259,5 +329,35 @@ mod tests {
         let json = r#"{"markers":[{"beat":4,"time_s":1},{"beat":2,"time_s":2}],
             "tail_bpm":120,"meters":[{"beat":0,"numerator":4,"denominator":4}]}"#;
         assert!(serde_json::from_str::<TempoMap>(json).is_err());
+    }
+
+    #[test]
+    fn beat_moved_by_hand_changes_only_the_tempo_around_it() {
+        let map = changing().with_beat_at(4.0, 3.5).unwrap();
+        for (beat, time) in [
+            (0.0, 1.0),
+            (4.0, 3.5),
+            (8.0, 5.0),
+            (12.0, 9.0),
+            (15.0, 10.0),
+        ] {
+            assert!((map.time_at(beat) - time).abs() < 1e-9, "{beat}");
+        }
+        // Behind the last marker the whole rest follows.
+        let map = TempoMap::constant(120.0, 1.0).unwrap();
+        let map = map.with_beat_at(100.0, 101.0).unwrap();
+        assert!((map.bpm_at(500.0) - 60.0).abs() < 1e-9);
+        // The only marker takes everything along.
+        let map = TempoMap::constant(120.0, 1.0).unwrap();
+        assert_eq!(map.with_beat_at(0.0, 1.2), map.moved(0.2));
+        assert!(changing().with_beat_at(4.0, 0.5).is_err());
+    }
+
+    #[test]
+    fn steady_grid_goes_through_first_and_last_marker() {
+        let map = changing().steady(None).unwrap();
+        assert!((map.time_at(0.0) - 1.0).abs() < 1e-9);
+        assert!((map.time_at(12.0) - 9.0).abs() < 1e-9);
+        assert_eq!(changing().steady(Some(128.0)).unwrap().bpm_at(77.0), 128.0);
     }
 }

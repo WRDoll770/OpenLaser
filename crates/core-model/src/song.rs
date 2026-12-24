@@ -25,6 +25,8 @@ pub enum StemState {
     Failed(String),
 }
 
+const NO_TEMPO: ModelError = ModelError::NotFound("tempo map");
+
 /// A playable library entry. A finished mix is stored as a song as well.
 ///
 /// Neither state blocks playback: a song without analysis simply plays as audio
@@ -63,6 +65,40 @@ impl Song {
         }
     }
 
+    /// Doubles (`2.0`) or halves (`0.5`) the tempo. Cues stay where they are in
+    /// the music.
+    pub fn with_tempo_times(&self, factor: f64) -> Result<Self, ModelError> {
+        self.renumbered(0.0, factor)
+    }
+
+    /// Makes the beat next to `time_s` the "one" of a bar. Neither beats nor cues
+    /// move, only the counting changes.
+    pub fn with_one_at(&self, time_s: f64) -> Result<Self, ModelError> {
+        let map = self.tempo_map.as_ref().ok_or(NO_TEMPO)?;
+        let beat = map.beat_at(time_s).round();
+        let (from, length) = match map.meters().iter().rev().find(|m| m.beat <= beat) {
+            Some(meter) => (meter.beat, meter.beats_per_bar()),
+            None => (map.meters()[0].beat, map.meters()[0].beats_per_bar()),
+        };
+        let mut zero = (beat - from).rem_euclid(length);
+        // No more than a pick-up in front of bar 1.
+        if map.time_at(from + zero - length) >= 0.0 {
+            zero -= length;
+        }
+        self.renumbered(zero, 1.0)
+    }
+
+    fn renumbered(&self, zero: f64, factor: f64) -> Result<Self, ModelError> {
+        let map = self.tempo_map.as_ref().ok_or(NO_TEMPO)?;
+        let mut song = self.clone();
+        song.tempo_map = Some(map.renumbered(zero, factor)?);
+        for cue in &mut song.cues {
+            cue.start_beat = (cue.start_beat - zero) * factor;
+            cue.length_beats *= factor;
+        }
+        Ok(song)
+    }
+
     pub fn validate(&self) -> Result<(), ModelError> {
         ensure(
             self.duration_s.is_finite() && self.duration_s > 0.0,
@@ -75,5 +111,49 @@ impl Song {
             "cues need a tempo map",
         )?;
         self.cues.iter().try_for_each(LaserCue::validate)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ShapeId;
+
+    fn song() -> Song {
+        let mut song = Song::new("Test", "a.wav", 100.0);
+        song.tempo_map = Some(TempoMap::constant(60.0, 0.5).unwrap());
+        song.cues = vec![LaserCue::new(ShapeId::new(), 8.0, 4.0)];
+        song
+    }
+
+    fn cue_times(song: &Song) -> (f64, f64) {
+        let (map, cue) = (song.tempo_map.as_ref().unwrap(), &song.cues[0]);
+        let end = cue.start_beat + cue.length_beats;
+        (map.time_at(cue.start_beat), map.time_at(end))
+    }
+
+    #[test]
+    fn cues_stay_in_the_music_when_the_counting_changes() {
+        let song = song();
+        for changed in [
+            song.with_tempo_times(2.0),
+            song.with_tempo_times(0.5),
+            song.with_one_at(10.6),
+        ] {
+            assert_eq!(cue_times(&changed.unwrap()), cue_times(&song));
+        }
+    }
+
+    #[test]
+    fn beat_at_the_playhead_becomes_a_one() {
+        let song = song();
+        for time_s in [1.4, 2.4, 3.6, 40.5] {
+            let map = song.with_one_at(time_s).unwrap().tempo_map.unwrap();
+            let beat = map.beat_at(time_s).round();
+            let at = map.bar_at(beat).unwrap();
+            assert_eq!(at.beat_in_bar, 0.0, "{time_s}");
+            assert!(map.time_at(-4.0) < 0.0, "bar 1 is the first whole one");
+        }
+        assert_eq!(song.with_one_at(4.4).unwrap(), song);
     }
 }

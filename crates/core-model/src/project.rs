@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CueId, InterfaceConfig, InterfaceId, LaserCue, MidiBinding, ModelError, Shape, ShapeId, Song,
-    SongId, TempoMap,
+    AnalysisState, CueId, InterfaceConfig, InterfaceId, LaserCue, MidiBinding, ModelError, Shape,
+    ShapeId, Song, SongId, TempoMap,
 };
 
 /// The complete editable state. Changed only through [`History::execute`].
@@ -246,6 +246,21 @@ impl History {
         Ok(())
     }
 
+    /// Notes down what the background analysis found out. This is no edit by the
+    /// user, so it is no undo step and leaves an existing tempo map alone.
+    pub fn set_analysis(&mut self, id: SongId, result: Result<TempoMap, String>) {
+        let Some(song) = self.project.songs.get_mut(&id) else {
+            return; // Removed in the meantime.
+        };
+        match result {
+            Ok(map) => {
+                song.analysis = AnalysisState::Ready;
+                song.tempo_map.get_or_insert(map);
+            }
+            Err(reason) => song.analysis = AnalysisState::Failed(reason),
+        }
+    }
+
     /// Returns `false` when there is nothing to undo.
     pub fn undo(&mut self) -> bool {
         Self::shift(&mut self.project, &mut self.undo, &mut self.redo)
@@ -409,5 +424,29 @@ mod tests {
             &serde_json::from_str::<Project>(&json).unwrap(),
             h.project()
         );
+    }
+
+    #[test]
+    fn analysis_is_no_undo_step_and_respects_what_the_user_did() {
+        let (mut h, id, _, cue) = sample();
+        h.execute(Command::RemoveCue { song: id, cue }).unwrap();
+        h.execute(Command::SetTempoMap {
+            song: id,
+            tempo_map: None,
+        })
+        .unwrap();
+        let found = TempoMap::constant(99.0, 0.0).unwrap();
+        h.set_analysis(id, Ok(found.clone()));
+        assert_eq!(h.project().songs[&id].tempo_map, Some(found.clone()));
+        let own = Some(TempoMap::constant(100.0, 0.0).unwrap());
+        h.execute(Command::SetTempoMap {
+            song: id,
+            tempo_map: own.clone(),
+        })
+        .unwrap();
+        h.set_analysis(id, Ok(found.clone()));
+        assert_eq!(h.project().songs[&id].tempo_map, own);
+        assert!(h.undo());
+        assert_eq!(h.project().songs[&id].tempo_map, Some(found));
     }
 }
