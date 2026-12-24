@@ -62,7 +62,7 @@ Szene → Effekte → Geometrie-Korrektur → PointOptimizer → SafetyGuard →
 ```
 
 - **Mehrere Interfaces:** Jedes hat einen eigenen Thread, eigene Einstellungen und einen eigenen Treiber. Fällt eines aus, laufen die anderen weiter, und das ausgefallene verbindet sich selbst neu. Cues und Live-Formen wählen über `Targets`, wo sie laufen.
-- **PointOptimizer:** Gleichmäßige Punktabstände, dunkle Wege zwischen Pfaden, Verweilen an Ecken. Volle Bilder bekommen gröbere Abstände, aber nie über dem Galvo-Limit. Was außerhalb des Felds liegt, ist dunkel und wird nicht an den Rand gequetscht.
+- **PointOptimizer:** Gleichmäßige Punktabstände, kurze dunkle Wege zwischen Pfaden (immer der nächstgelegene zuerst, offene auch rückwärts), Verweilen an Ecken. Volle Bilder bekommen gröbere Abstände, aber nie über dem Galvo-Limit. Was außerhalb des Felds liegt, ist dunkel und wird nicht an den Rand gequetscht.
 - **SafetyGuard:** prüft jedes Bild nach dem Optimizer.
   - Ungültige Zahlen oder zu große Sprünge: Das ganze Bild wird dunkel.
   - Zonen begrenzen die Helligkeit, auch für Linien, die eine Zone nur zwischen zwei Punkten kreuzen.

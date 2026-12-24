@@ -1,11 +1,13 @@
 use core_model::{Color, Point, ScannerProfile};
 
 use crate::frame::{LaserPoint, MAX_FRAME_POINTS};
-use crate::paths::{PathBuffer, SpanKind};
+use crate::paths::{MAX_SPANS, PathBuffer, SpanKind};
 
 /// Turns paths into evenly spaced points the galvos can follow.
 pub(crate) struct PointOptimizer {
     points: Vec<LaserPoint>,
+    /// Paths of this frame that are not drawn yet.
+    waiting: Vec<usize>,
     pos: Point,
     full: bool,
 }
@@ -14,6 +16,7 @@ impl PointOptimizer {
     pub fn new() -> Self {
         Self {
             points: Vec::with_capacity(MAX_FRAME_POINTS),
+            waiting: Vec::with_capacity(MAX_SPANS),
             pos: Point::default(),
             full: false,
         }
@@ -32,21 +35,27 @@ impl PointOptimizer {
         self.full = false;
 
         let lit_step = lit_step(paths, scanner);
-        for (span, vertices) in paths.iter() {
+        self.waiting.clear();
+        self.waiting.extend(0..paths.len());
+        while let Some((index, reversed)) = self.take_nearest(paths) {
+            let (span, vertices) = paths.get(index);
             // Beams outside the scan field are dropped, not pushed to its edge.
             if span.kind == SpanKind::Beam && !vertices[0].is_normalised() {
                 continue;
             }
-            self.travel(clamp(vertices[0]), scanner);
+            let route = Route {
+                vertices,
+                start: match span.kind {
+                    SpanKind::Closed => nearest_vertex(vertices, self.pos),
+                    _ => 0,
+                },
+                reversed,
+                closed: span.kind == SpanKind::Closed,
+            };
+            self.travel(clamp(route.at(0)), scanner);
             match span.kind {
                 SpanKind::Beam => self.rest(scanner.beam_dwell, span.color),
-                kind => self.draw(
-                    vertices,
-                    kind == SpanKind::Closed,
-                    span.color,
-                    lit_step,
-                    scanner,
-                ),
+                _ => self.draw(&route, span.color, lit_step, scanner),
             }
         }
         let min_points = (scanner.points_per_second / u32::from(scanner.max_fps)) as usize;
@@ -56,32 +65,49 @@ impl PointOptimizer {
         (&self.points, self.full)
     }
 
+    /// Picks the path that begins closest to the current position, so that dark
+    /// ways stay short. The flag says to draw it from its end.
+    fn take_nearest(&mut self, paths: &PathBuffer) -> Option<(usize, bool)> {
+        let mut best = None;
+        let mut best_distance = f32::INFINITY;
+        for (place, &index) in self.waiting.iter().enumerate() {
+            let (span, v) = paths.get(index);
+            let to_start = self.pos.distance(v[0]);
+            // Closed paths can begin anywhere; the exact place is looked up only
+            // for the chosen one to keep this quick.
+            let (distance, reversed) = match span.kind {
+                SpanKind::Open => {
+                    let to_end = self.pos.distance(v[v.len() - 1]);
+                    (to_start.min(to_end), to_end < to_start)
+                }
+                _ => (to_start, false),
+            };
+            // The first one also counts if its distance is not a number, so that
+            // every path gets its turn.
+            if best.is_none() || distance < best_distance {
+                best = Some((place, reversed));
+                best_distance = distance;
+            }
+        }
+        best.map(|(place, reversed)| (self.waiting.swap_remove(place), reversed))
+    }
+
     /// Moves in the dark and waits until the galvos have settled.
     fn travel(&mut self, to: Point, scanner: &ScannerProfile) {
         self.line(self.pos, to, Color::BLACK, scanner.blank_step);
         self.rest(scanner.settle_points, Color::BLACK);
     }
 
-    fn draw(
-        &mut self,
-        vertices: &[Point],
-        closed: bool,
-        color: Color,
-        step: f32,
-        scanner: &ScannerProfile,
-    ) {
-        let n = vertices.len();
-        let targets = if closed { n } else { n - 1 };
+    fn draw(&mut self, route: &Route<'_>, color: Color, step: f32, scanner: &ScannerProfile) {
+        let n = route.vertices.len();
+        let targets = if route.closed { n } else { n - 1 };
         for i in 1..=targets {
-            let (prev, here) = (vertices[i - 1], vertices[i % n]);
+            let (prev, here) = (route.at(i - 1), route.at(i));
             self.line(prev, here, color, step);
-            let next = if closed || i < targets {
-                vertices[(i + 1) % n]
-            } else {
-                continue;
-            };
-            if here.is_normalised() {
-                let dwell = f32::from(scanner.corner_dwell) * turn(prev, here, next);
+            let has_next = route.closed || i < targets;
+            if has_next && here.is_normalised() {
+                let turn = turn(prev, here, route.at(i + 1));
+                let dwell = f32::from(scanner.corner_dwell) * turn;
                 self.rest(dwell.round() as u16, color);
             }
         }
@@ -112,6 +138,29 @@ impl PointOptimizer {
             self.full = true;
         }
     }
+}
+
+/// Order in which the vertices of one path are visited.
+struct Route<'a> {
+    vertices: &'a [Point],
+    start: usize,
+    reversed: bool,
+    closed: bool,
+}
+
+impl Route<'_> {
+    fn at(&self, i: usize) -> Point {
+        let n = self.vertices.len();
+        let i = (self.start + i) % n;
+        self.vertices[if self.reversed { n - 1 - i } else { i }]
+    }
+}
+
+fn nearest_vertex(vertices: &[Point], to: Point) -> usize {
+    let distance = |i: &usize| vertices[*i].distance(to);
+    (0..vertices.len())
+        .min_by(|a, b| distance(a).total_cmp(&distance(b)))
+        .unwrap_or(0)
 }
 
 /// Uses the fine spacing if the frame stays above the minimum rate, otherwise
@@ -206,6 +255,62 @@ mod tests {
         let resting = points.iter().filter(|p| p.pos.distance(corner) < 1e-4);
         // Arrival plus half of the reversal dwell for a right angle.
         assert_eq!(resting.count(), 1 + usize::from(scanner.corner_dwell) / 2);
+    }
+
+    #[test]
+    fn dark_ways_stay_short() {
+        let scanner = ScannerProfile {
+            max_fps: 200,
+            ..ScannerProfile::default()
+        };
+        // Vertical lines from left to right, given in a scattered order.
+        let lines: Vec<_> = (0..16)
+            .map(|i| {
+                let x = (i * 7 % 16) as f32 / 8.0 - 0.95;
+                Geometry::Polyline {
+                    points: vec![Point::new(x, -0.8), Point::new(x, 0.8)],
+                }
+            })
+            .collect();
+        let as_given: f32 = {
+            let mut pos = Point::default();
+            let mut sum = 0.0;
+            for line in &lines {
+                let Geometry::Polyline { points } = line else {
+                    unreachable!()
+                };
+                sum += pos.distance(points[0]);
+                pos = points[1];
+            }
+            sum
+        };
+        let buffer = paths(lines, Effects::default());
+        let mut optimizer = PointOptimizer::new();
+        let (points, _) = optimizer.render(&buffer, &scanner, Point::default());
+        assert_steps(points, &scanner);
+        let (mut dark, mut lit, mut from) = (0.0, 0.0, Point::default());
+        for p in points {
+            let way = from.distance(p.pos);
+            if p.color.is_lit() {
+                lit += way
+            } else {
+                dark += way
+            }
+            from = p.pos;
+        }
+        assert!((lit - 16.0 * 1.6).abs() < 1e-3, "all lines drawn: {lit}");
+        assert!(dark < as_given / 4.0, "{dark} instead of {as_given}");
+    }
+
+    #[test]
+    fn closed_paths_begin_at_the_nearest_corner() {
+        let scanner = ScannerProfile::default();
+        let buffer = paths(vec![square(0.5)], Effects::default());
+        let mut optimizer = PointOptimizer::new();
+        let near = Point::new(0.6, 0.6);
+        let (points, _) = optimizer.render(&buffer, &scanner, near);
+        let first = points.iter().position(|p| p.color.is_lit()).unwrap();
+        assert!(points[first - 1].pos.distance(Point::new(0.5, 0.5)) < 1e-4);
     }
 
     #[test]
