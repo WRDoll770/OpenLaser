@@ -10,6 +10,7 @@ use eframe::egui::{
 };
 
 use crate::drawing::Drawing;
+use crate::player::FileDialog;
 use crate::preview;
 use crate::session::Session;
 
@@ -18,6 +19,10 @@ const GREEN: Color32 = Color32::from_rgb(40, 140, 70);
 
 pub struct App {
     pub session: Session,
+    pub(crate) files: FileDialog,
+    /// Position while the slider is being dragged.
+    pub(crate) seeking: Option<f64>,
+    pub(crate) volume: f32,
     selected: Option<InterfaceId>,
     drawing: Option<Drawing>,
 }
@@ -27,12 +32,17 @@ impl App {
         let selected = session.project().interfaces.keys().next().copied();
         Self {
             session,
+            files: FileDialog::default(),
+            seeking: None,
+            volume: 1.0,
             selected,
             drawing: None,
         }
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
+        self.session.poll();
+        self.take_files(ui);
         self.keyboard(ui);
         Panel::top("top").show(ui, |ui| self.top_bar(ui));
         if let Some(problem) = self.session.save_problem() {
@@ -41,9 +51,14 @@ impl App {
                 ui.colored_label(ui.visuals().warn_fg_color, text);
             });
         }
-        Panel::left("shapes")
-            .default_size(190.0)
-            .show(ui, |ui| self.shapes(ui));
+        Panel::bottom("player").show(ui, |ui| self.player_bar(ui));
+        Panel::left("shapes").default_size(220.0).show(ui, |ui| {
+            ScrollArea::vertical().show(ui, |ui| {
+                self.songs(ui);
+                ui.add_space(12.0);
+                self.shapes(ui);
+            });
+        });
         Panel::right("settings").default_size(330.0).show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| self.settings(ui));
         });
@@ -615,14 +630,14 @@ fn tile_layout(space: Vec2, count: usize) -> (f32, usize) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::thread::sleep;
 
     use egui_kittest::{Harness, kittest::Queryable};
 
     use super::*;
 
-    fn harness() -> Harness<'static, App> {
+    pub(crate) fn harness() -> Harness<'static, App> {
         Harness::builder()
             .with_size(Vec2::new(1280.0, 800.0))
             .build_ui_state(
@@ -631,12 +646,12 @@ mod tests {
             )
     }
 
-    fn click(h: &mut Harness<'_, App>, label: &str) {
+    pub(crate) fn click(h: &mut Harness<'_, App>, label: &str) {
         h.get_by_label(label).click();
         h.run_steps(3);
     }
 
-    fn lit(h: &mut Harness<'_, App>) -> Vec<bool> {
+    pub(crate) fn lit(h: &mut Harness<'_, App>) -> Vec<bool> {
         sleep(Duration::from_millis(120));
         let session = &mut h.state_mut().session;
         let ids: Vec<_> = session.project().interfaces.keys().copied().collect();

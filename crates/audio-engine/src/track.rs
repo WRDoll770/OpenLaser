@@ -1,0 +1,167 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+use std::time::Duration;
+
+use rtrb::{Consumer, Producer, RingBuffer};
+
+use crate::decode::{AudioError, Frame, Source};
+
+/// Kept in memory for an instant start.
+const HEAD_S: f64 = 3.0;
+/// Decoded ahead while playing; bridges slow disks.
+const AHEAD_S: f64 = 5.0;
+
+/// A song that is ready to play from `start_s`.
+#[derive(Clone)]
+pub(crate) struct Track {
+    path: PathBuf,
+    pub rate: u32,
+    pub start_s: f64,
+    pub duration_s: Option<f64>,
+    head: Arc<[Frame]>,
+}
+
+impl Track {
+    /// Reads the beginning. Takes a moment, so not for the main thread.
+    pub fn load(path: &Path, rate: u32, start_s: f64) -> Result<Self, AudioError> {
+        let mut source = Source::open(path, rate, start_s)?;
+        let wanted = (HEAD_S * f64::from(rate)) as usize;
+        let mut head = Vec::new();
+        while head.len() < wanted && source.read(&mut head)? {}
+        Ok(Self {
+            path: path.to_owned(),
+            rate,
+            start_s,
+            duration_s: source.duration_s,
+            head: head.into(),
+        })
+    }
+
+    /// A fresh playback from the beginning of the track. Returns at once: while
+    /// the head plays, a new thread catches up with the rest of the file.
+    pub fn stream(&self, id: u32, errors: Sender<(u32, AudioError)>) -> Box<Stream> {
+        let (tx, rx) = RingBuffer::new((AHEAD_S * f64::from(self.rate)) as usize);
+        let ended = Arc::new(AtomicBool::new(false));
+        let feeder = Feeder {
+            track: self.clone(),
+            tx,
+            ended: ended.clone(),
+        };
+        let spawned = std::thread::Builder::new()
+            .name("audio decoder".into())
+            .spawn({
+                let errors = errors.clone();
+                move || {
+                    if let Err(error) = feeder.run() {
+                        // The player may be gone already.
+                        let _ = errors.send((id, error));
+                    }
+                }
+            });
+        if let Err(error) = spawned {
+            // The head still plays and then the song ends.
+            ended.store(true, Ordering::Release);
+            let _ = errors.send((id, AudioError::Read(error.to_string())));
+        }
+        Box::new(Stream {
+            id,
+            first_frame: (self.start_s * f64::from(self.rate)).round() as u64,
+            head: self.head.clone(),
+            position: 0,
+            rest: rx,
+            ended,
+        })
+    }
+}
+
+struct Feeder {
+    track: Track,
+    tx: Producer<Frame>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Feeder {
+    fn run(mut self) -> Result<(), AudioError> {
+        let result = self.feed();
+        // Set even after an error, so that the song ends instead of hanging.
+        self.ended.store(true, Ordering::Release);
+        result
+    }
+
+    fn feed(&mut self) -> Result<(), AudioError> {
+        let track = &self.track;
+        let mut source = Source::open(&track.path, track.rate, track.start_s)?;
+        // Decoding the head again makes the seam behind it exact to the sample.
+        let mut skip = track.head.len();
+        let mut chunk = Vec::new();
+        let mut more = true;
+        while more {
+            chunk.clear();
+            more = source.read(&mut chunk)?;
+            let skipped = skip.min(chunk.len());
+            skip -= skipped;
+            let mut rest = &chunk[skipped..];
+            while !rest.is_empty() {
+                if self.tx.is_abandoned() {
+                    return Ok(());
+                }
+                let (_, unsent) = self.tx.push_partial_slice(rest);
+                if unsent.len() == rest.len() {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                rest = unsent;
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) enum Next {
+    Frame(Frame),
+    /// The decoder has fallen behind.
+    NotReady,
+    End,
+}
+
+/// One playback of a track. Used inside the sound card callback.
+pub(crate) struct Stream {
+    pub id: u32,
+    first_frame: u64,
+    head: Arc<[Frame]>,
+    position: usize,
+    rest: Consumer<Frame>,
+    ended: Arc<AtomicBool>,
+}
+
+impl Stream {
+    /// Song position of the next frame.
+    pub fn song_frame(&self) -> u64 {
+        self.first_frame + self.position as u64
+    }
+
+    /// `frames` more frames are waiting, or all that are left.
+    pub fn has(&self, frames: usize) -> bool {
+        let ended = self.ended.load(Ordering::Acquire);
+        let head = self.head.len().saturating_sub(self.position);
+        ended || head + self.rest.slots() >= frames.min(self.rest.buffer().capacity())
+    }
+
+    pub fn next(&mut self) -> Next {
+        let frame = match self.head.get(self.position) {
+            Some(frame) => *frame,
+            None => {
+                // Asked before popping: everything was pushed before the flag.
+                let ended = self.ended.load(Ordering::Acquire);
+                match self.rest.pop() {
+                    Ok(frame) => frame,
+                    Err(_) if ended => return Next::End,
+                    Err(_) => return Next::NotReady,
+                }
+            }
+        };
+        self.position += 1;
+        Next::Frame(frame)
+    }
+}

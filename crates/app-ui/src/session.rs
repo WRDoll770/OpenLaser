@@ -2,13 +2,15 @@
 //! the project, whichever way the project was changed.
 
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
+use audio_engine::{AudioError, AudioPlayer, PlayerEvent, probe};
 use core_model::{
     Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo, Param, Point,
-    Project, Shape, ShapeId, Strobe, Targets, VectorPath, Waveform,
+    Project, Shape, ShapeId, Song, SongId, Strobe, Targets, Transport, VectorPath, Waveform,
 };
-use laser_engine::{DriverRegistry, EngineError, LIVE_SLOTS, LaserEngine};
+use laser_engine::{DriverRegistry, EngineError, LIVE_SLOTS, LaserEngine, Show};
 use storage::{Autosave, StorageError, Store};
 
 /// Slot of the shape that is being drawn; the others are for the library.
@@ -69,12 +71,22 @@ pub struct Session {
     /// Unfinished drawing that is already shown on the lasers.
     drawing: Option<Shape>,
     look: LiveLook,
+    /// `None` until [`Self::start_audio`].
+    pub player: Option<AudioPlayer>,
+    /// Why there is no sound at the moment.
+    pub sound_problem: Option<String>,
+    /// Song whose cues the lasers follow.
+    show: Option<SongId>,
+    imports: (Sender<Imported>, Receiver<Imported>),
+    importing: usize,
     /// Last problem, for display.
     pub error: Option<String>,
     /// `None` if the library could not be opened; the file is then not touched.
     autosave: Option<Autosave>,
     save_failed: Option<String>,
 }
+
+type Imported = (PathBuf, Result<Song, AudioError>);
 
 impl Session {
     /// Opens the library and saves every change to it from then on. If that is
@@ -116,12 +128,126 @@ impl Session {
                 pulse: false,
                 strobe: false,
             },
+            player: None,
+            sound_problem: None,
+            show: None,
+            imports: channel(),
+            importing: 0,
             error: None,
             autosave: None,
             save_failed: None,
         };
         session.sync();
         session
+    }
+
+    /// Opens the sound card. Without one everything else still works.
+    pub fn start_audio(&mut self) {
+        match AudioPlayer::new(self.engine.epoch()) {
+            Ok(player) => self.player = Some(player),
+            Err(error) => self.sound_problem = Some(error.to_string()),
+        }
+    }
+
+    /// Adds audio files to the library, in the background.
+    pub fn import(&mut self, files: Vec<PathBuf>) {
+        if files.is_empty() {
+            return;
+        }
+        self.importing += files.len();
+        let results = self.imports.0.clone();
+        std::thread::spawn(move || {
+            for file in files {
+                let song = probe(&file).map(|info| {
+                    let title = file.file_stem().unwrap_or_default().to_string_lossy();
+                    Song::new(title, &file, info.duration_s)
+                });
+                if results.send((file, song)).is_err() {
+                    return; // The program is closing.
+                }
+            }
+        });
+    }
+
+    /// Number of files still being imported.
+    pub fn importing(&self) -> usize {
+        self.importing
+    }
+
+    /// Makes a song the current one, waiting at its start.
+    pub fn load_song(&mut self, id: SongId) {
+        let Some(song) = self.history.project().songs.get(&id) else {
+            return;
+        };
+        let Some(player) = &mut self.player else {
+            return;
+        };
+        player.load(id, &song.audio_file);
+        // Stops the lasers' transport before they get the new cues.
+        self.poll_player();
+        self.show = Some(id);
+        self.update_show();
+    }
+
+    pub fn preload_song(&mut self, id: SongId) {
+        if let Some(song) = self.history.project().songs.get(&id)
+            && let Some(player) = &mut self.player
+        {
+            player.preload(id, &song.audio_file);
+        }
+    }
+
+    /// Takes in whatever happened in the background. Call it in every frame.
+    pub fn poll(&mut self) {
+        while let Ok((file, result)) = self.imports.1.try_recv() {
+            self.importing -= 1;
+            match result {
+                Ok(song) => self.execute(Command::PutSong(Box::new(song))),
+                Err(error) => {
+                    let name = file.file_name().unwrap_or_default().to_string_lossy();
+                    self.error = Some(format!("{name}: {error}"));
+                }
+            }
+        }
+        self.poll_player();
+    }
+
+    fn poll_player(&mut self) {
+        let events = self.player.as_mut().map(AudioPlayer::poll);
+        for event in events.unwrap_or_default() {
+            match event {
+                PlayerEvent::Transport(transport) => self.follow(transport),
+                PlayerEvent::LoadFailed(id, error) | PlayerEvent::ReadFailed(id, error) => {
+                    self.error = Some(format!("{}: {error}", self.song_title(id)));
+                }
+                PlayerEvent::SoundCardLost(reason) => self.sound_problem = Some(reason),
+                PlayerEvent::SoundCardReady => self.sound_problem = None,
+                PlayerEvent::Loaded(_) | PlayerEvent::Preloaded(_) | PlayerEvent::Finished(_) => {}
+            }
+        }
+    }
+
+    fn follow(&mut self, transport: Transport) {
+        let result = self.engine.set_transport(transport);
+        self.report(result);
+    }
+
+    pub fn song_title(&self, id: SongId) -> &str {
+        let song = self.project().songs.get(&id);
+        song.map_or("Gelöschter Song", |s| &s.title)
+    }
+
+    /// Hands the cues of the current song to the lasers. A song that was deleted
+    /// meanwhile keeps playing with the cues it had.
+    fn update_show(&mut self) {
+        if let Some(id) = self.show
+            && self.project().songs.contains_key(&id)
+        {
+            let result = Show::for_song(self.project(), id)
+                .map_err(EngineError::from)
+                .and_then(|show| self.engine.set_show(show));
+            self.report(result);
+        }
     }
 
     /// Why changes are currently not being saved.
@@ -157,6 +283,7 @@ impl Session {
             }
             Err(e) => self.error = Some(e.to_string()),
         }
+        self.update_show();
         self.sync();
     }
 
@@ -165,6 +292,7 @@ impl Session {
         if self.history.undo() {
             self.save();
         }
+        self.update_show();
         self.sync();
     }
 
@@ -173,6 +301,7 @@ impl Session {
         if self.history.redo() {
             self.save();
         }
+        self.update_show();
         self.sync();
     }
 

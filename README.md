@@ -2,7 +2,7 @@
 
 Lasershow-Steuerung, DJ-Mix und Timecode-Player in Rust für macOS, Windows und Linux.
 
-**Stand:** Im Programmfenster lassen sich Formen zeichnen und live auf mehreren simulierten Lasern zeigen. Interfaces und Formen werden automatisch gespeichert. Audio, MIDI und Treiber für echte Hardware fehlen noch, siehe [Roadmap](docs/ROADMAP.md).
+**Stand:** Im Programmfenster lassen sich Formen zeichnen und live auf mehreren simulierten Lasern zeigen. Songs lassen sich importieren, vorladen und abspielen. Alles wird automatisch gespeichert. Die Timeline für Cues, MIDI und Treiber für echte Hardware fehlen noch, siehe [Roadmap](docs/ROADMAP.md).
 
 Mit installiertem [Rust](https://rustup.rs) startet das Programm so:
 
@@ -10,7 +10,7 @@ Mit installiertem [Rust](https://rustup.rs) startet das Programm so:
 cargo run --release -p app-ui
 ```
 
-Unter Linux mit X11 wird zusätzlich `libxkbcommon-x11` gebraucht (Ubuntu: `libxkbcommon-x11-0`).
+Unter Linux mit X11 wird zusätzlich `libxkbcommon-x11` gebraucht (Ubuntu: `libxkbcommon-x11-0`), zum Bauen die ALSA-Header (Ubuntu: `libasound2-dev`).
 
 Die Library `library.sqlite` liegt hier:
 

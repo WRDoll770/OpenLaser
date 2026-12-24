@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use core_model::InterfaceConfig;
+use core_model::{InterfaceConfig, Transport};
 use rtrb::Consumer;
 
 use crate::device::LaserDevice;
@@ -9,7 +9,7 @@ use crate::optimizer::PointOptimizer;
 use crate::paths::PathBuffer;
 use crate::preview::PreviewWriter;
 use crate::safety::SafetyGuard;
-use crate::scene::{LiveShape, Scene, Show, Transport};
+use crate::scene::{LiveShape, Scene, Show};
 
 /// Live shapes that can be on at the same time.
 pub const LIVE_SLOTS: usize = 32;
