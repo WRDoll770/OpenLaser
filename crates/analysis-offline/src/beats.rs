@@ -1,8 +1,9 @@
 use crate::RATE;
 use crate::onset::{HOP, seconds};
 
-/// How strictly beats keep to the tempo.
-const TIGHTNESS: f64 = 100.0;
+/// How strictly beats keep to the tempo. If this is too low, they slide over to the
+/// notes halfway between them wherever those are louder for a few bars.
+const TIGHTNESS: f64 = 1000.0;
 
 /// A beat with its exact position.
 #[derive(Debug, Clone, Copy)]
@@ -40,7 +41,12 @@ pub fn track(strength: &[f32], periods: &[f64]) -> Vec<usize> {
         at = previous[t];
     }
     beats.reverse();
-    // Beats before the music starts and after it ends are only guesses.
+    trim(strength, &beats)
+}
+
+/// Leaves out beats before the music starts and after it ends, which are only
+/// guesses.
+pub fn trim(strength: &[f32], beats: &[usize]) -> Vec<usize> {
     let real = |t: &usize| {
         let near = t.saturating_sub(3)..(t + 4).min(strength.len());
         strength[near].iter().any(|s| *s > 0.5)

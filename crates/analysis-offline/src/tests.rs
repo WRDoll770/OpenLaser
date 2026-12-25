@@ -133,6 +133,40 @@ fn broken_beats_are_not_taken_for_slower_or_faster_ones() {
     }
 }
 
+/// Plays most of a song as usual, but in `parts` mainly between the beats.
+fn syncopated(parts: &[std::ops::Range<usize>]) -> (Machine, Vec<f64>) {
+    let beats = beats(0.3, &[(240, 150.0)]);
+    let mut machine = Machine::new(97.0);
+    for (i, time_s) in beats.iter().enumerate() {
+        let between = parts.iter().any(|part| part.contains(&i));
+        let (on, off) = if between { (0.1, 0.8) } else { (0.8, 0.1) };
+        machine.hit(*time_s, 0.12, on, Some(55.0));
+        machine.hit(*time_s, 0.05, on / 3.0, None);
+        machine.hit(time_s + 0.2, 0.12, off, Some(55.0));
+        machine.hit(time_s + 0.2, 0.05, off / 3.0, None);
+    }
+    (machine, beats)
+}
+
+#[test]
+fn a_few_syncopated_bars_do_not_shift_the_grid() {
+    let (machine, beats) = syncopated(&[64..88, 140..160]);
+    let map = analyze(&machine);
+    let (error, _) = check(&map, &beats, 4);
+    assert!(error < 0.01, "{error} {map:?}");
+    assert_eq!(map.markers().len(), 1, "{map:?}");
+}
+
+#[test]
+fn a_long_syncopated_part_is_put_back_in_place() {
+    for part in [0..60, 100..150, 190..240] {
+        let (machine, beats) = syncopated(std::slice::from_ref(&part));
+        let map = analyze(&machine);
+        let (error, _) = check(&map, &beats, 4);
+        assert!(error < 0.03, "{part:?}: {error} {map:?}");
+    }
+}
+
 #[test]
 fn tempo_changes_are_followed() {
     let beats = beats(1.0, &[(64, 120.0), (64, 128.0), (64, 100.0)]);

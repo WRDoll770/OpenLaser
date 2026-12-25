@@ -13,6 +13,7 @@ mod bars;
 mod beats;
 mod grid;
 mod onset;
+mod slips;
 mod structure;
 mod tempo;
 
@@ -26,6 +27,8 @@ pub use structure::{Key, Profile, Structure, Transition};
 pub const RATE: u32 = 22_050;
 /// Shorter pieces do not have enough beats to go by.
 const MIN_LENGTH_S: f64 = 4.0;
+/// How often the beats may be put back in place.
+const MOST_SLIPS: usize = 8;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub enum AnalysisError {
@@ -51,13 +54,23 @@ pub fn tempo_map(samples: &[f32], cancel: &AtomicBool) -> Result<TempoMap, Analy
     go_on()?;
     let periods = tempo::periods(&onsets);
     go_on()?;
-    let frames = beats::track(&onsets.strength, &periods);
+    let mut frames = beats::track(&onsets.strength, &periods);
     if !beats::is_convincing(&onsets.strength, &frames) {
         return Err(AnalysisError::NoBeat);
     }
-    let beats = beats::refine(samples, &frames);
+    let mut beats = beats::refine(samples, &frames);
+    let mut segments = grid::fit(&beats);
+    // Each time two stretches become one.
+    for _ in 0..MOST_SLIPS {
+        go_on()?;
+        let Some(mended) = slips::mend(&onsets.strength, &frames, &beats, &segments) else {
+            break;
+        };
+        frames = mended;
+        beats = beats::refine(samples, &frames);
+        segments = grid::fit(&beats);
+    }
     go_on()?;
-    let segments = grid::fit(&beats);
     let bars = bars::find(&onsets, &frames);
     build(&segments, bars).ok_or(AnalysisError::NoBeat)
 }
