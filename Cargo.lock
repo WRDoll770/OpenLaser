@@ -253,6 +253,7 @@ dependencies = [
  "stem-separation",
  "storage",
  "tempfile",
+ "zbus",
 ]
 
 [[package]]
