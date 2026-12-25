@@ -1,14 +1,15 @@
 //! The venue in 3D: where the lasers stand, what they hang on, and their beams in
 //! the air. Shows the same frames as the flat previews and never sends anything.
 
-use std::collections::BTreeMap;
-use std::ops::{Add, Mul, Sub};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ops::{Add, Mul, RangeInclusive, Sub};
 
 use core_model::{Command, InterfaceId, LaserId, PlacedLaser, Point, Position, ScannerProfile};
 use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
 use eframe::egui::{
-    self, Align2, Button, Color32, ComboBox, CursorIcon, DragValue, FontId, Painter, PointerButton,
-    Pos2, Rect, Response, Sense, Shape, Slider, Stroke, Ui, Vec2, vec2,
+    self, Align2, Button, Color32, ComboBox, CursorIcon, DragValue, FontId, Key, Modifiers,
+    Painter, PointerButton, Pos2, Rect, Response, Sense, Shape, Slider, Stroke, StrokeKind, Ui,
+    Vec2, vec2,
 };
 use laser_engine::LaserPoint;
 
@@ -378,14 +379,19 @@ pub struct Space {
     camera: Camera,
     /// Where the picture is in the window.
     shown: Rect,
-    selected: Option<LaserId>,
+    selected: BTreeSet<LaserId>,
     held: Option<Held>,
-    /// Edit in progress. Becomes one undo step when mouse and keyboard let go.
-    draft: Option<PlacedLaser>,
+    /// Where a frame around several lasers begins that is being drawn.
+    frame_from: Option<Pos2>,
+    /// Edits in progress. Become one undo step when mouse and keyboard let go.
+    drafts: BTreeMap<LaserId, PlacedLaser>,
 }
 
 struct Held {
+    /// The one under the mouse.
     laser: PlacedLaser,
+    /// All that move along, as they were before. The one under the mouse, too.
+    group: Vec<PlacedLaser>,
     /// Mouse position when it took hold.
     from: Pos2,
 }
@@ -396,11 +402,36 @@ impl Default for Space {
             open: false,
             camera: VIEWS[0].1,
             shown: Rect::NOTHING,
-            selected: None,
+            selected: BTreeSet::new(),
             held: None,
-            draft: None,
+            frame_from: None,
+            drafts: BTreeMap::new(),
         }
     }
+}
+
+impl Space {
+    /// With `more` the others stay selected, and a second time takes it out again.
+    fn select(&mut self, laser: Option<LaserId>, more: bool) {
+        if !more {
+            self.selected.clear();
+        }
+        if let Some(id) = laser
+            && !self.selected.remove(&id)
+        {
+            self.selected.insert(id);
+        }
+    }
+
+    fn selected_of(&self, lasers: &[PlacedLaser]) -> Vec<PlacedLaser> {
+        let selected = |l: &&PlacedLaser| self.selected.contains(&l.id);
+        lasers.iter().filter(selected).cloned().collect()
+    }
+}
+
+/// Whether a click adds to the selection instead of replacing it.
+fn selects_more(ui: &Ui) -> bool {
+    ui.input(|i| i.modifiers.shift || i.modifiers.command)
 }
 
 /// Where a laser goes that is dragged with the mouse: over the floor at its
@@ -443,14 +474,64 @@ fn dragged(lens: &Lens, held: &Held, to: Pos2, upwards: bool) -> Position {
     }
 }
 
+impl Held {
+    /// The group after the one under the mouse has gone to `to`. All go the same
+    /// way, and only as far as the last of them can go.
+    fn moved(&self, to: Position) -> Vec<PlacedLaser> {
+        let from = self.laser.position;
+        let limit = PlacedLaser::MAX_DISTANCE_M;
+        let mut group = self.group.clone();
+        type Axis = fn(&mut Position) -> &mut f32;
+        let axes: [(Axis, f32, f32); 3] = [
+            (|p| &mut p.x, to.x - from.x, -limit),
+            (|p| &mut p.y, to.y - from.y, 0.0),
+            (|p| &mut p.z, to.z - from.z, -limit),
+        ];
+        for (axis, by, lowest) in axes {
+            shift(&mut group, |l| axis(&mut l.position), by, lowest..=limit);
+        }
+        group
+    }
+}
+
+/// Changes a value of all lasers by the same amount, so that they keep their
+/// differences. Stops where the first of them reaches the end of the range.
+fn shift(
+    lasers: &mut [PlacedLaser],
+    value: impl Fn(&mut PlacedLaser) -> &mut f32,
+    by: f32,
+    range: RangeInclusive<f32>,
+) {
+    if by == 0.0 {
+        return;
+    }
+    let (least, most) = extent(lasers, &value);
+    // One of them may be outside already, then it only gets no further away.
+    let down = (range.start() - least).min(0.0);
+    let up = (range.end() - most).max(0.0);
+    let by = by.clamp(down, up);
+    for laser in lasers {
+        let value = value(laser);
+        // Without the noise of adding.
+        *value = ((*value + by) * 1000.0).round() / 1000.0;
+    }
+}
+
+/// The smallest and the largest value.
+fn extent(lasers: &mut [PlacedLaser], value: impl Fn(&mut PlacedLaser) -> &mut f32) -> (f32, f32) {
+    let ends = (f32::INFINITY, f32::NEG_INFINITY);
+    let values = lasers.iter_mut().map(|l| *value(l));
+    values.fold(ends, |(least, most), v| (least.min(v), most.max(v)))
+}
+
 impl App {
     /// All lasers in the order they are shown, with the edit in progress.
     fn lasers(&self) -> Vec<PlacedLaser> {
         let mut lasers = self.session.project().lasers.clone();
-        if let Some(draft) = &self.space.draft
-            && let Some(laser) = lasers.get_mut(&draft.id)
-        {
-            laser.clone_from(draft);
+        for (id, draft) in &self.space.drafts {
+            if let Some(laser) = lasers.get_mut(id) {
+                laser.clone_from(draft);
+            }
         }
         let mut lasers: Vec<_> = lasers.into_values().collect();
         lasers.sort_by_cached_key(|l| (l.name.to_lowercase(), l.id));
@@ -459,12 +540,24 @@ impl App {
 
     pub(crate) fn commit_laser(&mut self) {
         self.space.held = None;
-        if let Some(draft) = self.space.draft.take()
-            && let Some(before) = self.session.project().lasers.get(&draft.id)
-            && *before != draft
-        {
-            self.session.execute(Command::PutLaser(draft));
+        let drafts = std::mem::take(&mut self.space.drafts);
+        let before = &self.session.project().lasers;
+        let changed = |l: &PlacedLaser| before.get(&l.id).is_some_and(|before| before != l);
+        let changed: Vec<_> = drafts.into_values().filter(changed).collect();
+        self.put_lasers(changed);
+    }
+
+    /// As a single undo step.
+    fn put_lasers(&mut self, lasers: Vec<PlacedLaser>) {
+        if !lasers.is_empty() {
+            let commands = lasers.into_iter().map(Command::PutLaser).collect();
+            self.session.execute(Command::Batch(commands));
         }
+    }
+
+    fn edit_lasers(&mut self, lasers: Vec<PlacedLaser>) {
+        let drafts = lasers.into_iter().map(|l| (l.id, l));
+        self.space.drafts.extend(drafts);
     }
 
     pub(crate) fn space_tools(&mut self, ui: &mut Ui) {
@@ -523,8 +616,14 @@ impl App {
         }
         painter.add(Shape::mesh(mesh));
         for laser in &lasers {
-            let selected = !locked && self.space.selected == Some(laser.id);
+            let selected = !locked && self.space.selected.contains(&laser.id);
             draw_laser(&painter, &lens, laser, selected);
+        }
+        if let (Some(from), Some(to)) = (self.space.frame_from, response.interact_pointer_pos()) {
+            let frame = Rect::from_two_pos(from, to);
+            painter.rect_filled(frame, 0.0, SELECTED.gamma_multiply(0.15));
+            let line = Stroke::new(1.0, SELECTED);
+            painter.rect_stroke(frame, 0.0, line, StrokeKind::Inside);
         }
         if !armed && !lasers.is_empty() {
             blackout_badge(&painter, rect);
@@ -532,7 +631,7 @@ impl App {
         let hint = if locked {
             "Ziehen: drehen · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
         } else {
-            "Laser ziehen: verschieben · mit Umschalt: Höhe · sonst Ziehen: drehen · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
+            "Laser ziehen: verschieben · mit Umschalt: Höhe · Umschalt und Klick, oder daneben ziehen: mehrere auswählen\nSonst Ziehen: drehen · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
         };
         let font = FontId::proportional(11.0);
         let place = rect.left_bottom() + vec2(8.0, -6.0);
@@ -588,31 +687,55 @@ impl App {
         if response.clicked()
             && let Some(p) = response.interact_pointer_pos()
         {
-            self.space.selected = near(p).map(|l| l.id);
+            let more = selects_more(ui);
+            self.space.select(near(p).map(|l| l.id), more);
+        }
+        let all = !lasers.is_empty()
+            && !ui.ctx().text_edit_focused()
+            && ui.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::A));
+        if all {
+            self.space.selected = lasers.iter().map(|l| l.id).collect();
         }
         let shift = ui.input(|i| i.modifiers.shift);
         if response.drag_started_by(PointerButton::Primary)
             && let Some(from) = ui.input(|i| i.pointer.press_origin())
-            && let Some(laser) = near(from).cloned()
         {
-            self.space.selected = Some(laser.id);
-            self.space.held = Some(Held { laser, from });
+            if let Some(laser) = near(from).cloned() {
+                if !self.space.selected.contains(&laser.id) {
+                    self.space.select(Some(laser.id), shift);
+                }
+                let group = self.space.selected_of(lasers);
+                self.space.held = Some(Held { laser, group, from });
+            } else if shift && !lasers.is_empty() {
+                self.space.frame_from = Some(from);
+            }
         }
-        let camera = &mut self.space.camera;
+        if response.drag_stopped()
+            && let Some(from) = self.space.frame_from.take()
+            && let Some(to) = response.interact_pointer_pos()
+        {
+            let frame = Rect::from_two_pos(from, to);
+            let inside = |l: &&PlacedLaser| {
+                let at = lens.point(l.position.into());
+                at.is_some_and(|at| frame.contains(at))
+            };
+            let inside = lasers.iter().filter(inside).map(|l| l.id);
+            self.space.selected.extend(inside);
+        }
         if response.dragged_by(PointerButton::Primary) {
             if let Some(held) = &self.space.held {
                 if let Some(to) = response.interact_pointer_pos() {
-                    self.space.draft = Some(PlacedLaser {
-                        position: dragged(&lens, held, to, shift),
-                        ..held.laser.clone()
-                    });
+                    let moved = held.moved(dragged(&lens, held, to, shift));
+                    self.edit_lasers(moved);
                 }
-            } else {
+            } else if self.space.frame_from.is_none() {
+                let camera = &mut self.space.camera;
                 let delta = response.drag_delta() * 0.3;
                 camera.yaw = (camera.yaw - delta.x + 180.0).rem_euclid(360.0) - 180.0;
                 camera.pitch = (camera.pitch + delta.y).clamp(-60.0, 89.0);
             }
         } else if response.dragged_by(PointerButton::Secondary) {
+            let camera = &mut self.space.camera;
             let delta = response.drag_delta() * (camera.distance / lens.scale);
             let limit = PlacedLaser::MAX_DISTANCE_M;
             let to = camera.target + lens.right * -delta.x + lens.up * delta.y;
@@ -623,6 +746,7 @@ impl App {
             let input = |i: &egui::InputState| (i.smooth_scroll_delta().y, i.zoom_delta());
             let (scroll, zoom) = ui.input(input);
             let zoom = zoom * (scroll / 300.0).exp();
+            let camera = &mut self.space.camera;
             camera.distance = (camera.distance / zoom).clamp(2.0, 200.0);
         }
     }
@@ -639,37 +763,64 @@ impl App {
         });
         ui.horizontal_wrapped(|ui| {
             for laser in &lasers {
-                let selected = self.space.selected == Some(laser.id);
+                let selected = self.space.selected.contains(&laser.id);
                 if ui.selectable_label(selected, &laser.name).clicked() {
-                    self.space.selected = Some(laser.id);
+                    let more = selects_more(ui);
+                    self.space.select(Some(laser.id), more);
                 }
             }
         });
-        let selected = lasers.iter().find(|l| Some(l.id) == self.space.selected);
-        let Some(before) = selected else {
+        let mut selected = self.space.selected_of(&lasers);
+        if lasers.len() > 1 && selected.len() < lasers.len() {
+            let hint = "Einzelne kommen mit Umschalt und Klick dazu";
+            let button = ui.button("Alle auswählen").on_hover_text(hint);
+            if button.clicked() {
+                self.space.selected = lasers.iter().map(|l| l.id).collect();
+            }
+        }
+        if selected.is_empty() {
             if !lasers.is_empty() {
                 ui.weak("Klick auf einen Laser zeigt seine Einstellungen.");
             }
             return;
-        };
-        let mut laser = before.clone();
-        ui.push_id(laser.id, |ui| laser_form(ui, &mut laser, &interfaces));
-        if laser != *before {
-            self.space.draft = Some(laser.clone());
+        }
+        let before = selected.clone();
+        let ids: Vec<_> = selected.iter().map(|l| l.id).collect();
+        ui.push_id(&ids, |ui| laser_form(ui, &mut selected, &interfaces));
+        if selected != before {
+            self.edit_lasers(selected.clone());
         }
         ui.horizontal(|ui| {
             if ui.button("Verdoppeln").clicked() {
-                let mut copy = laser.clone();
-                copy.id = LaserId::new();
-                copy.name = free_name(&lasers);
-                copy.position.x = (copy.position.x + 1.5).min(PlacedLaser::MAX_DISTANCE_M);
-                self.put_laser(copy);
+                self.double(&lasers, selected);
             }
-            if ui.button("Laser entfernen").clicked() {
-                self.space.draft = None;
-                self.session.execute(Command::RemoveLaser(laser.id));
+            let remove = match ids.len() {
+                1 => "Laser entfernen".to_owned(),
+                n => format!("{n} Laser entfernen"),
+            };
+            if ui.button(remove).clicked() {
+                self.space.drafts.clear();
+                let commands = ids.iter().map(|id| Command::RemoveLaser(*id)).collect();
+                self.session.execute(Command::Batch(commands));
             }
         });
+    }
+
+    /// Puts copies to the right of the originals and selects them instead.
+    fn double(&mut self, lasers: &[PlacedLaser], mut copies: Vec<PlacedLaser>) {
+        self.commit_laser();
+        let mut all = lasers.to_vec();
+        for copy in &mut copies {
+            copy.id = LaserId::new();
+            copy.name = free_name(&all);
+            all.push(copy.clone());
+        }
+        let (left, right) = extent(&mut copies, |l| &mut l.position.x);
+        let limit = PlacedLaser::MAX_DISTANCE_M;
+        let by = right - left + 1.5;
+        shift(&mut copies, |l| &mut l.position.x, by, -limit..=limit);
+        self.space.selected = copies.iter().map(|l| l.id).collect();
+        self.put_lasers(copies);
     }
 
     fn add_laser(&mut self, lasers: &[PlacedLaser], interfaces: &[(InterfaceId, String)]) {
@@ -685,7 +836,7 @@ impl App {
 
     fn put_laser(&mut self, laser: PlacedLaser) {
         self.commit_laser();
-        self.space.selected = Some(laser.id);
+        self.space.select(Some(laser.id), false);
         self.session.execute(Command::PutLaser(laser));
     }
 }
@@ -699,67 +850,142 @@ fn free_name(lasers: &[PlacedLaser]) -> String {
     free.expect("an unused number always exists")
 }
 
-fn laser_form(ui: &mut Ui, laser: &mut PlacedLaser, interfaces: &[(InterfaceId, String)]) {
-    ui.horizontal(|ui| {
-        let label = ui.label("Bezeichnung");
-        ui.text_edit_singleline(&mut laser.name)
-            .labelled_by(label.id);
-    });
-    let name = |id| interfaces.iter().find(|(i, _)| Some(*i) == id);
-    let shown = name(laser.interface).map_or("Kein Interface", |(_, name)| name);
+/// Settings of all selected lasers at once.
+fn laser_form(ui: &mut Ui, lasers: &mut [PlacedLaser], interfaces: &[(InterfaceId, String)]) {
+    if let [laser] = lasers {
+        ui.horizontal(|ui| {
+            let label = ui.label("Bezeichnung");
+            ui.text_edit_singleline(&mut laser.name)
+                .labelled_by(label.id);
+        });
+    } else {
+        ui.strong(format!("{} Laser ausgewählt", lasers.len()));
+        ui.weak(
+            "Angezeigt wird die Mitte. Beim Ändern behalten die Laser ihre Abstände \
+             und Unterschiede, „=“ macht den Wert bei allen gleich.",
+        );
+    }
+    let name = |id| {
+        let known = interfaces.iter().find(|(i, _)| Some(*i) == id);
+        known.map_or("Kein Interface", |(_, name)| name)
+    };
+    let first = lasers[0].interface;
+    let same = lasers.iter().all(|l| l.interface == first);
+    let mut chosen = same.then_some(first);
     ComboBox::from_label("Hängt an")
-        .selected_text(shown)
+        .selected_text(chosen.map_or("Verschieden", name))
         .show_ui(ui, |ui| {
-            ui.selectable_value(&mut laser.interface, None, "Kein Interface");
+            ui.selectable_value(&mut chosen, Some(None), "Kein Interface");
             for (id, name) in interfaces {
-                ui.selectable_value(&mut laser.interface, Some(*id), name);
+                ui.selectable_value(&mut chosen, Some(Some(*id)), name);
             }
         });
+    if let Some(chosen) = chosen {
+        for laser in &mut *lasers {
+            laser.interface = chosen;
+        }
+    }
     ui.horizontal(|ui| {
         let label = ui.label("Leistung");
         let range = PlacedLaser::MIN_POWER_W..=PlacedLaser::MAX_POWER_W;
-        let watts = DragValue::new(&mut laser.power_w).range(range).speed(0.1);
-        ui.add(watts.max_decimals(2).suffix(" W"))
-            .labelled_by(label.id);
+        for_all(
+            ui,
+            lasers,
+            |l| &mut l.power_w,
+            range,
+            100.0,
+            |ui, watts, range| {
+                let field = DragValue::new(watts).range(range).speed(0.1);
+                ui.add(field.max_decimals(2).suffix(" W"))
+                    .labelled_by(label.id);
+            },
+        );
         for watts in [1.0, 5.0, 10.0, 20.0] {
             let button = Button::new(format!("{watts}")).small();
             if ui.add(button).clicked() {
-                laser.power_w = watts;
+                for laser in &mut *lasers {
+                    laser.power_w = watts;
+                }
             }
         }
     });
     let limit = PlacedLaser::MAX_DISTANCE_M;
-    let place = &mut laser.position;
-    // An assistant may have put it below the floor.
-    let lowest = place.y.min(0.0);
+    type Value = fn(&mut PlacedLaser) -> &mut f32;
+    let places: [(&str, Value, f32); 3] = [
+        ("Nach rechts", |l| &mut l.position.x, -limit),
+        ("Höhe", |l| &mut l.position.y, 0.0),
+        ("Zum Publikum", |l| &mut l.position.z, -limit),
+    ];
     egui::Grid::new("place").show(ui, |ui| {
-        for (name, value, lowest) in [
-            ("Nach rechts", &mut place.x, -limit),
-            ("Höhe", &mut place.y, lowest),
-            ("Zum Publikum", &mut place.z, -limit),
-        ] {
+        for (name, value, lowest) in places {
             let label = ui.label(name);
-            let field = DragValue::new(value).range(lowest..=limit).speed(0.05);
-            ui.add(field.max_decimals(2).suffix(" m"))
-                .labelled_by(label.id);
+            ui.horizontal(|ui| {
+                for_all(
+                    ui,
+                    lasers,
+                    value,
+                    lowest..=limit,
+                    100.0,
+                    |ui, value, range| {
+                        let field = DragValue::new(value).range(range).speed(0.05);
+                        ui.add(field.max_decimals(2).suffix(" m"))
+                            .labelled_by(label.id);
+                    },
+                );
+            });
             ui.end_row();
         }
     });
     let spread = PlacedLaser::MIN_SPREAD..=PlacedLaser::MAX_SPREAD;
-    for (name, value, range) in [
-        ("Links / rechts drehen", &mut laser.pan, -180.0..=180.0),
-        ("Neigen", &mut laser.tilt, -90.0..=90.0),
-        ("Kippen", &mut laser.roll, -180.0..=180.0),
-        ("Ablenkwinkel", &mut laser.spread, spread),
-    ] {
-        ui.add(
-            Slider::new(value, range)
-                .step_by(1.0)
-                .suffix("°")
-                .text(name),
-        );
+    let angles: [(&str, Value, _); 4] = [
+        ("Links / rechts drehen", |l| &mut l.pan, -180.0..=180.0),
+        ("Neigen", |l| &mut l.tilt, -90.0..=90.0),
+        ("Kippen", |l| &mut l.roll, -180.0..=180.0),
+        ("Ablenkwinkel", |l| &mut l.spread, spread),
+    ];
+    for (name, value, range) in angles {
+        ui.horizontal(|ui| {
+            for_all(ui, lasers, value, range, 10.0, |ui, value, range| {
+                let slider = Slider::new(value, range).max_decimals(1);
+                ui.add(slider.suffix("°").text(name));
+            });
+        });
     }
     ui.weak("Aus Sicht des Publikums. Das ändert nur die 3D-Ansicht, nicht die Ausgabe.");
+}
+
+/// A control for one value of all lasers. It shows the middle between the
+/// smallest and the largest, in steps of one `per_unit`th, and changes all by the
+/// same amount.
+fn for_all(
+    ui: &mut Ui,
+    lasers: &mut [PlacedLaser],
+    value: impl Fn(&mut PlacedLaser) -> &mut f32,
+    range: RangeInclusive<f32>,
+    per_unit: f32,
+    control: impl FnOnce(&mut Ui, &mut f32, RangeInclusive<f32>),
+) {
+    let (least, most) = extent(lasers, &value);
+    let middle = (least + most) / 2.0;
+    let shown = (middle * per_unit).round() / per_unit;
+    // The outermost must stay in the range, too. What is shown always is in it:
+    // otherwise the control would change it by itself.
+    let from = (range.start() + (middle - least)).min(shown);
+    let to = (range.end() - (most - middle)).max(shown);
+    let mut wanted = shown;
+    control(ui, &mut wanted, from..=to);
+    if wanted != shown {
+        shift(lasers, &value, wanted - shown, range);
+    }
+    if least != most {
+        let button = Button::new("=").small();
+        let hint = "Bei allen ausgewählten Lasern gleich";
+        if ui.add(button).on_hover_text(hint).clicked() {
+            for laser in lasers {
+                *value(laser) = shown;
+            }
+        }
+    }
 }
 
 fn draw_floor(painter: &Painter, lens: &Lens) {
@@ -971,6 +1197,93 @@ mod tests {
         assert_eq!(h.state().session.error, None);
     }
 
+    fn drag(h: &mut Harness<'_, App>, from: Pos2, to: Pos2, modifiers: Modifiers) {
+        h.event(egui::Event::ModifiersChanged(modifiers));
+        h.drag_at(from);
+        h.step();
+        for i in 1..=5 {
+            h.hover_at(from + (to - from) * (i as f32 / 5.0));
+            h.step();
+        }
+        h.drop_at(to);
+        h.run_steps(3);
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+    }
+
+    #[test]
+    fn several_lasers_are_edited_together() {
+        let mut h = harness();
+        click(&mut h, "+ Neues Interface");
+        click(&mut h, "3D");
+        click(&mut h, "Für jedes Interface einen aufstellen");
+        click(&mut h, "Oben");
+        let mut placed = lasers(&h);
+        (placed[0].tilt, placed[1].tilt) = (22.5, 80.0);
+        h.state_mut().put_lasers(placed.clone());
+        h.run_steps(2);
+
+        // A frame around both of them.
+        let lens = h.state().space.camera.lens(h.state().space.shown);
+        let at = |x, z| lens.point(v3(x, 2.0, z)).unwrap();
+        drag(&mut h, at(-4.0, -2.0), at(4.0, 2.0), Modifiers::SHIFT);
+        assert_eq!(h.state().space.selected.len(), 2);
+        assert_eq!(lasers(&h), placed, "selecting changes nothing");
+
+        // Taking hold of one moves both, in one undo step.
+        drag(&mut h, at(-1.5, 0.0), at(0.5, 3.0), Modifiers::NONE);
+        let places = |h: &Harness<'_, App>| -> Vec<_> {
+            let place = |l: &PlacedLaser| (l.position.x, l.position.y, l.position.z);
+            lasers(h).iter().map(place).collect()
+        };
+        assert_eq!(places(&h), [(0.5, 2.0, 3.0), (3.5, 2.0, 3.0)]);
+        click(&mut h, "Rückgängig");
+        assert_eq!(lasers(&h), placed);
+
+        // The same power for all, then one of them is taken out of the selection.
+        h.get_by_label("20").click();
+        h.run_steps(3);
+        assert!(lasers(&h).iter().all(|l| l.power_w == 20.0));
+        h.event(egui::Event::ModifiersChanged(Modifiers::COMMAND));
+        h.drag_at(at(1.5, 0.0));
+        h.step();
+        h.drop_at(at(1.5, 0.0));
+        h.run_steps(3);
+        h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+        let first = BTreeSet::from([placed[0].id]);
+        assert_eq!(h.state().space.selected, first);
+
+        click(&mut h, "Alle auswählen");
+        click(&mut h, "Verdoppeln");
+        let xs: Vec<_> = places(&h).iter().map(|p| p.0).collect();
+        assert_eq!(xs.len(), 4);
+        assert!(xs.contains(&3.0) && xs.contains(&6.0), "{xs:?}");
+        click(&mut h, "2 Laser entfernen");
+        assert_eq!(lasers(&h).len(), 2);
+        click(&mut h, "Rückgängig");
+        assert_eq!(lasers(&h).len(), 4);
+        assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn a_group_keeps_its_differences_at_the_end_of_the_range() {
+        let mut lasers = [20.0, 80.0].map(|tilt| PlacedLaser {
+            tilt,
+            ..PlacedLaser::new("x", None)
+        });
+        let tilts = |lasers: &[PlacedLaser]| [lasers[0].tilt, lasers[1].tilt];
+        shift(&mut lasers, |l| &mut l.tilt, 50.0, -90.0..=90.0);
+        assert_eq!(tilts(&lasers), [30.0, 90.0]);
+        shift(&mut lasers, |l| &mut l.tilt, -200.0, -90.0..=90.0);
+        assert_eq!(tilts(&lasers), [-90.0, -30.0]);
+        // One below the floor does not jump.
+        lasers[0].position.y = -1.0;
+        let all = |l: &[PlacedLaser]| [l[0].position.y, l[1].position.y];
+        shift(&mut lasers, |l| &mut l.position.y, -0.5, 0.0..=200.0);
+        assert_eq!(all(&lasers), [-1.0, 2.0]);
+        shift(&mut lasers, |l| &mut l.position.y, 0.5, 0.0..=200.0);
+        assert_eq!(all(&lasers), [-0.5, 2.5]);
+    }
+
     /// `OPENLASER_SCREENSHOT=out/3d.png cargo test -p app-ui -- --ignored space`
     #[test]
     #[ignore = "needs a graphics driver"]
@@ -1002,6 +1315,7 @@ mod tests {
             live(&mut h.state().session.control()).unwrap();
             h.state_mut().put_laser(laser);
         }
+        click(&mut h, "Alle auswählen");
         click(&mut h, "Scharf schalten");
         for name in ["Schräg", "Publikum", "Oben"] {
             click(&mut h, name);
