@@ -255,6 +255,55 @@ fn waltz() {
     assert!(check(&map, &beats, 3).1);
 }
 
+/// A waltz with four even strokes in every bar, which sound like 4/4 a third faster.
+/// `loud`: in which bars they are louder than the snare drum.
+fn four_over_three(bpm: f64, bars: usize, loud: std::ops::Range<usize>) -> (Machine, Vec<f64>) {
+    let beats = beats(0.4, &[(3 * bars, bpm)]);
+    let mut machine = Machine::new(beats[beats.len() - 1] + 2.0);
+    for (i, bar) in beats.chunks(3).enumerate() {
+        let (snare, strokes) = if loud.contains(&i) {
+            (0.15, 0.3)
+        } else {
+            (0.3, 0.05)
+        };
+        machine.hit(bar[0], 0.15, 0.8, Some(55.0));
+        for beat in &bar[1..] {
+            machine.hit(*beat, 0.12, snare, None);
+        }
+        for stroke in 0..4 {
+            let time_s = bar[0] + f64::from(stroke) * 45.0 / bpm;
+            machine.hit(time_s, 0.05, strokes, None);
+        }
+    }
+    (machine, beats)
+}
+
+#[test]
+fn four_strokes_over_three_beats_are_still_a_waltz() {
+    let (machine, beats) = four_over_three(125.0, 50, 0..50);
+    let map = analyze(&machine);
+    let (error, ones) = check(&map, &beats, 3);
+    assert!(error < 0.01 && ones, "{error} {ones} {map:?}");
+}
+
+#[test]
+fn a_rhythm_that_hides_the_beat_for_a_while_does_not_change_the_tempo() {
+    let (machine, beats) = four_over_three(100.0, 60, 0..25);
+    let map = analyze(&machine);
+    let (error, ones) = check(&map, &beats, 3);
+    assert!(error < 0.01 && ones, "{error} {ones} {map:?}");
+}
+
+#[test]
+fn a_part_that_is_really_a_third_faster_is_followed() {
+    let beats = beats(1.0, &[(64, 120.0), (64, 160.0), (64, 120.0)]);
+    let mut machine = Machine::new(91.0);
+    machine.play(&beats, 4);
+    let map = analyze(&machine);
+    let (error, _) = check(&map, &beats, 4);
+    assert!(error < 0.02, "{error} {map:?}");
+}
+
 #[test]
 fn no_beat_is_said_so() {
     let run = |samples: &[f32]| tempo_map(samples, &AtomicBool::new(false));
