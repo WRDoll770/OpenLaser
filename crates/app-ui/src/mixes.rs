@@ -1178,13 +1178,21 @@ mod tests {
         // with a longer transition.
         let map = again.tempo_map.clone().unwrap();
         let one = 40.0;
-        let edited = again.with_grid(map.with_new_one(map.time_at(one)).unwrap(), true);
+        let mut edited = again.with_grid(map.with_new_one(map.time_at(one)).unwrap(), true);
+        edited.artist = "DJ Test".into();
         let put = Command::PutSong(Box::new(edited.clone()));
         h.state_mut().session.execute(put);
         click(&mut h, "Mix neu rechnen");
+        // Entered while it is being computed, which is not too late either.
+        edited.timecode_start_s = Some(3600.0);
+        let put = Command::PutSong(Box::new(edited.clone()));
+        h.state_mut().session.execute(put);
         wait(&mut h, |app| app.session.mix_progress().is_none());
         let same = song(&h, "Mix 1");
+        assert_ne!(same.audio_file, edited.audio_file);
         assert_eq!(same.tempo_map, edited.tempo_map);
+        assert_eq!(same.artist, "DJ Test");
+        assert_eq!(same.timecode_start_s, Some(3600.0));
         let own_cue = |mix: &Song| mix.cues.iter().find(|c| c.id == own.id).cloned();
         assert_eq!(own_cue(same), Some(own.clone()));
         let before = same.clone();
