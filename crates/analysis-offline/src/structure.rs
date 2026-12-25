@@ -108,9 +108,11 @@ impl Profile {
             .iter()
             .map(|l| {
                 [0, 1].into_iter().all(|band| {
-                    // Some music consists of drums only.
+                    // Some music consists of drums only. The bar is far below usual
+                    // only without bass or chords: a part with shorter notes or a kick
+                    // less still plays in full.
                     let lasts = usual[band + 2] > 0.1 * usual[band];
-                    l[band] >= 0.6 * usual[band] && (!lasts || l[band + 2] >= 0.5 * usual[band + 2])
+                    l[band] >= 0.6 * usual[band] && (!lasts || l[band + 2] >= 0.3 * usual[band + 2])
                 })
             })
             .collect();
@@ -157,6 +159,9 @@ impl Transition {
     /// The second song has got going exactly when the first one is over.
     /// `in_key`: both can be heard together for long.
     ///
+    /// At most a quarter of each song is left out. If the intro or outro is longer,
+    /// a part of it is heard alone.
+    ///
     /// The transition begins and ends on bar lines of both songs. If their bars do
     /// not allow that, it at least does so with the song that begins or ends there.
     pub fn between(
@@ -174,14 +179,16 @@ impl Transition {
         // Neither song may be playing into the next transition as well.
         let most = (first.bars / 3).min(second.bars / 3).min(longest);
         let most = wanted.min(most);
+        // Whole phrases are put back, so that the parts of both songs still meet.
+        let left_out = |thin: u32, overlap: u32, bars: u32| {
+            let wanted = thin.saturating_sub(overlap);
+            let excess = wanted.saturating_sub(bars / 4);
+            wanted.saturating_sub(excess.next_multiple_of(PHRASE))
+        };
         let place = |map: &TempoMap, bar: u32| map.bar_line(bar) - map.meters()[0].beat;
         let of_bars = |overlap: u32| {
-            let to = if first.outro >= overlap {
-                first.bars - first.outro + overlap
-            } else {
-                first.bars
-            };
-            let from = second.intro.saturating_sub(overlap);
+            let to = first.bars - left_out(first.outro, overlap, first.bars);
+            let from = left_out(second.intro, overlap, second.bars);
             let begin = place(second_map, from);
             Self {
                 to: place(first_map, to),
@@ -381,6 +388,53 @@ mod tests {
         assert_eq!(between(long, hard, true), (112, 0, 16));
         assert_eq!(between(hard, long, true), (80, 16, 16));
         assert_eq!(between(song(1, 0, 0), hard, true), (1, 0, 0));
+    }
+
+    #[test]
+    fn at_most_a_quarter_of_a_song_is_left_out() {
+        let song = |bars, intro, outro| Structure { bars, intro, outro };
+        let map = TempoMap::constant(120.0, 0.0).unwrap();
+        // Two of them are songs that lost about half of their length.
+        let songs = [
+            song(120, 58, 0),
+            song(87, 44, 3),
+            song(132, 28, 54),
+            song(64, 64, 0),
+            song(3, 3, 0),
+            song(96, 0, 0),
+        ];
+        for a in &songs {
+            for b in &songs {
+                for in_key in [true, false] {
+                    let t = Transition::between((a, &map), (b, &map), in_key);
+                    let cut = f64::from(a.bars) - t.to / 4.0;
+                    assert!(
+                        (0.0..=f64::from(a.bars) / 4.0).contains(&cut),
+                        "{a:?} {t:?}"
+                    );
+                    assert!((0.0..=f64::from(b.bars) / 4.0).contains(&(t.from / 4.0)));
+                    assert!(on_bars(&t, &map, &map));
+                }
+            }
+        }
+        // Without the limit 50 bars would be left out.
+        let t = Transition::between((&songs[5], &map), (&songs[0], &map), false);
+        assert_eq!((t.from / 4.0, t.overlap / 4.0), (30.0, 8.0));
+    }
+
+    #[test]
+    fn shorter_bass_notes_are_no_outro() {
+        // Every other bar the bass is muted early, up to the very end.
+        let mut samples = song(&[(8, 0.8, 0.0), (56, 0.8, 0.4)], &[A_MINOR]);
+        for (i, sample) in samples.iter_mut().enumerate().skip(16 * RATE as usize) {
+            let t = i as f32 / RATE as f32;
+            let short = t > 64.0 && t % 4.0 < 2.0;
+            let level = if short && t % 0.5 > 0.2 { 0.1 } else { 0.3 };
+            *sample += level * (std::f32::consts::TAU * 60.0 * t).sin();
+        }
+        let map = TempoMap::constant(120.0, 0.0).unwrap();
+        let found = Profile::new(&samples).structure(&map, 64);
+        assert_eq!((found.intro, found.outro), (8, 0));
     }
 
     /// Whether all four ends of a transition are bar lines.
