@@ -29,7 +29,8 @@ pub fn periods(onsets: &Onsets) -> Vec<f64> {
             all.iter().zip(&low).map(|(a, b)| a + b).collect()
         })
         .collect();
-    let path = smoothest(&scores);
+    let mut path = smoothest(&scores);
+    while join_thirds(&mut path, &scores) {}
     (0..strength.len())
         .map(|t| {
             let window = ((t as f64 / hop) as usize).min(windows - 1);
@@ -40,7 +41,7 @@ pub fn periods(onsets: &Onsets) -> Vec<f64> {
 
 /// How well each tempo explains a stretch of sound.
 fn score(strength: &[f32], bpms: &[f64]) -> Vec<f64> {
-    let longest = (frames(60.0 / SLOWEST_BPM) * 4.0) as usize + 2;
+    let longest = (frames(60.0 / SLOWEST_BPM) * 6.0) as usize + 2;
     let energy: f64 = strength.iter().map(|v| f64::from(v * v)).sum();
     let correlation: Vec<f64> = (0..=longest)
         .map(|lag| {
@@ -63,16 +64,21 @@ fn score(strength: &[f32], bpms: &[f64]) -> Vec<f64> {
     bpms.iter()
         .map(|bpm| {
             let period = frames(60.0 / bpm);
-            // A beat repeats after one, two and four beats; halfway between
-            // beats less should happen than on them.
-            let fit = near(period) + 0.5 * near(2.0 * period) + 0.5 * near(4.0 * period)
-                - 0.3 * near(1.5 * period);
+            // A beat repeats after one beat; halfway between beats less should happen
+            // than on them.
+            let fit = near(period) - 0.3 * near(1.5 * period);
+            // It also repeats after two and four beats, or after three and six. Then
+            // two and four have to be worse, or it may be a slower beat of the others.
+            let [two, three, four, six] = [2.0, 3.0, 4.0, 6.0].map(|n| near(n * period));
+            let in_twos = 0.5 * (two + four);
+            let in_threes = 0.85 * three + 0.3 * six - 0.3 * (two + four);
+            let bars = in_twos.max(in_threes);
             // Off by a third, some of the same places are hit. But then two or four
             // real beats, after which music repeats best, last this many thirds.
             let thirds = 0.3 * near(4.0 / 3.0 * period) + 0.5 * near(8.0 / 3.0 * period);
             // People mostly tap along at about 125 bpm.
             let octaves = (bpm / 125.0).log2();
-            (fit - thirds).max(0.0) * (-0.5 * (octaves / 0.7).powi(2)).exp()
+            (fit + bars - thirds).max(0.0) * (-0.5 * (octaves / 0.7).powi(2)).exp()
         })
         .collect()
 }
@@ -80,9 +86,9 @@ fn score(strength: &[f32], bpms: &[f64]) -> Vec<f64> {
 /// Best way through the scores that does not jump about (Viterbi). Real tempo
 /// changes stay possible at a fixed price.
 fn smoothest(scores: &[Vec<f64>]) -> Vec<usize> {
-    const JUMP: f64 = 6.0;
+    const JUMP: f64 = 8.0;
     let count = scores[0].len();
-    let price = |a: usize, b: usize| (0.25 * (a.abs_diff(b) as f64)).min(JUMP);
+    let price = |a: usize, b: usize| (0.5 * (a.abs_diff(b) as f64)).min(JUMP);
     let mut total = scores[0].clone();
     let mut from = Vec::with_capacity(scores.len());
     for row in &scores[1..] {
@@ -109,4 +115,54 @@ fn smoothest(scores: &[Vec<f64>]) -> Vec<usize> {
     }
     path.reverse();
     path
+}
+
+/// Steps between tempos that differ by a third (4:3) or by half (3:2).
+const THIRDS: [i32; 2] = [29, 41];
+
+/// Some rhythms hide the beat for a while, for example four strokes over three
+/// beats. A part that is off by just that from the part next to it takes over the
+/// tempo of the other one if that explains it nearly as well. After real changes the
+/// old tempo explains less than half. Returns whether something was changed.
+fn join_thirds(path: &mut [usize], scores: &[Vec<f64>]) -> bool {
+    // How well a part is explained, a number of steps away from its tempo.
+    let fit = |part: std::ops::Range<usize>, steps: i32| -> f64 {
+        let windows = path[part.clone()].iter().zip(&scores[part]);
+        windows
+            .map(|(at, row)| {
+                let near = (-1..=1).filter_map(|i| at.checked_add_signed((steps + i) as isize));
+                let near = near.filter_map(|at| row.get(at));
+                near.fold(0.0f64, |a, b| a.max(*b))
+            })
+            .sum()
+    };
+    let step = |i: usize| path[i] as i32 - path[i - 1] as i32;
+    let jumps = (1..path.len()).filter(|i| step(*i).abs() > 10);
+    let ends: Vec<usize> = std::iter::once(0)
+        .chain(jumps)
+        .chain([path.len()])
+        .collect();
+    let found = ends.array_windows().find_map(|[from, middle, to]| {
+        let steps = step(*middle);
+        if !THIRDS.iter().any(|third| (steps.abs() - third).abs() <= 3) {
+            return None;
+        }
+        let (before, after) = (*from..*middle, *middle..*to);
+        let (first, first_joined) = (fit(before.clone(), 0), fit(before.clone(), steps));
+        let (second, second_joined) = (fit(after.clone(), 0), fit(after.clone(), -steps));
+        // The tempo that explains both parts better is the right one.
+        if first_joined + second >= first + second_joined {
+            (first_joined >= 0.6 * first).then_some((before, steps))
+        } else {
+            (second_joined >= 0.6 * second).then_some((after, -steps))
+        }
+    });
+    let Some((part, steps)) = found else {
+        return false;
+    };
+    let last = scores[0].len() as i32 - 1;
+    for at in &mut path[part] {
+        *at = (*at as i32 + steps).clamp(0, last) as usize;
+    }
+    true
 }
