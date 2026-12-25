@@ -115,7 +115,7 @@ Hardware gibt es noch keine, mehrere Treiber sollen folgen. Ein neuer Treiber be
 2. `LaserDriver`: feste `id` und `open(options)`
 3. einem Aufruf von `DriverRegistry::register`
 
-Im Projekt steht pro Interface nur `driver.id` mit freien Optionen wie `address`. Kandidaten sind das eigene Interface, Ether Dream und IDN.
+Im Projekt steht pro Interface nur `driver.id` mit freien Optionen wie `address`. Als erster ist der Treiber für das eigene Interface geplant, Treiber für fertige Adapter wie Helios oder Ether Dream nicht.
 
 ## Oberfläche
 
