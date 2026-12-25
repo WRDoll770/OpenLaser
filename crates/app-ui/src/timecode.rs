@@ -351,12 +351,22 @@ fn read_start(text: &str, rate: FrameRate) -> Option<Option<f64>> {
 
 #[cfg(test)]
 mod tests {
+    use std::time::{Duration, Instant};
+
+    use audio_engine::PreloadState;
     use egui_kittest::kittest::Queryable;
     use midi_sync::{TimecodeReader, TimecodeWriter};
 
     use super::*;
     use crate::player::tests::with_song;
     use crate::ui::tests::click;
+
+    fn is_loading(control: &Control) -> bool {
+        let status = control.rig.player.as_ref().map(|p| p.status());
+        status.is_some_and(|s| {
+            s.state == DeckState::Loading || matches!(s.preload, PreloadState::Loading(_))
+        })
+    }
 
     #[test]
     fn songs_run_with_incoming_timecode() {
@@ -391,7 +401,15 @@ mod tests {
                 control.rig.poll();
                 follow_timecode(&mut control, now);
                 assert!(follow || !control.rig.timecode.in_charge());
-                std::thread::sleep(std::time::Duration::from_millis(1));
+                std::thread::sleep(Duration::from_millis(1));
+                // The time here is made up. It stands still while a busy computer
+                // reads the songs.
+                let start = Instant::now();
+                while is_loading(&control) {
+                    assert!(start.elapsed() < Duration::from_secs(60), "nothing came");
+                    std::thread::sleep(Duration::from_millis(1));
+                    control.rig.poll();
+                }
                 let sound = output.render(240, now);
                 let loud = sound.iter().position(|f| f[0] > 0.5);
                 heard.extend(loud.map(|i| position + i as f64 / 48_000.0));
