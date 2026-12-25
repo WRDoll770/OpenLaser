@@ -591,10 +591,15 @@ impl Session {
         let Some(job) = self.mix.take() else { return };
         match result {
             Ok(Some(duration_s)) => {
-                let song = Song {
+                let mut song = Song {
                     duration_s,
                     ..job.song.clone()
                 };
+                // What was entered for the mix is not part of its recipe.
+                if let Some(old) = self.project().songs.get(&song.id) {
+                    song.artist.clone_from(&old.artist);
+                    song.timecode_start_s = old.timecode_start_s;
+                }
                 // Reads the new sound for the timeline.
                 self.loudness.remove(&song.id);
                 // Removed in the meantime, so nobody wants it any more.
