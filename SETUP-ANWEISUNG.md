@@ -87,8 +87,9 @@ Nimm das älteste Issue, für das alles zutrifft:
 
 - Es gibt keinen Branch `issue-<Nummer>` und keinen offenen Pull Request dazu.
 - Der Titel beginnt nicht mit `FRAGE AN MASTER`.
+- Es trägt nicht das Label `wartet-auf-user`. Dort fehlt noch eine Entscheidung.
 - Alles, was unter „Hängt von“ steht, ist geschlossen.
-- Du kannst es auf deinem Computer umsetzen und prüfen. Manches braucht einen Mac oder echte Hardware.
+- Du kannst es auf deinem Computer umsetzen und prüfen. Die Labels `braucht-mac`, `braucht-windows` und `braucht-hardware` sagen, was nötig ist.
 
 Fehler (`bug`) gehen vor neuen Funktionen.
 
@@ -228,6 +229,10 @@ gh api repos/WRDoll770/OpenLaser/pulls -f title="Kurz, was sich ändert" \
 - **Der Master hat Anmerkungen:** Im selben Branch ändern, pushen und kurz antworten.
 - **Konflikt mit `main`:** Wie oben `main` in den Branch mergen. Kein `--force`.
 - **Gemerged:** Weiter bei [Issue wählen](#2-issue-wählen).
+
+### Issues zum Prüfen
+
+Bei Issues mit dem Label `pruefung` probierst du etwas aus. Reserviere sie genauso. Schreib das Ergebnis als Kommentar ins Issue und leg für jeden Fehler ein eigenes Issue an. Änderst du nichts am Repo, brauchst du keinen Pull Request, dann schließt der Master das Issue.
 
 ## Ein gutes Issue
 
