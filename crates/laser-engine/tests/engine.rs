@@ -1,7 +1,7 @@
 //! Runs the engine with real threads and several interfaces.
 
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use core_model::{
     Color, DriverSettings, Effects, Geometry, InterfaceConfig, Point, Shape, Targets, VectorPath,
@@ -27,6 +27,21 @@ fn lit_frames(device: &SimulatedDevice) -> usize {
     device.frames().iter().filter(|f| lit(f)).count()
 }
 
+/// Waits for the threads of the engine, which may take long on a busy computer.
+fn wait_until(mut done: impl FnMut() -> bool) {
+    let start = Instant::now();
+    while !done() {
+        assert!(start.elapsed() < Duration::from_secs(20), "nothing came");
+        sleep(Duration::from_millis(1));
+    }
+}
+
+/// Waits until a device has been sent some more frames.
+fn wait_for_frames(device: &SimulatedDevice) {
+    let before = device.frames().len();
+    wait_until(|| device.frames().len() > before + 5);
+}
+
 #[test]
 fn several_interfaces_run_independently_and_need_arming() {
     let mut engine = LaserEngine::new();
@@ -46,7 +61,7 @@ fn several_interfaces_run_independently_and_need_arming() {
     engine
         .live_on(0, beam_fan(), Effects::default(), &only_outer)
         .unwrap();
-    sleep(Duration::from_millis(100));
+    devices.iter().for_each(wait_for_frames);
     assert!(
         devices.iter().all(|d| lit_frames(d) == 0),
         "dark until armed"
@@ -55,8 +70,9 @@ fn several_interfaces_run_independently_and_need_arming() {
     // The outage of one interface must not affect the others.
     devices[2].set_offline(true);
     engine.arm();
-    sleep(Duration::from_millis(200));
-    assert!(lit_frames(&devices[0]) > 5);
+    wait_until(|| lit_frames(&devices[0]) > 5);
+    wait_for_frames(&devices[1]);
+    wait_until(|| !engine.stats(configs[2].id).unwrap().connected);
     assert_eq!(lit_frames(&devices[1]), 0);
     assert_eq!(lit_frames(&devices[2]), 0);
     assert!(engine.stats(configs[0].id).unwrap().connected);
@@ -71,14 +87,17 @@ fn several_interfaces_run_independently_and_need_arming() {
     engine
         .add_interface(late.clone(), Box::new(device.clone()))
         .unwrap();
-    sleep(Duration::from_millis(100));
-    assert!(engine.preview(late.id).iter().any(|p| p.color.is_lit()));
+    wait_until(|| engine.preview(late.id).iter().any(|p| p.color.is_lit()));
+    assert!(lit_frames(&device) > 0);
     engine.blackout();
-    sleep(Duration::from_millis(50));
     let (lit, all) = (lit_frames(&device), device.frames().len());
-    sleep(Duration::from_millis(100));
-    assert!(device.frames().len() > all);
-    assert_eq!(lit_frames(&device), lit, "blackout is dark");
+    wait_for_frames(&device);
+    // Only the frame that was being made at that moment may still have light.
+    let after = &device.frames()[all..];
+    let is_lit = |p: &laser_engine::LaserPoint| p.color.is_lit();
+    let dark = after.iter().skip(1).all(|f| !f.points.iter().any(is_lit));
+    assert!(dark && lit_frames(&device) <= lit + 1, "blackout is dark");
+    assert!(device.stop_count() >= 1, "what was queued is discarded");
     let mut shown = engine.preview(late.id).iter();
     assert!(shown.any(|p| p.color.is_lit()), "but can be seen here");
 
