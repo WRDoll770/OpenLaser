@@ -50,16 +50,17 @@ impl Mix {
     pub fn of_whole_songs(songs: &[&Song], overlap_bars: u32) -> Result<Self, ModelError> {
         let part = |(i, song): (usize, &&Song)| {
             let map = song.tempo_map.as_ref().ok_or(NO_TEMPO)?;
-            let bar = bar(map);
             let start = map.beat_at(0.0);
+            let end = map.beat_at(song.duration_s);
+            // A bar that lacks no more than this counts as a whole one.
+            let hair = |beat| 0.05 * map.meter_at(beat).beats_per_bar();
             // Only the first song brings its pick-up along.
             let from_beat = if i == 0 {
                 start
             } else {
-                next_bar_line(map, start, bar)
+                map.next_bar_line(start - hair(start))
             };
-            let end = map.beat_at(song.duration_s);
-            let length_beats = last_bar_line(map, end, bar) - from_beat;
+            let length_beats = map.last_bar_line(end + hair(end)) - from_beat;
             Ok(MixPart {
                 song: song.id,
                 from_beat,
@@ -72,7 +73,9 @@ impl Mix {
         let parts: Result<Vec<_>, ModelError> = songs.iter().enumerate().map(part).collect();
         let mut mix = Self { parts: parts? };
         for (i, song) in songs.iter().enumerate().skip(1) {
-            let bar = song.tempo_map.as_ref().map_or(4.0, bar);
+            let meter = |map: &TempoMap| map.meter_at(mix.parts[i].from_beat);
+            let bar = song.tempo_map.as_ref().map(meter);
+            let bar = bar.map_or(4.0, |meter| meter.beats_per_bar());
             // Half of the shorter song at most, so that no three play at once.
             let shorter = mix.parts[i - 1].length_beats.min(mix.parts[i].length_beats);
             let most = (shorter / 2.0 / bar).floor() * bar;
@@ -121,14 +124,8 @@ impl Mix {
         for (i, part) in self.parts.iter().enumerate() {
             let start = if i == 0 {
                 // Bar lines of the first song are bar lines of the mix.
-                let (origin, bar) = maps.first().map_or((0.0, 4.0), |m| (origin(m), bar(m)));
-                let start = (part.from_beat - origin).rem_euclid(bar);
-                // A hair in front of a bar line is not a bar of its own.
-                if start > bar - 0.05 {
-                    start - bar
-                } else {
-                    start
-                }
+                let place = |m: &&TempoMap| place_in_bar(m.meters()[0], part.from_beat);
+                maps.first().map_or(0.0, place)
             } else {
                 end - part.overlap_beats
             };
@@ -249,11 +246,60 @@ impl Mix {
             time_s += length;
             last_rate = (to - from) / length * 60.0;
         }
-        let meter = MeterChange {
-            beat: 0.0,
-            ..maps[0].meters()[0]
-        };
-        TempoMap::new(markers, last_rate, vec![meter])
+        TempoMap::new(markers, last_rate, self.meters(maps, &starts, &ends))
+    }
+
+    /// The time signatures of all songs at their place in the mix. Up to the middle
+    /// of a transition the old song counts, then the new one from its next bar line
+    /// on.
+    fn meters(&self, maps: &[&TempoMap], starts: &[f64], ends: &[f64]) -> Vec<MeterChange> {
+        const SAME: f64 = 1e-6;
+        let from_beat = self.parts[0].from_beat;
+        // The song may begin in a later section, a hair in front of it included.
+        let meter = maps[0].meter_at(from_beat + HAIR);
+        let mut meters = vec![MeterChange {
+            beat: (starts[0] - place_in_bar(meter, from_beat)).round(),
+            ..meter
+        }];
+        let middle = |part: usize| starts[part] + self.parts[part].overlap_beats / 2.0;
+        for (i, map) in maps.iter().enumerate() {
+            // A mix counts in whole beats, also where a song lies beside them.
+            let origin = map.meters()[0].beat;
+            let shift = (origin + starts[i] - self.parts[i].from_beat).round() - origin;
+            let mut from = meters[0].beat + SAME;
+            let to = if i + 1 < maps.len() {
+                middle(i + 1)
+            } else {
+                ends[i]
+            } - SAME;
+            if i > 0 {
+                let line = map.next_bar_line(middle(i) - shift);
+                let last = meters[meters.len() - 1];
+                let new = MeterChange {
+                    beat: line + shift,
+                    ..map.meter_at(line)
+                };
+                let same_bars =
+                    (new.numerator, new.denominator) == (last.numerator, last.denominator);
+                // Songs that never change the bars are counted through, even if one
+                // was not placed on a bar line.
+                let counted_through = meters.len() == 1 && map.meters().len() == 1;
+                let fits = counted_through || place_in_bar(last, new.beat).abs() < SAME;
+                if new.beat < to && !(same_bars && fits) {
+                    push_meter(&mut meters, new);
+                    from = new.beat + SAME;
+                } else {
+                    from = new.beat - SAME;
+                }
+            }
+            for change in &map.meters()[1..] {
+                let beat = change.beat + shift;
+                if beat > from && beat < to {
+                    push_meter(&mut meters, MeterChange { beat, ..*change });
+                }
+            }
+        }
+        meters
     }
 
     /// The cues of all songs at their place in the mix. What lies outside the
@@ -329,23 +375,26 @@ impl Project {
 
 const NO_TEMPO: ModelError = ModelError::NotFound("tempo map");
 
-/// Beats per bar. Songs that change it count as if they did not.
-fn bar(map: &TempoMap) -> f64 {
-    map.meters()[0].beats_per_bar()
+/// In beats. Less than this in front of a bar line is not a bar of its own.
+const HAIR: f64 = 0.05;
+
+/// Beats since the last bar line, or a hair less than zero in front of one.
+fn place_in_bar(meter: MeterChange, beat: f64) -> f64 {
+    let bar = meter.beats_per_bar();
+    let place = (beat - meter.beat).rem_euclid(bar);
+    if place > bar - HAIR {
+        place - bar
+    } else {
+        place
+    }
 }
 
-fn origin(map: &TempoMap) -> f64 {
-    map.meters()[0].beat
-}
-
-fn next_bar_line(map: &TempoMap, beat: f64, bar: f64) -> f64 {
-    let bars = (beat - origin(map)) / bar;
-    origin(map) + (bars - 0.05).ceil() * bar
-}
-
-fn last_bar_line(map: &TempoMap, beat: f64, bar: f64) -> f64 {
-    let bars = (beat - origin(map)) / bar;
-    origin(map) + (bars + 0.05).floor() * bar
+/// The later one counts if two are too close to each other for a [`TempoMap`].
+fn push_meter(meters: &mut Vec<MeterChange>, meter: MeterChange) {
+    while meters.last().is_some_and(|m| meter.beat - m.beat <= 0.5) {
+        meters.pop();
+    }
+    meters.push(meter);
 }
 
 /// Volume `position` beats after a fade-in of `length` beats began. The bass
@@ -539,6 +588,116 @@ mod tests {
         assert!(after.cues.contains(&before.cues[0]));
         let changed = after.cues.iter().find(|c| c.length_beats == 2.0).unwrap();
         assert_eq!(changed.start_beat, before.cues[1].start_beat);
+    }
+
+    /// Beats of the mix on which the count begins anew, with the length of the bars.
+    fn counts(mix: &Mix, songs: &[&Song]) -> Vec<(f64, f64)> {
+        let map = mix.tempo_map(&maps(songs)).unwrap();
+        let meters = map.meters().iter();
+        meters.map(|m| (m.beat, m.beats_per_bar())).collect()
+    }
+
+    fn part(song: &Song, from_beat: f64, length_beats: f64, overlap_beats: f64) -> MixPart {
+        MixPart {
+            song: song.id,
+            from_beat,
+            length_beats,
+            overlap_beats,
+            volume: 1.0,
+            by_stems: false,
+        }
+    }
+
+    /// Like [`song`], with new ones at these beats.
+    fn with_ones(bpm: f64, beats: &[f64]) -> Song {
+        let mut song = song(bpm);
+        for beat in beats {
+            let map = song.tempo_map.take().unwrap();
+            let time_s = map.time_at(*beat);
+            song.tempo_map = Some(map.with_new_one(time_s).unwrap());
+        }
+        song
+    }
+
+    #[test]
+    fn new_ones_of_the_songs_count_in_the_mix() {
+        let (a, b) = (with_ones(120.0, &[21.0]), with_ones(132.0, &[42.0]));
+        let songs = [&a, &b];
+        // The first song ends on one of its later bar lines, at 197.
+        let mix = Mix::of_whole_songs(&songs, 4).unwrap();
+        assert_eq!(mix.parts[0].from_beat + mix.parts[0].length_beats, 197.0);
+        // Its pick-up fills the end of bar 1, so everything is one bar later.
+        let start = mix.starts(&maps(&songs))[1];
+        assert_eq!(start, 197.0 + 4.0 - 16.0);
+        let expected = [(0.0, 4.0), (25.0, 4.0), (start + 42.0, 4.0)];
+        assert_eq!(counts(&mix, &songs), expected);
+        let map = mix.tempo_map(&maps(&songs)).unwrap();
+        let one = map.time_at(25.0);
+        let in_song = a.tempo_map.as_ref().unwrap().time_at(21.0);
+        assert!((one - in_song).abs() < 1e-6);
+        assert_eq!(map.bar_at(start).unwrap().beat_in_bar, 0.0);
+    }
+
+    #[test]
+    fn songs_with_other_bars_begin_to_count_in_the_middle_of_the_transition() {
+        let (a, mut b) = (song(120.0), song(120.0));
+        let map = b.tempo_map.as_ref().unwrap();
+        b.tempo_map = Some(map.with_bars_of(3).unwrap());
+        let c = song(120.0);
+        let songs = [&a, &b, &c];
+        let parts = vec![
+            part(&a, 0.0, 64.0, 0.0),
+            part(&b, 0.0, 60.0, 12.0),
+            part(&c, 8.0, 64.0, 12.0),
+        ];
+        // The second song starts at 52, the third one at 100. The middle at 106 lies
+        // within a bar of the third song, which begins its next one at 108.
+        let counted = [(0.0, 4.0), (58.0, 3.0), (108.0, 4.0)];
+        assert_eq!(counts(&Mix { parts }, &songs), counted);
+    }
+
+    #[test]
+    fn only_the_used_part_of_a_song_counts() {
+        let a = with_ones(120.0, &[21.0, 50.0, 95.0]);
+        let b = with_ones(120.0, &[6.0, 41.0, 83.0]);
+        let songs = [&a, &b];
+        // From 30 on the bars of the first song begin at 29, 33, ...
+        let parts = vec![part(&a, 30.0, 70.0, 0.0), part(&b, 2.0, 80.0, 16.0)];
+        let mix = Mix { parts };
+        let starts = mix.starts(&maps(&songs));
+        assert_eq!(starts, [2.0, 56.0]);
+        // The middle of the transition is beat 92 of the first song and 10 of the
+        // second one, where a bar begins. So 95 and 6 do not count, nor does 83,
+        // which comes after the end.
+        let expected = [(1.0, 4.0), (22.0, 4.0), (64.0, 4.0), (95.0, 4.0)];
+        assert_eq!(counts(&mix, &songs), expected);
+        // Cues stay where they were in earlier versions.
+        assert_eq!(starts[0], 30.0 % 4.0);
+    }
+
+    #[test]
+    fn songs_beside_the_beat_still_have_bar_lines_on_whole_beats() {
+        let (a, b) = (song(120.0), with_ones(120.0, &[42.0]));
+        let songs = [&a, &b];
+        let parts = vec![part(&a, 0.0, 64.0, 0.0), part(&b, 0.0, 64.0, 15.75)];
+        // The second song starts at 48.25.
+        let expected = [(0.0, 4.0), (90.0, 4.0)];
+        assert_eq!(counts(&Mix { parts }, &songs), expected);
+    }
+
+    #[test]
+    fn songs_that_never_change_the_bars_are_counted_through() {
+        let (a, b) = (song(120.0), song(132.0));
+        let songs = [&a, &b];
+        for overlap in [0.0, 15.0, 15.75, 16.0] {
+            let parts = vec![part(&a, 0.0, 64.0, 0.0), part(&b, 0.0, 64.0, overlap)];
+            assert_eq!(counts(&Mix { parts }, &songs), [(0.0, 4.0)]);
+        }
+        // With a new one before it, a song brings its own bar lines along.
+        let a = with_ones(120.0, &[21.0]);
+        let parts = vec![part(&a, 0.0, 64.0, 0.0), part(&b, 0.0, 64.0, 16.0)];
+        let expected = [(0.0, 4.0), (21.0, 4.0), (56.0, 4.0)];
+        assert_eq!(counts(&Mix { parts }, &[&a, &b]), expected);
     }
 
     #[test]

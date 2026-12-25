@@ -158,14 +158,21 @@ impl MixWindow {
             && let Some((row, part)) = hit(at)
         {
             self.selected = Some(row);
+            let earlier = Mix {
+                parts: plan.mix.parts[..row].to_vec(),
+            };
+            let maps: Vec<_> = lanes[..row].iter().map(|l| l.map).collect();
+            // There is nothing before the first song, which does not move anyway.
+            let map_before = earlier.tempo_map(&maps);
+            let from_beat = plan.mix.parts[row].from_beat;
             self.held = Some(Held {
                 row,
                 part,
                 from_x: at.x,
                 from_beat: plan.map.beat_at(view.time(at.x)),
                 map: plan.map.clone(),
-                origin: plan.starts[row] - plan.mix.parts[row].from_beat
-                    + lanes[row].map.meters()[0].beat,
+                map_before: map_before.unwrap_or_else(|_| plan.map.clone()),
+                origin: plan.starts[row] + lanes[row].map.next_bar_line(from_beat) - from_beat,
                 before: self.rows.clone(),
             });
             // Otherwise everything would shrink and grow under the mouse.
