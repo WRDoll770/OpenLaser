@@ -254,6 +254,7 @@ dependencies = [
  "storage",
  "tempfile",
  "unicode-normalization",
+ "zbus",
 ]
 
 [[package]]
