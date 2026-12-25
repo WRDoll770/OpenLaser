@@ -160,6 +160,10 @@ mod tests {
         assert_eq!(session.project(), &before);
         session.error = None;
 
+        for cursor in ["Springt weiter", "In der Mitte"] {
+            click(&mut h, cursor);
+        }
+
         click(&mut h, "Scharf schalten");
         assert!(h.state().session.control().rig.engine.is_armed());
         click(&mut h, "Play");

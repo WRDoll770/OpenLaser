@@ -24,11 +24,26 @@ pub(crate) const PLAYHEAD: Color32 = Color32::from_rgb(255, 90, 60);
 const GRIP: f32 = 6.0;
 const NUDGE_S: f64 = 0.005;
 
+/// How the show mode keeps the playhead visible.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+enum Cursor {
+    /// It stands in the middle and the song passes below it.
+    #[default]
+    Middle,
+    /// It moves to the right edge, then the next part of the song appears.
+    Pages,
+}
+
 pub struct Timeline {
     /// Seconds across the whole width.
     span_s: f64,
     /// Time in the middle; `None` follows the playback.
     centre_s: Option<f64>,
+    /// In show mode the playhead is always visible, wherever the view was before.
+    locked: bool,
+    cursor: Cursor,
+    /// Time at the left edge with [`Cursor::Pages`].
+    page_s: f64,
     editing: bool,
     song: Option<SongId>,
     /// Beat held with the mouse, and how far beside its line it was taken.
@@ -46,6 +61,9 @@ impl Default for Timeline {
         Self {
             span_s: 12.0,
             centre_s: None,
+            locked: false,
+            cursor: Cursor::default(),
+            page_s: f64::NEG_INFINITY,
             editing: false,
             song: None,
             held: None,
@@ -60,9 +78,29 @@ impl Timeline {
     /// Time at the left edge. While following, most of what is visible is still
     /// to come.
     fn left_s(&self, position_s: f64) -> f64 {
+        if self.locked {
+            return match self.cursor {
+                Cursor::Middle => position_s - self.span_s / 2.0,
+                Cursor::Pages => self.page_s,
+            };
+        }
         match self.centre_s {
             Some(centre_s) => centre_s - self.span_s / 2.0,
             None => position_s - self.span_s / 5.0,
+        }
+    }
+
+    /// Call it before every picture.
+    fn follow(&mut self, position_s: f64, locked: bool) {
+        if locked {
+            self.centre_s = None;
+        } else {
+            self.page_s = f64::NEG_INFINITY;
+        }
+        self.locked = locked;
+        // Also after a jump. A little stays free, so that the line can be seen.
+        if !(self.page_s..self.page_s + self.span_s).contains(&position_s) {
+            self.page_s = position_s - self.span_s * 0.02;
         }
     }
 
@@ -88,6 +126,7 @@ impl App {
             self.commit_grid();
             self.timeline = Timeline {
                 span_s: self.timeline.span_s,
+                cursor: self.timeline.cursor,
                 editing: self.timeline.editing,
                 song: status.song,
                 ..Timeline::default()
@@ -110,6 +149,7 @@ impl App {
         // Every interface has its own cues, and with them the timeline grows.
         let interfaces = self.interfaces();
         let locked = self.session.show_mode();
+        self.timeline.follow(status.position_s, locked);
         let more = 32.0 * interfaces.len().saturating_sub(1).min(4) as f32;
         Panel::bottom((id, interfaces.len()))
             .resizable(true)
@@ -195,6 +235,26 @@ impl App {
             });
     }
 
+    fn cursor_choice(&mut self, ui: &mut Ui) {
+        ui.label("Cursor:");
+        for (cursor, name, hint) in [
+            (
+                Cursor::Middle,
+                "In der Mitte",
+                "Der Cursor steht in der Mitte, der Song läuft darunter durch",
+            ),
+            (
+                Cursor::Pages,
+                "Springt weiter",
+                "Der Cursor läuft bis zum rechten Rand, dann geht es links weiter",
+            ),
+        ] {
+            ui.selectable_value(&mut self.timeline.cursor, cursor, name)
+                .on_hover_text(hint);
+        }
+        ui.separator();
+    }
+
     fn grid_row(&mut self, ui: &mut Ui, song: &Song, map: Option<&TempoMap>, position_s: f64) {
         ui.horizontal(|ui| {
             if self.session.is_analyzing(song.id) {
@@ -206,6 +266,9 @@ impl App {
                 ui.colored_label(ui.visuals().warn_fg_color, reason);
             }
             let locked = self.session.show_mode();
+            if locked {
+                self.cursor_choice(ui);
+            }
             let Some(map) = map else {
                 if locked {
                     return;
@@ -456,7 +519,10 @@ impl App {
                 let part = f64::from((pointer.x - rect.left()) / rect.width());
                 let under = from_s + part * timeline.span_s;
                 let longest = (duration_s * 1.1).max(4.0);
-                timeline.span_s = (timeline.span_s / zoom).clamp(0.5, longest);
+                let before_s = timeline.span_s;
+                timeline.span_s = (before_s / zoom).clamp(0.5, longest);
+                let into_s = position_s - timeline.page_s;
+                timeline.page_s = position_s - into_s * timeline.span_s / before_s;
                 if timeline.centre_s.is_some() {
                     from_s = under - part * timeline.span_s;
                     moved = true;
@@ -471,6 +537,9 @@ impl App {
             let delta = f64::from(response.drag_delta().x / rect.width());
             from_s -= delta * timeline.span_s;
             moved |= delta != 0.0;
+        }
+        if timeline.locked {
+            return;
         }
         if moved {
             let centre = from_s + timeline.span_s / 2.0;
@@ -698,6 +767,39 @@ pub(crate) mod tests {
 
     pub(crate) fn song(app: &App) -> &Song {
         app.session.project().songs.values().next().unwrap()
+    }
+
+    #[test]
+    fn show_mode_keeps_the_playhead_visible() {
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), Vec2::new(100.0, 10.0));
+        let mut timeline = Timeline {
+            span_s: 10.0,
+            centre_s: Some(90.0),
+            ..Timeline::default()
+        };
+        let x = |timeline: &mut Timeline, position_s| {
+            timeline.follow(position_s, true);
+            timeline.view(rect, position_s).x(position_s).round()
+        };
+        for position_s in [0.0, 33.0, 5.0] {
+            assert_eq!(x(&mut timeline, position_s), 50.0);
+        }
+        timeline.cursor = Cursor::Pages;
+        // To the right edge, on from the left, and back with a jump.
+        let places = [
+            (5.0, 52.0),
+            (9.7, 99.0),
+            (9.9, 2.0),
+            (12.9, 32.0),
+            (0.0, 2.0),
+        ];
+        timeline.page_s = f64::NEG_INFINITY;
+        assert_eq!(x(&mut timeline, 0.0), 2.0);
+        for (position_s, expected) in places {
+            assert_eq!(x(&mut timeline, position_s), expected, "{position_s}");
+        }
+        timeline.follow(5.0, false);
+        assert_eq!(timeline.left_s(5.0), 3.0);
     }
 
     fn map(h: &Harness<'_, App>) -> TempoMap {
