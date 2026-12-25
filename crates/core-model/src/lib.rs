@@ -11,6 +11,7 @@ mod geometry;
 mod ids;
 mod interface;
 mod mix;
+mod mix_edits;
 mod placed;
 mod project;
 mod sections;

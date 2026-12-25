@@ -748,7 +748,7 @@ impl App {
         });
         ui.weak(
             "Jeder Song behält sein Tempo, im Übergang gleitet es zum nächsten. Laser-Cues werden \
-             übernommen, eigene Cues im Mix bleiben.",
+             übernommen, eigene Cues und neue Einsen im Mix bleiben.",
         );
     }
 
@@ -1173,6 +1173,31 @@ mod tests {
         assert_eq!(again.cues.len(), 2);
         assert!(again.cues.contains(&own));
         assert_ne!(again.audio_file, mix.audio_file);
+
+        // A new one in the finished mix stays, first with the same recipe and then
+        // with a longer transition.
+        let map = again.tempo_map.clone().unwrap();
+        let one = 40.0;
+        let edited = again.with_grid(map.with_new_one(map.time_at(one)).unwrap(), true);
+        let put = Command::PutSong(Box::new(edited.clone()));
+        h.state_mut().session.execute(put);
+        click(&mut h, "Mix neu rechnen");
+        wait(&mut h, |app| app.session.mix_progress().is_none());
+        let same = song(&h, "Mix 1");
+        assert_eq!(same.tempo_map, edited.tempo_map);
+        let own_cue = |mix: &Song| mix.cues.iter().find(|c| c.id == own.id).cloned();
+        assert_eq!(own_cue(same), Some(own.clone()));
+        let before = same.clone();
+        h.state_mut().mixes.rows[1].overlap = 12.0;
+        h.run_steps(2);
+        click(&mut h, "Mix neu rechnen");
+        wait(&mut h, |app| app.session.mix_progress().is_none());
+        let longer = song(&h, "Mix 1");
+        let meters = longer.tempo_map.as_ref().unwrap().meters();
+        assert_eq!(meters[1].beat, one - 4.0);
+        h.state_mut().session.undo();
+        assert_eq!(*song(&h, "Mix 1"), before);
+        let again = song(&h, "Mix 1");
 
         // The old file goes with the next start, the new one stays.
         let (old, new) = (mix.audio_file, again.audio_file.clone());

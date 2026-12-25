@@ -526,16 +526,19 @@ impl Session {
         };
         let inputs = parts.iter().enumerate().map(input).collect::<Option<_>>()?;
         let old = edits.and_then(|id| songs.get(&id));
-        // Cues made in the mix itself stay where they are.
-        let own = old.iter().flat_map(|s| &s.cues);
-        let own = own.filter(|cue| cue.origin.is_none()).cloned();
         let song = Song {
             id: old.map_or_else(SongId::new, |s| s.id),
             analysis: AnalysisState::Ready,
-            cues: mix.cues(&parts).into_iter().chain(own).collect(),
+            cues: mix.cues(&parts),
             tempo_map: Some(map.clone()),
             mix: Some(mix.clone()),
+            mix_grid: Some(map.clone()),
             ..Song::new(title, "", 1.0)
+        };
+        // What was made in the mix itself stays. The sound follows the songs alone.
+        let song = match old {
+            Some(old) => song.with_edits_of(old, self.computed_grid(old)),
+            None => song,
         };
         let sound = MixSound {
             mix,
@@ -543,6 +546,14 @@ impl Session {
             tempo_map: map,
         };
         Some((song, Arc::new(sound)))
+    }
+
+    /// What the recipe of a mix gives with its songs as they are now.
+    fn computed_grid(&self, song: &Song) -> Option<TempoMap> {
+        let mix = song.mix.as_ref()?;
+        let songs = mix.parts.iter().map(|p| self.project().songs.get(&p.song));
+        let maps = songs.map(|song| song?.tempo_map.as_ref());
+        mix.tempo_map(&maps.collect::<Option<Vec<_>>>()?).ok()
     }
 
     /// Loads a mix that has not been rendered yet, with its cues for the lasers.
