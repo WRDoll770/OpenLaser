@@ -167,6 +167,17 @@ fn a_long_syncopated_part_is_put_back_in_place() {
     }
 }
 
+/// Moving the last beat back in place can move it past the end.
+#[test]
+fn a_song_may_stop_in_the_middle_of_a_syncopated_part() {
+    let (mut machine, beats) = syncopated(std::slice::from_ref(&(190..240)));
+    let length = (95.4 * f64::from(RATE)) as usize;
+    machine.samples.truncate(length);
+    let map = analyze(&machine);
+    let (error, _) = check(&map, &beats[..238], 4);
+    assert!(error < 0.03, "{error} {map:?}");
+}
+
 #[test]
 fn tempo_changes_are_followed() {
     let beats = beats(1.0, &[(64, 120.0), (64, 128.0), (64, 100.0)]);

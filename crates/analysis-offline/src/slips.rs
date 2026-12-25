@@ -109,5 +109,7 @@ pub fn mend(
     }
     before.extend((1..count as usize).map(|i| from + (way * i as f64 / count).round() as usize));
     before.append(&mut after);
+    // The last beat may have been moved past the end.
+    before.retain(|place| *place < strength.len());
     Some(beats::trim(strength, &before))
 }
