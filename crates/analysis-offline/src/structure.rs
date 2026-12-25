@@ -41,14 +41,15 @@ pub struct Structure {
     pub outro: u32,
 }
 
-/// Where one song goes over into the next, in bars.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where one song goes over into the next, in beats. Places count from the first
+/// bar line of each song.
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Transition {
-    /// How many bars of the first song are played.
-    pub to: u32,
-    /// How many bars of the second song are left out.
-    pub from: u32,
-    pub overlap: u32,
+    /// Up to where the first song is played. Always a bar line.
+    pub to: f64,
+    /// What is left out of the second song. Always a bar line.
+    pub from: f64,
+    pub overlap: f64,
 }
 
 impl Profile {
@@ -90,10 +91,10 @@ impl Profile {
         [bass.0, rest.0, bass.1, rest.1]
     }
 
-    /// `bars`: number of whole bars from the first bar line on.
+    /// `bars`: number of whole bars from the first bar line on. A bar that a new
+    /// "one" cuts short counts as well.
     pub fn structure(&self, map: &TempoMap, bars: u32) -> Structure {
-        let meter = map.meters()[0];
-        let line = |bar: u32| map.time_at(meter.beat + f64::from(bar) * meter.beats_per_bar());
+        let line = |bar: u32| map.time_at(map.bar_line(bar));
         let loudness: Vec<_> = (0..bars)
             .map(|bar| self.loudness(line(bar), line(bar + 1)))
             .collect();
@@ -118,12 +119,30 @@ impl Profile {
         let ends = full.len().saturating_sub(3);
         let first = (0..ends).find(lasting);
         let last = (0..ends).rfind(lasting).map(|i| i + 4);
+        // A section may begin with a new phrase or go on within the old one.
+        let begins = map.meters().iter().filter_map(|m| map.bar_at(m.beat));
+        let begins: Vec<_> = begins.map(|at| at.bar).collect();
         let on_phrase = |bar: usize| {
-            let near = (bar as u32 + PHRASE / 2) / PHRASE * PHRASE;
-            if near.abs_diff(bar as u32) <= 1 {
+            let bar = bar as u32;
+            let next = begins.partition_point(|begin| *begin <= bar);
+            let mut begun = begins[..next].iter();
+            if begun
+                .clone()
+                .any(|begin| (bar - begin).is_multiple_of(PHRASE))
+            {
+                return bar;
+            }
+            let begin = begun.next_back().copied().unwrap_or(0);
+            let near = begin + (bar - begin + PHRASE / 2) / PHRASE * PHRASE;
+            let near = match begins.get(next) {
+                Some(end) if end.abs_diff(bar) < near.abs_diff(bar) => *end,
+                Some(end) => near.min(*end),
+                None => near,
+            };
+            if near.abs_diff(bar) <= 1 {
                 near.min(bars)
             } else {
-                bar as u32
+                bar
             }
         };
         Structure {
@@ -137,7 +156,14 @@ impl Profile {
 impl Transition {
     /// The second song has got going exactly when the first one is over.
     /// `in_key`: both can be heard together for long.
-    pub fn between(first: &Structure, second: &Structure, in_key: bool) -> Self {
+    ///
+    /// The transition begins and ends on bar lines of both songs. If their bars do
+    /// not allow that, it at least does so with the song that begins or ends there.
+    pub fn between(
+        (first, first_map): (&Structure, &TempoMap),
+        (second, second_map): (&Structure, &TempoMap),
+        in_key: bool,
+    ) -> Self {
         let longest = if in_key { 32 } else { 8 };
         let wanted = match (first.outro, second.intro) {
             (0..PHRASE, 0..PHRASE) => PHRASE,
@@ -147,20 +173,37 @@ impl Transition {
         };
         // Neither song may be playing into the next transition as well.
         let most = (first.bars / 3).min(second.bars / 3).min(longest);
-        let overlap = [32, 16, 8, 4, 2, 1]
-            .into_iter()
-            .find(|bars| *bars <= wanted.min(most))
-            .unwrap_or(0);
-        let to = if first.outro >= overlap {
-            first.bars - first.outro + overlap
-        } else {
-            first.bars
+        let most = wanted.min(most);
+        let place = |map: &TempoMap, bar: u32| map.bar_line(bar) - map.meters()[0].beat;
+        let of_bars = |overlap: u32| {
+            let to = if first.outro >= overlap {
+                first.bars - first.outro + overlap
+            } else {
+                first.bars
+            };
+            let from = second.intro.saturating_sub(overlap);
+            let begin = place(second_map, from);
+            Self {
+                to: place(first_map, to),
+                from: begin,
+                overlap: place(second_map, from + overlap) - begin,
+            }
         };
-        Self {
-            to,
-            from: second.intro.saturating_sub(overlap),
-            overlap,
-        }
+        // Where the second song comes in, a bar of the first one begins as well.
+        let fits = |overlap: &u32| {
+            let transition = of_bars(*overlap);
+            let beat = first_map.meters()[0].beat + transition.to - transition.overlap;
+            (first_map.next_bar_line(beat) - beat).abs() < 1e-6
+        };
+        let usual = |most: u32| most.checked_ilog2().map_or(0, |i| 1 << i);
+        let changes = first_map.meters().len() + second_map.meters().len() > 2;
+        let longest = (1..=most).rev().find(|bars| changes && fits(bars));
+        let overlap = match longest {
+            Some(bars) if fits(&usual(bars)) => usual(bars),
+            Some(bars) => bars,
+            None => usual(most),
+        };
+        of_bars(overlap)
     }
 }
 
@@ -323,8 +366,10 @@ mod tests {
     fn second_song_gets_going_when_the_first_is_over() {
         let song = |bars, intro, outro| Structure { bars, intro, outro };
         let between = |a, b, in_key| {
-            let t = Transition::between(&a, &b, in_key);
-            (t.to, t.from, t.overlap)
+            let map = TempoMap::constant(120.0, 0.0).unwrap();
+            let t = Transition::between((&a, &map), (&b, &map), in_key);
+            let bars = |beats: f64| (beats / 4.0) as u32;
+            (bars(t.to), bars(t.from), bars(t.overlap))
         };
         let (long, short) = (song(128, 32, 32), song(96, 16, 8));
         assert_eq!(between(long, long, true), (128, 0, 32));
@@ -336,6 +381,98 @@ mod tests {
         assert_eq!(between(long, hard, true), (112, 0, 16));
         assert_eq!(between(hard, long, true), (80, 16, 16));
         assert_eq!(between(song(1, 0, 0), hard, true), (1, 0, 0));
+    }
+
+    /// Whether all four ends of a transition are bar lines.
+    fn on_bars(t: &Transition, first: &TempoMap, second: &TempoMap) -> bool {
+        let is_line = |map: &TempoMap, place: f64| {
+            let beat = map.meters()[0].beat + place;
+            (map.next_bar_line(beat) - beat).abs() < 1e-6
+        };
+        is_line(first, t.to)
+            && is_line(first, t.to - t.overlap)
+            && is_line(second, t.from)
+            && is_line(second, t.from + t.overlap)
+    }
+
+    #[test]
+    fn intro_and_outro_are_counted_in_the_bars_of_each_section() {
+        // Two beats are missing at 16 s, in bar 9. The song gets going at 31 s, where
+        // bar 17 begins, and runs out at 95 s.
+        let mut samples = song(&[(16, 0.8, 0.05), (32, 0.8, 0.4), (8, 0.8, 0.02)], &[C]);
+        samples.drain(16 * RATE as usize..17 * RATE as usize);
+        let map = TempoMap::constant(120.0, 0.0).unwrap();
+        let map = map.with_new_one(17.0).unwrap();
+        let bars = map.bar_at(map.beat_at(111.0)).unwrap().bar;
+        let found = Profile::new(&samples).structure(&map, bars);
+        assert_eq!((found.bars, found.intro, found.outro), (56, 16, 8));
+        assert_eq!(map.time_at(map.bar_line(found.intro)), 31.0);
+        assert_eq!(map.time_at(map.bar_line(bars - found.outro)), 95.0);
+    }
+
+    #[test]
+    fn transitions_begin_and_end_on_bar_lines_of_every_section() {
+        let song = |bars, intro, outro| Structure { bars, intro, outro };
+        let same = TempoMap::constant(120.0, 0.0).unwrap();
+        // A new one two beats into bar 7, and one in bar 57.
+        let early = same.with_new_one(13.0).unwrap();
+        let late = same.with_new_one(113.0).unwrap();
+        let (long, thin) = (song(65, 0, 16), song(65, 16, 0));
+        let between = |a: &TempoMap, b: &TempoMap| {
+            let t = Transition::between((&long, a), (&thin, b), true);
+            assert!(on_bars(&t, a, b), "{t:?}");
+            (t.to, t.from, t.overlap)
+        };
+        assert_eq!(between(&same, &same), (260.0, 0.0, 64.0));
+        // The second song comes in at the outro. Seven bars later lies the cut, behind
+        // which the bars of both would no longer meet.
+        let (to, _, overlap) = between(&late, &same);
+        assert_eq!((to - overlap, overlap), (196.0, 16.0));
+        // What is cut lies in the intro of the second song.
+        assert_eq!(between(&same, &early).2, 32.0);
+
+        // Bars of three beats at the end of the first song or of the second one.
+        let waltz = same.with_new_one(64.0).unwrap();
+        let waltz = waltz.with_section(1, |s| s.with_bars_of(3)).unwrap();
+        let (_, _, overlap) = between(&waltz, &same);
+        assert_eq!(overlap % 12.0, 0.0);
+        assert!(overlap > 24.0);
+        between(&same, &waltz);
+        between(&waltz, &waltz);
+    }
+
+    #[test]
+    fn songs_that_never_change_their_bars_get_the_usual_transitions() {
+        let map = |beats| {
+            let map = TempoMap::constant(120.0, 0.0).unwrap();
+            map.with_bars_of(beats).unwrap()
+        };
+        for (first, second) in [(4, 4), (4, 3), (3, 4), (3, 3), (5, 4)] {
+            for (outro, intro) in [(0, 0), (9, 0), (0, 5), (32, 16), (2, 8)] {
+                let a = Structure {
+                    bars: 96,
+                    intro: 0,
+                    outro,
+                };
+                let b = Structure {
+                    bars: 96,
+                    intro,
+                    outro: 0,
+                };
+                let (first_map, second_map) = (map(first), map(second));
+                let t = Transition::between((&a, &first_map), (&b, &second_map), true);
+                let bars = t.overlap / f64::from(second);
+                assert!([4.0, 8.0, 16.0].contains(&bars), "{bars}");
+                let to = if f64::from(outro) >= bars {
+                    f64::from(96 - outro) + bars
+                } else {
+                    96.0
+                };
+                assert_eq!(t.to, to * f64::from(first));
+                let from = (f64::from(intro) - bars).max(0.0);
+                assert_eq!(t.from, from * f64::from(second));
+            }
+        }
     }
 
     #[test]
