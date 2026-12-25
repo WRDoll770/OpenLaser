@@ -67,9 +67,12 @@ fn score(strength: &[f32], bpms: &[f64]) -> Vec<f64> {
             // beats less should happen than on them.
             let fit = near(period) + 0.5 * near(2.0 * period) + 0.5 * near(4.0 * period)
                 - 0.3 * near(1.5 * period);
+            // Off by a third, some of the same places are hit. But then two or four
+            // real beats, after which music repeats best, last this many thirds.
+            let thirds = 0.3 * near(4.0 / 3.0 * period) + 0.5 * near(8.0 / 3.0 * period);
             // People mostly tap along at about 125 bpm.
             let octaves = (bpm / 125.0).log2();
-            fit.max(0.0) * (-0.5 * (octaves / 0.7).powi(2)).exp()
+            (fit - thirds).max(0.0) * (-0.5 * (octaves / 0.7).powi(2)).exp()
         })
         .collect()
 }

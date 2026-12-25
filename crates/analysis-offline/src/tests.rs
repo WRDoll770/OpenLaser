@@ -109,6 +109,30 @@ fn steady_tempo_gives_one_exact_marker() {
     }
 }
 
+/// The bass drum plays between the beats as well, so that much repeats after one
+/// and a half beats too.
+#[test]
+fn broken_beats_are_not_taken_for_slower_or_faster_ones() {
+    for bpm in [100.0, 170.0, 174.0, 180.0] {
+        let beats = beats(0.2, &[((bpm * 0.7) as usize, bpm)]);
+        let length = 60.0 / bpm;
+        let mut machine = Machine::new(45.0);
+        for bar in beats.chunks(4) {
+            for eighth in 0..8 {
+                machine.hit(bar[0] + f64::from(eighth) * length / 2.0, 0.03, 0.2, None);
+            }
+            for kick in [0.0, 1.5, 2.5] {
+                machine.hit(bar[0] + kick * length, 0.12, 0.8, Some(55.0));
+            }
+            for snare in [1.0, 3.0] {
+                machine.hit(bar[0] + snare * length, 0.12, 0.5, None);
+            }
+        }
+        let found = analyze(&machine).bpm_at(20.0);
+        assert!((found - bpm).abs() < 0.1, "{bpm}: {found}");
+    }
+}
+
 #[test]
 fn tempo_changes_are_followed() {
     let beats = beats(1.0, &[(64, 120.0), (64, 128.0), (64, 100.0)]);
