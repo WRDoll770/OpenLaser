@@ -248,4 +248,4 @@ Hängt von #<Nummer> ab. / Hängt von nichts ab.
 
 ## Nebenbei: Shows bearbeiten statt Code
 
-Ein KI-Assistent kann auch Shows in der laufenden App bearbeiten. Das ist eine andere Aufgabe und braucht dieses Repo nicht. In der App unter **KI-Zugang** den Zugang erlauben, dort steht der fertige Eintrag für Claude Desktop und Claude Code. Danach gibt es Werkzeuge wie `list_songs`, `create_shape`, `add_laser_cue` und `blackout`. Scharf schalten kann nur der User. Im Show-Modus ist nur Lesen und Blackout möglich.
+Ein KI-Assistent kann auch Shows in der laufenden App bearbeiten. Das ist eine andere Aufgabe und braucht dieses Repo nicht. In der App unter **KI-Zugang** den Zugang erlauben, dort steht der fertige Eintrag für Claude Desktop und Claude Code. Danach gibt es Werkzeuge wie `list_songs`, `create_shape`, `add_laser_cue`, `find_audio_files`, `import_songs`, `create_mix` und `blackout`. Scharf schalten kann nur der User. Im Show-Modus ist nur Lesen und Blackout möglich.

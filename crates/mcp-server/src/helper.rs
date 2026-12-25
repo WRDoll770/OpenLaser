@@ -16,7 +16,8 @@ use crate::listener::ask;
 use crate::tools::tools;
 
 const INSTRUCTIONS: &str = "Controls OpenLaser, an app for laser shows. Songs have laser cues on a \
-    timeline that is counted in beats. Every edit can be undone by the user in the app. The lasers \
+    timeline that is counted in beats. Songs come from audio files on the user's computer, see \
+    find_audio_files and import_songs, and can be played into each other with create_mix. Every edit can be undone by the user in the app. The lasers \
     can only be armed by the user, by hand; never ask for a way around that.";
 
 struct Helper {

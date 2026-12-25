@@ -24,6 +24,7 @@ use storage::{
 
 use crate::analysis::{Analyzer, Done, Job, Loudness};
 use crate::assistant::Assistant;
+use crate::mix_orders::MixOrder;
 use crate::separation::{Separation, StemFolder};
 use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
 
@@ -127,7 +128,11 @@ pub struct Session {
     /// Finished exports: title and result.
     exports: (Sender<Exported>, Receiver<Exported>),
     exporting: usize,
-    mix: Option<MixJob>,
+    pub(crate) mix: Option<MixJob>,
+    /// A mix for an assistant that is rendered as soon as its songs are known.
+    pub(crate) mix_order: Option<MixOrder>,
+    /// What went wrong in the background, until an assistant asks for it.
+    pub(crate) failures: Vec<String>,
     /// The mix that is played without being rendered, and its title.
     listening: Option<(SongId, String)>,
     backup: Option<Receiver<Result<Backup, PackageError>>>,
@@ -154,9 +159,9 @@ type Imported = (PathBuf, Result<Found, String>);
 type Exported = (String, Result<(), PackageError>);
 
 /// A mix that is being rendered.
-struct MixJob {
+pub(crate) struct MixJob {
     /// The finished song, except for its length.
-    song: Song,
+    pub song: Song,
     /// It takes the place of an existing one.
     replaces: bool,
     /// In thousandths.
@@ -255,6 +260,8 @@ impl Session {
             exports: channel(),
             exporting: 0,
             mix: None,
+            mix_order: None,
+            failures: Vec::new(),
             listening: None,
             backup: None,
             separation: Separation::default(),
@@ -421,6 +428,12 @@ impl Session {
         self.control().rig.stems.clone()
     }
 
+    /// Where the program keeps its mixes and stems.
+    pub(crate) fn own_folders(&self) -> Vec<PathBuf> {
+        let stems = self.stem_folder().map(|folder| folder.path().to_owned());
+        self.audio_dir.iter().cloned().chain(stems).collect()
+    }
+
     /// Only if the song has been separated.
     pub fn stems_of(&self, song: &Song) -> Option<StemFiles> {
         self.stem_folder()?.files(song)
@@ -462,7 +475,7 @@ impl Session {
     }
 
     /// Renders a mix in the background and then adds it to the library, or puts it
-    /// in the place of `edits`. `map` is the tempo map of the mix.
+    /// in the place of `edits`, if there is such a song. `map` is the tempo map of the mix.
     pub fn render_mix(&mut self, title: String, mix: Mix, map: TempoMap, edits: Option<SongId>) {
         let Some(dir) = self.audio_dir.clone() else {
             self.error = Some("Ohne Library lässt sich kein Mix speichern.".into());
@@ -527,7 +540,7 @@ impl Session {
         let inputs = parts.iter().enumerate().map(input).collect::<Option<_>>()?;
         let old = edits.and_then(|id| songs.get(&id));
         let song = Song {
-            id: old.map_or_else(SongId::new, |s| s.id),
+            id: edits.unwrap_or_else(SongId::new),
             analysis: AnalysisState::Ready,
             cues: mix.cues(&parts),
             tempo_map: Some(map.clone()),
@@ -610,8 +623,17 @@ impl Session {
                 }
             }
             Ok(None) => {}
-            Err(error) => self.error = Some(format!("{}: {error}", job.song.title)),
+            Err(error) => self.failed(format!("{}: {error}", job.song.title)),
         }
+    }
+
+    /// Tells the user and, once it asks, the assistant.
+    pub(crate) fn failed(&mut self, reason: String) {
+        const KEEP: usize = 20;
+        self.failures.push(reason.clone());
+        let old = self.failures.len().saturating_sub(KEEP);
+        self.failures.drain(..old);
+        self.error = Some(reason);
     }
 
     /// Lets the player use the new sound of a song. Music that is playing goes on.
@@ -682,7 +704,7 @@ impl Session {
                 }
                 Err(error) => {
                     let name = file.file_name().unwrap_or_default().to_string_lossy();
-                    self.error = Some(format!("{name}: {error}"));
+                    self.failed(format!("{name}: {error}"));
                 }
             }
         }
@@ -693,6 +715,7 @@ impl Session {
             }
         }
         self.poll_mix();
+        self.poll_mix_order();
         self.poll_backup();
         self.poll_separation();
     }

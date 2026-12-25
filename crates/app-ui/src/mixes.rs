@@ -13,7 +13,7 @@ use crate::player::clock;
 use crate::ui::App;
 
 /// In bars.
-const DEFAULT_OVERLAP: f64 = 8.0;
+pub(crate) const DEFAULT_OVERLAP: f64 = 8.0;
 const AUTO_HINT: &str = "Sucht nach Aufbau und Tonart der Songs, wo der neue Song einsetzt und der \
                          alte aufhört. Danach lässt sich alles von Hand ändern.";
 /// Width of the settings beside a track.
@@ -70,15 +70,15 @@ impl Default for MixWindow {
 /// What part of a song is played. Beats count from its first bar line.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Row {
-    song: SongId,
-    from: f64,
-    to: f64,
+    pub song: SongId,
+    pub from: f64,
+    pub to: f64,
     /// Beats together with the song before.
-    overlap: f64,
+    pub overlap: f64,
     /// In percent.
-    volume: i64,
+    pub volume: i64,
     /// The stems change over one after the other.
-    by_stems: bool,
+    pub by_stems: bool,
 }
 
 /// Where songs can be placed and cut.
@@ -224,7 +224,7 @@ pub(crate) fn moved(held: &Held, beats: f64, snap: Snap, maps: &[(&TempoMap, f64
     rows
 }
 
-fn bar(map: &TempoMap) -> f64 {
+pub(crate) fn bar(map: &TempoMap) -> f64 {
     map.meters()[0].beats_per_bar()
 }
 
@@ -238,7 +238,7 @@ fn whole_bars(duration_s: f64, map: &TempoMap) -> f64 {
 }
 
 /// Last beat at which a song can be cut.
-fn song_end(duration_s: f64, map: &TempoMap) -> f64 {
+pub(crate) fn song_end(duration_s: f64, map: &TempoMap) -> f64 {
     let beats = map.beat_at(duration_s) - map.meters()[0].beat;
     beats.max(whole_bars(duration_s, map))
 }
@@ -282,7 +282,7 @@ fn place_field<'a>(value: &'a mut f64, bars: Bars<'a>) -> DragValue<'a> {
 }
 
 impl Row {
-    fn whole(song: &Song, map: &TempoMap) -> Self {
+    pub(crate) fn whole(song: &Song, map: &TempoMap) -> Self {
         Self {
             song: song.id,
             from: 0.0,
@@ -369,7 +369,7 @@ impl MixWindow {
 
 /// Chooses the transitions into some of the songs by how the songs are built. What
 /// does not fit to the cuts made by hand stays as it is.
-fn join(rows: &mut Vec<Row>, songs: impl Iterator<Item = usize>, lanes: &[Lane]) {
+pub(crate) fn join(rows: &mut Vec<Row>, songs: impl Iterator<Item = usize>, lanes: &[Lane]) {
     let maps: Vec<_> = lanes.iter().map(|l| (l.map, l.duration_s)).collect();
     for i in songs {
         let structure = |lane: &Lane| {
@@ -399,7 +399,7 @@ fn in_key(first: &Lane, second: &Lane) -> Option<bool> {
 }
 
 /// At most half of a length, in groups of four beats if there are enough.
-fn half(beats: f64) -> f64 {
+pub(crate) fn half(beats: f64) -> f64 {
     let half = (beats / 2.0).floor();
     if half < 4.0 { half } else { half - half % 4.0 }
 }

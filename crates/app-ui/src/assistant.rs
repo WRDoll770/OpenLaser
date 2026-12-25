@@ -1,13 +1,15 @@
 //! Access for AI assistants: carries out their calls, and the window for it.
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use core_model::{Command, ShowAction};
 use eframe::egui::{self, TextEdit, Ui};
 use mcp_server::{Call, Listener, Step, plan};
 use serde_json::{Value, json};
 
+use crate::audio_files;
 use crate::session::Session;
 use crate::stage::show_for;
 use crate::ui::App;
@@ -67,15 +69,67 @@ impl Session {
             && let Ok(call) = calls.try_recv()
         {
             let result = plan(self.project(), &call.tool, call.arguments);
-            let result = result.and_then(|step| self.carry_out(step));
+            let result = match result {
+                Ok(Step::FindFiles { query, folder }) if !self.show_mode() => {
+                    let folder = folder.map(|f| audio_files::absolute(&f)).transpose();
+                    match folder {
+                        Ok(folder) => {
+                            self.assistant.last = Some((call.tool, true));
+                            self.find_files(query, folder, call.answer);
+                            continue;
+                        }
+                        Err(reason) => Err(reason),
+                    }
+                }
+                result => result.and_then(|step| self.carry_out(step)),
+            };
             self.assistant.last = Some((call.tool, result.is_ok()));
             // It may have given up waiting.
             let _ = call.answer.send(result);
         }
     }
 
+    /// Answers by itself, as soon as it has found them.
+    fn find_files(
+        &self,
+        query: String,
+        folder: Option<PathBuf>,
+        answer: Sender<Result<Value, String>>,
+    ) {
+        let songs = self.project().songs.values();
+        let known = songs.map(|s| audio_files::same_letters(&s.audio_file));
+        let known: BTreeSet<_> = known.collect();
+        let own = self.own_folders();
+        std::thread::spawn(move || {
+            let folders = folder.map_or_else(audio_files::usual_folders, |f| vec![f]);
+            // It may have given up waiting.
+            let _ = answer.send(Ok(audio_files::find(&folders, &query, &known, &own)));
+        });
+    }
+
+    fn import_for_assistant(&mut self, files: &[String]) -> Result<Value, String> {
+        let mut new = Vec::new();
+        let mut known = Vec::new();
+        for file in files {
+            let path = audio_files::absolute(file)?;
+            if !audio_files::is_song(&path) {
+                return Err(format!("{file} is not an audio file, nothing was imported"));
+            }
+            let name = audio_files::same_letters(&path);
+            let mut songs = self.project().songs.values();
+            match songs.find(|s| audio_files::same_letters(&s.audio_file) == name) {
+                Some(song) => known.push(json!({"file": file, "song_id": song.id})),
+                None if new.contains(&path) => {}
+                None => new.push(path),
+            }
+        }
+        let answer = json!({"importing": new, "already_in_library": known});
+        self.import(new);
+        Ok(answer)
+    }
+
     fn carry_out(&mut self, step: Step) -> Result<Value, String> {
-        if self.show_mode() && !matches!(step, Step::Answer(_) | Step::Blackout) {
+        if self.show_mode() && !matches!(step, Step::Answer(_) | Step::Blackout | Step::Progress) {
             return Err(
                 "The app is in show mode. The user has locked everything but playback; \
                         only reading and blackout work until they leave it."
@@ -113,13 +167,15 @@ impl Session {
                 mix,
                 tempo_map,
             } => {
-                if self.mix_progress().is_some() {
-                    return Err("another mix is being rendered, try again later".into());
-                }
+                self.no_mix_under_way()?;
                 let title = self.song_title(song).to_owned();
                 self.render_mix(title, mix, tempo_map, Some(song));
                 Ok(json!({"rendering": song}))
             }
+            Step::Arrange(order) => self.order_mix(order),
+            Step::Import(files) => self.import_for_assistant(&files),
+            Step::Progress => Ok(self.progress()),
+            Step::FindFiles { .. } => Err("this tool is answered elsewhere".into()),
         }
     }
 }
@@ -156,8 +212,9 @@ impl App {
         }
         ui.label(
             "Ein Assistent wie Claude kann dann Songs und Cues lesen, Formen erstellen, Cues \
-             setzen und Übergänge ändern. Alles lässt sich rückgängig machen. Laser scharf \
-             schalten kann er nicht.",
+             setzen und Mixe erstellen und ändern. Er kann auch nach Audiodateien auf diesem \
+             Computer suchen und sie importieren. Alles lässt sich rückgängig machen. Laser \
+             scharf schalten kann er nicht.",
         );
         if !on {
             return;
@@ -213,6 +270,7 @@ mod tests {
     use show_control::Trigger;
 
     use super::*;
+    use crate::timeline::tests::write_clicks;
 
     /// Calls like the go-between does, while the app goes on.
     fn call(
@@ -281,5 +339,113 @@ mod tests {
         assert!(!file.exists());
         assert!(call(&mut session, &file, "create_shape", new).is_err());
         assert!(!named(&session));
+    }
+
+    fn finish(session: &mut Session, file: &Path) -> Value {
+        let start = Instant::now();
+        loop {
+            let now = call(session, file, "get_progress", json!({})).unwrap();
+            let analyzing = now["songs_being_analyzed"].as_array().unwrap();
+            if now["failed"] != json!([])
+                || now["mix"].is_null() && now["files_being_imported"] == 0 && analyzing.is_empty()
+            {
+                return now["failed"].clone();
+            }
+            assert!(start.elapsed() < Duration::from_secs(60), "{now}");
+        }
+    }
+
+    #[test]
+    fn assistant_finds_songs_and_makes_a_mix_of_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let file = address_file(&library);
+        let music = dir.path().join("Musik");
+        std::fs::create_dir(&music).unwrap();
+        for name in ["A.wav", "B.wav"] {
+            write_clicks(&music.join(name));
+        }
+        std::fs::write(music.join("kaputt.mp3"), "nothing").unwrap();
+        let mut session = Session::open(&library);
+        session.execute(Command::AllowAssistant(true));
+        session.poll();
+        let session = &mut session;
+
+        let search = json!({"folder": music, "query": "wav"});
+        let found = call(session, &file, "find_audio_files", search.clone()).unwrap();
+        let files: Vec<_> = found["files"].as_array().unwrap().iter().collect();
+        assert_eq!(files.len(), 2, "{found}");
+        let paths: Vec<_> = files.iter().map(|f| f["path"].clone()).collect();
+        let import = json!({"files": paths});
+        call(session, &file, "import_songs", import.clone()).unwrap();
+        assert_eq!(finish(session, &file), json!([]));
+        let again = call(session, &file, "import_songs", import).unwrap();
+        assert_eq!(again["importing"], json!([]));
+        assert_eq!(again["already_in_library"].as_array().unwrap().len(), 2);
+        let found = call(session, &file, "find_audio_files", search).unwrap();
+        assert_eq!(found["files"][0]["in_library"], true);
+        for wrong in ["A.wav", "/etc/passwd"] {
+            let wrong = json!({"files": [wrong]});
+            assert!(call(session, &file, "import_songs", wrong).is_err());
+        }
+        let broken = json!({"files": [music.join("kaputt.mp3")]});
+        call(session, &file, "import_songs", broken).unwrap();
+        let failed = finish(session, &file);
+        assert!(failed[0].as_str().unwrap().contains("kaputt"), "{failed}");
+
+        let id = |session: &Session, title: &str| {
+            let mut songs = session.project().songs.values();
+            songs.find(|s| s.title == title).unwrap().id
+        };
+        let (a, b) = (id(session, "A"), id(session, "B"));
+        let new = json!({"title": "Abend", "songs": [
+            {"song_id": a}, {"song_id": b, "overlap_beats": 4, "volume": 0.5}]});
+        let made = call(session, &file, "create_mix", new.clone()).unwrap();
+        assert_eq!(finish(session, &file), json!([]));
+        let mix = id(session, "Abend");
+        assert_eq!(made["song_id"], json!(mix));
+        let recipe = |s: &Session| s.project().songs[&mix].mix.clone().unwrap().parts;
+        let parts = recipe(session);
+        assert_eq!((parts[1].overlap_beats, parts[1].volume), (4.0, 0.5));
+        assert!(session.project().songs[&mix].audio_file.exists());
+
+        // Everything open: the app chooses, also right after a start, when the
+        // sound of the songs is not known yet.
+        let auto = json!({"title": "Auto", "songs": [{"song_id": a}, {"song_id": b}]});
+        call(session, &file, "create_mix", auto).unwrap();
+        assert_eq!(finish(session, &file), json!([]));
+        let auto = id(session, "Auto");
+        let auto = session.project().songs[&auto].mix.clone().unwrap();
+        assert!(auto.parts[1].overlap_beats > 0.0);
+
+        // The other way round, cut, and three songs.
+        let edit = json!({"song_id": mix, "songs": [
+            {"song_id": b, "to_beat": 24}, {"song_id": a}, {"song_id": b, "overlap_beats": 0}]});
+        call(session, &file, "edit_mix", edit).unwrap();
+        assert_eq!(finish(session, &file), json!([]));
+        let parts = recipe(session);
+        assert_eq!(parts.iter().map(|p| p.song).collect::<Vec<_>>(), [b, a, b]);
+        assert_eq!(parts[0].from_beat + parts[0].length_beats, 24.0);
+        session.undo();
+        assert_eq!(recipe(session).len(), 2);
+
+        for (songs, reason) in [
+            (json!([{"song_id": a, "to_beat": 1000}]), "ends at beat"),
+            (
+                json!([{"song_id": a, "from_beat": 8, "to_beat": 8}]),
+                "before",
+            ),
+            (
+                json!([{"song_id": a}, {"song_id": b, "overlap_beats": 500}]),
+                "longer",
+            ),
+        ] {
+            let wrong = json!({"title": "x", "songs": songs});
+            let error = call(session, &file, "create_mix", wrong).unwrap_err();
+            assert!(error.contains(reason), "{error}");
+        }
+        session.set_show_mode(true);
+        assert!(call(session, &file, "create_mix", new).is_err());
+        assert!(call(session, &file, "get_progress", json!({})).is_ok());
     }
 }

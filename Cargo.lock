@@ -253,6 +253,7 @@ dependencies = [
  "stem-separation",
  "storage",
  "tempfile",
+ "unicode-normalization",
 ]
 
 [[package]]
