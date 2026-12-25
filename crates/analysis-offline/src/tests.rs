@@ -219,6 +219,32 @@ fn break_without_drums_does_not_lose_the_beat() {
     assert!(error < 0.006 && ones, "{error} {ones} {map:?}");
 }
 
+/// The bass drum is a little louder on the three and the melody comes in there.
+/// Only the chords, which change every eight bars, show the "one".
+#[test]
+fn new_parts_show_the_one() {
+    let beats = beats(0.5, &[(256, 125.0)]);
+    let mut machine = Machine::new(124.0);
+    for (i, time_s) in beats.iter().enumerate() {
+        let in_bar = i % 4;
+        let level = if in_bar == 2 { 0.65 } else { 0.6 };
+        machine.hit(*time_s, 0.15, level, Some(55.0));
+        if in_bar % 2 == 1 {
+            machine.hit(*time_s, 0.12, 0.3, None);
+        }
+        if in_bar == 2 {
+            machine.hit(*time_s, 0.9, 0.1, Some(880.0));
+        }
+        if in_bar == 0 {
+            let chord = [220.0, 330.0, 262.0, 392.0][(i / 32) % 4];
+            machine.hit(*time_s, 1.92, 0.2, Some(chord));
+        }
+    }
+    let map = analyze(&machine);
+    let (error, ones) = check(&map, &beats, 4);
+    assert!(error < 0.01 && ones, "{error} {ones} {map:?}");
+}
+
 #[test]
 fn waltz() {
     let beats = beats(0.1, &[(150, 110.0)]);
