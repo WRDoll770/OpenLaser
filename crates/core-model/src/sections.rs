@@ -128,7 +128,7 @@ impl TempoMap {
     }
 
     /// Each section with its own tempo going on forever.
-    fn sections(&self) -> Result<Vec<Self>, ModelError> {
+    pub(crate) fn sections(&self) -> Result<Vec<Self>, ModelError> {
         let meters = self.meters();
         let ends = meters[1..].iter().map(|m| Some(m.beat)).chain([None]);
         let cut = |(i, (meter, end)): (usize, (&MeterChange, Option<f64>))| {
@@ -165,7 +165,7 @@ impl TempoMap {
 
     /// Puts sections in a row. Where one does not end on a beat, its last beat
     /// becomes longer or shorter.
-    fn join(sections: Vec<Self>) -> Result<Self, ModelError> {
+    pub(crate) fn join(sections: Vec<Self>) -> Result<Self, ModelError> {
         let mut sections = sections.into_iter();
         let mut before = sections.next().ok_or(ModelError::NotFound("section"))?;
         let mut markers = Vec::new();

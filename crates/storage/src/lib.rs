@@ -38,6 +38,9 @@ const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE lasers        (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
 ",
+    // Mixes also keep the grid they were rendered with. Those without it can still be
+    // read, but a program that does not know it would drop it when saving.
+    "",
 ];
 
 const TABLES: [&str; 6] = [
@@ -363,6 +366,30 @@ mod tests {
         project = sample();
         Store::open(&path).unwrap().0.save(&project).unwrap();
         assert_eq!(load(&path), project);
+    }
+
+    #[test]
+    fn library_from_before_the_grids_of_mixes_still_opens() {
+        let (_dir, path, mut project) = saved_library();
+        let map = TempoMap::constant(120.0, 0.0).unwrap();
+        project.songs.values_mut().next().unwrap().mix_grid = Some(map);
+        Store::open(&path).unwrap().0.save(&project).unwrap();
+        assert_eq!(load(&path), project);
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "UPDATE songs SET data = json_remove(data, '$.mix_grid');
+                 PRAGMA user_version = 3;",
+            )
+            .unwrap();
+        project.songs.values_mut().next().unwrap().mix_grid = None;
+        assert_eq!(load(&path), project);
+        // Now older versions of the program refuse it.
+        let version =
+            Connection::open(&path)
+                .unwrap()
+                .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
+        assert_eq!(version.unwrap(), 4);
     }
 
     #[test]

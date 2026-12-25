@@ -43,6 +43,10 @@ pub struct Song {
     /// How the audio file was made, if it is a mix of other songs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix: Option<Mix>,
+    /// The grid that a mix was rendered with. What differs from it in `tempo_map`
+    /// was changed by hand.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mix_grid: Option<TempoMap>,
     /// Timecode at which the song begins, when another device sets the pace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timecode_start_s: Option<f64>,
@@ -62,6 +66,7 @@ impl Song {
             tempo_map: None,
             cues: Vec::new(),
             mix: None,
+            mix_grid: None,
             timecode_start_s: None,
         }
     }
