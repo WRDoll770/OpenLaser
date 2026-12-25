@@ -16,4 +16,4 @@ mod tools;
 
 pub use helper::run_helper;
 pub use listener::{Call, Listener, ask};
-pub use tools::{MAX_LIGHT_S, Step, plan};
+pub use tools::{Arrangement, MAX_LIGHT_S, MixSong, Step, plan};

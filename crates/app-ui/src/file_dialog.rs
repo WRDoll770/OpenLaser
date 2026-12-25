@@ -26,7 +26,7 @@ impl Question {
         }
     }
 
-    fn extensions(self) -> &'static [&'static str] {
+    pub(crate) fn extensions(self) -> &'static [&'static str] {
         match self {
             Self::ImportSongs => &[
                 "wav",

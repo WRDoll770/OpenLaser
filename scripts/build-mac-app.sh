@@ -63,6 +63,9 @@ cat >"$app/Contents/Info.plist" <<PLIST
     <key>LSMinimumSystemVersion</key><string>$MACOSX_DEPLOYMENT_TARGET</string>
     <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
     <key>NSHighResolutionCapable</key><true/>
+    <key>NSDesktopFolderUsageDescription</key><string>OpenLaser sucht hier nach Songs, die du importieren möchtest.</string>
+    <key>NSDocumentsFolderUsageDescription</key><string>OpenLaser sucht hier nach Songs, die du importieren möchtest.</string>
+    <key>NSDownloadsFolderUsageDescription</key><string>OpenLaser sucht hier nach Songs, die du importieren möchtest.</string>
 </dict>
 </plist>
 PLIST

@@ -2,12 +2,14 @@
 
 mod analysis;
 mod assistant;
+mod audio_files;
 mod awake;
 mod cues;
 mod drawing;
 mod file_dialog;
 mod midi;
 mod mix_lanes;
+mod mix_orders;
 mod mixes;
 mod player;
 mod preview;

@@ -25,6 +25,7 @@ midi-sync = { version = "0.1.0", path = "../midi-sync" }
 show-control = { version = "0.1.0", path = "../show-control" }
 stem-separation = { path = "../stem-separation" }
 storage = { version = "0.1.0", path = "../storage" }
+unicode-normalization = "0.1.25"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 pollster = "1.0.3"

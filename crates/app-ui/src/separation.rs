@@ -15,6 +15,10 @@ use stem_separation::{RATE, Separator, StemError, Weights};
 pub struct StemFolder(PathBuf);
 
 impl StemFolder {
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
     pub fn beside(library: &Path) -> Option<Self> {
         library.parent().map(|dir| Self(dir.join("Stems")))
     }

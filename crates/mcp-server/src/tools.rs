@@ -2,8 +2,8 @@
 //! functions of the project.
 
 use core_model::{
-    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, LaserId, Mix, PlacedLaser, Position,
-    Project, Shape, ShapeId, Song, SongId, Targets, TempoMap, VectorPath,
+    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, LaserId, Mix, MixPart, PlacedLaser,
+    Position, Project, Shape, ShapeId, Song, SongId, Targets, TempoMap, VectorPath,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -12,6 +12,38 @@ use serde_json::{Value, json};
 /// Longest time for which a shape may be shown live. It goes out by itself, even
 /// if the assistant is never heard of again.
 pub const MAX_LIGHT_S: f64 = 30.0;
+
+/// One song of a mix that is to be made. Beats are those of the song.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MixSong {
+    pub song_id: SongId,
+    /// Without cuts the whole song.
+    pub from_beat: Option<f64>,
+    pub to_beat: Option<f64>,
+    /// Beats together with the song before. `None`: the app looks for a good
+    /// transition.
+    pub overlap_beats: Option<f64>,
+    /// `1.0` = as in the song.
+    #[serde(default = "unchanged")]
+    pub volume: f32,
+    /// `None`: if both songs have stems.
+    pub by_stems: Option<bool>,
+}
+
+fn unchanged() -> f32 {
+    1.0
+}
+
+/// A mix that is to be made or made anew.
+#[derive(Debug, PartialEq)]
+pub struct Arrangement {
+    /// The mix itself.
+    pub song: SongId,
+    pub is_new: bool,
+    pub title: String,
+    pub songs: Vec<MixSong>,
+}
 
 /// What the app has to do for a call.
 #[derive(Debug, PartialEq)]
@@ -35,6 +67,17 @@ pub enum Step {
         mix: Mix,
         tempo_map: TempoMap,
     },
+    /// Put songs together and render the mix.
+    Arrange(Arrangement),
+    /// Look for songs on this computer.
+    FindFiles {
+        query: String,
+        /// `None`: where songs usually are.
+        folder: Option<String>,
+    },
+    Import(Vec<String>),
+    /// Tell what is still being done in the background.
+    Progress,
 }
 
 pub(crate) struct Tool {
@@ -82,6 +125,45 @@ pub(crate) fn tools() -> Vec<Tool> {
         }
         more
     };
+    let mix_songs = json!({
+        "type": "array",
+        "minItems": 1,
+        "description": "In the order in which they play.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "song_id": id("From list_songs. A mix cannot be part of another mix."),
+                "from_beat": {
+                    "type": "number",
+                    "description": "Where the song is cut at its beginning, in beats of the song. Without this: at its first bar.",
+                },
+                "to_beat": {
+                    "type": "number",
+                    "description": "Where it is cut at its end. Without this: after its last bar.",
+                },
+                "overlap_beats": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "How long it plays together with the song before; whole bars sound best. \
+                        Usually leave this and the cuts around the transition out: the app then \
+                        chooses all of them by structure and key of both songs. With a cut and \
+                        without this it is 8 bars, or less for short songs.",
+                },
+                "volume": {
+                    "type": "number",
+                    "minimum": 0,
+                    "maximum": MixPart::MAX_VOLUME,
+                    "description": "1 is as in the song.",
+                },
+                "by_stems": {
+                    "type": "boolean",
+                    "description": "Drums, bass and vocals change over one after the other, if both songs are separated.",
+                },
+            },
+            "required": ["song_id"],
+            "additionalProperties": false,
+        },
+    });
     let tool = |name, description, schema, read_only| Tool {
         name,
         description,
@@ -210,6 +292,77 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "cue_id": id("From get_song_analysis"),
                 }),
                 &["song_id", "cue_id"],
+            ),
+            false,
+        ),
+        tool(
+            "find_audio_files",
+            "Looks for audio files on the user's computer, so that import_songs can add them to the \
+             library. Without a folder it looks in Music, Downloads, Desktop and Documents. The \
+             system may ask the user for permission; if there is no answer in time, ask them to \
+             look at the app and try again. If the answer is not complete, use more words or a \
+             smaller folder.",
+            object(
+                json!({
+                    "query": {
+                        "type": "string",
+                        "description": "Words that all have to be in the name of the file or of its folders.",
+                    },
+                    "folder": {"type": "string", "description": "Absolute path, or one like ~/Music."},
+                }),
+                &[],
+            ),
+            true,
+        ),
+        tool(
+            "import_songs",
+            "Adds audio files on this computer to the library. The files stay where they are. This \
+             goes on in the background, get_progress tells when it is finished. The songs are then \
+             in list_songs with the name of the file as title, and their tempo is looked for.",
+            object(
+                json!({
+                    "files": {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": {"type": "string"},
+                        "description": "Absolute paths, as from find_audio_files.",
+                    },
+                }),
+                &["files"],
+            ),
+            false,
+        ),
+        tool(
+            "get_progress",
+            "What goes on in the background: imports, analyses and the rendering of a mix, and what \
+             has failed since the last call. Wait some seconds between two calls.",
+            object(json!({}), &[]),
+            true,
+        ),
+        tool(
+            "create_mix",
+            "Makes a mix out of songs with matched beats, as a new song of the library. Songs may \
+             still be being analyzed. It is rendered in the background, one mix at a time; \
+             get_progress tells how far it is. Songs keep their tempo and their laser cues.",
+            object(
+                json!({"title": {"type": "string"}, "songs": mix_songs}),
+                &["title", "songs"],
+            ),
+            false,
+        ),
+        tool(
+            "edit_mix",
+            "Adds, removes, sorts or cuts the songs of a mix, or gives it another title. songs is \
+             the whole new list and replaces the old one; take the present parts from \
+             get_song_analysis to keep them as they are, and leave the transition out where songs \
+             meet for the first time. The mix is rendered again in the background.",
+            object(
+                json!({
+                    "song_id": id("The mix, from list_songs"),
+                    "title": {"type": "string"},
+                    "songs": mix_songs,
+                }),
+                &["song_id"],
             ),
             false,
         ),
@@ -456,6 +609,34 @@ struct Light {
     interface_ids: Option<Vec<InterfaceId>>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Search {
+    query: Option<String>,
+    folder: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Files {
+    files: Vec<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewMix {
+    title: String,
+    songs: Vec<MixSong>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ChangedMix {
+    song_id: SongId,
+    title: Option<String>,
+    songs: Option<Vec<MixSong>>,
+}
+
 /// Works out what a call means. The error text is for the assistant.
 pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, String> {
     Ok(match tool {
@@ -466,7 +647,7 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
         }
         "get_song_analysis" => {
             let OfSong { song_id } = read(arguments)?;
-            Step::Answer(song_details(song(project, song_id)?))
+            Step::Answer(song_details(project, song(project, song_id)?))
         }
         "list_shapes" => {
             let Tag { tag } = read(arguments)?;
@@ -537,6 +718,53 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
             let cue = cue(project, song_id, cue_id)?.id;
             let command = Command::RemoveCue { song: song_id, cue };
             Step::Edit(command, json!({"removed": cue_id}))
+        }
+        "find_audio_files" => {
+            let Search { query, folder } = read(arguments)?;
+            let query = query.unwrap_or_default();
+            Step::FindFiles { query, folder }
+        }
+        "import_songs" => {
+            let Files { files } = read(arguments)?;
+            if files.is_empty() {
+                return Err("files is empty".into());
+            }
+            Step::Import(files)
+        }
+        "get_progress" => {
+            let Nothing {} = read(arguments)?;
+            Step::Progress
+        }
+        "create_mix" => {
+            let NewMix { title, songs } = read(arguments)?;
+            arrange(project, None, &title, songs)?
+        }
+        "edit_mix" => {
+            let ChangedMix {
+                song_id,
+                title,
+                songs,
+            } = read(arguments)?;
+            let old = song(project, song_id)?;
+            if old.mix.is_none() {
+                return Err("this song is not a mix".into());
+            }
+            match (title, songs) {
+                (title, Some(songs)) => {
+                    let title = title.unwrap_or_else(|| old.title.clone());
+                    arrange(project, Some(song_id), &title, songs)?
+                }
+                (Some(new), None) => {
+                    let title = clean_title(&new)?;
+                    let renamed = Song {
+                        title,
+                        ..old.clone()
+                    };
+                    let answer = json!({"song_id": song_id, "title": renamed.title});
+                    Step::Edit(Command::PutSong(Box::new(renamed)), answer)
+                }
+                (None, None) => return Err("neither title nor songs given".into()),
+            }
         }
         "modify_transition" => modify_transition(project, &read(arguments)?)?,
         "trigger_live_shape" => {
@@ -627,6 +855,42 @@ fn put_cue(song: SongId, cue: LaserCue) -> Step {
     Step::Edit(Command::PutCue { song, cue }, answer)
 }
 
+fn clean_title(given: &str) -> Result<String, String> {
+    match given.trim() {
+        "" => Err("title is empty".into()),
+        title => Ok(title.into()),
+    }
+}
+
+fn arrange(
+    project: &Project,
+    edits: Option<SongId>,
+    given: &str,
+    songs: Vec<MixSong>,
+) -> Result<Step, String> {
+    if songs.is_empty() {
+        return Err("a mix needs at least one song".into());
+    }
+    for part in &songs {
+        let song = song(project, part.song_id)?;
+        if song.mix.is_some() {
+            return Err(format!("{} is a mix and cannot be part of one", song.title));
+        }
+        if !(0.0..=MixPart::MAX_VOLUME).contains(&part.volume) {
+            return Err(format!(
+                "volume goes from 0 to {}, 1 is as in the song",
+                MixPart::MAX_VOLUME
+            ));
+        }
+    }
+    Ok(Step::Arrange(Arrangement {
+        song: edits.unwrap_or_else(SongId::new),
+        is_new: edits.is_none(),
+        title: clean_title(given)?,
+        songs,
+    }))
+}
+
 fn modify_transition(project: &Project, change: &Transition) -> Result<Step, String> {
     let old = song(project, change.song_id)?;
     let mut mix = old.mix.clone().ok_or("this song is not a mix")?;
@@ -677,7 +941,7 @@ fn cue_line(cue: &LaserCue) -> Value {
     })
 }
 
-fn song_details(song: &Song) -> Value {
+fn song_details(project: &Project, song: &Song) -> Value {
     let mut answer = song_line(song);
     if let Some(map) = &song.tempo_map {
         let bars = map.meters().iter();
@@ -699,7 +963,19 @@ fn song_details(song: &Song) -> Value {
     }
     answer["cues"] = song.cues.iter().map(cue_line).collect();
     if let Some(mix) = &song.mix {
-        answer["parts"] = json!(mix.parts);
+        // In the form that edit_mix takes, apart from the title.
+        let part = |p: &MixPart| {
+            json!({
+                "song_id": p.song,
+                "title": project.songs.get(&p.song).map(|s| &s.title),
+                "from_beat": p.from_beat,
+                "to_beat": p.from_beat + p.length_beats,
+                "overlap_beats": p.overlap_beats,
+                "volume": p.volume,
+                "by_stems": p.by_stems,
+            })
+        };
+        answer["parts"] = mix.parts.iter().map(part).collect();
     }
     answer
 }
@@ -831,7 +1107,7 @@ mod tests {
     #[test]
     fn nonsense_is_turned_down_with_a_reason() {
         let mut h = project();
-        let song = song_id(&h, "A");
+        let (song, mix) = (song_id(&h, "A"), song_id(&h, "M"));
         let shape = *h.project().shapes.keys().next().unwrap();
         let unknown = SongId::new();
         for (tool, arguments, reason) in [
@@ -872,6 +1148,38 @@ mod tests {
                 json!({"song_id": song, "transition": 1, "overlap_beats": 4}),
                 "not a mix",
             ),
+            (
+                "edit_mix",
+                json!({"song_id": song, "title": "x"}),
+                "not a mix",
+            ),
+            ("edit_mix", json!({"song_id": mix}), "neither"),
+            (
+                "create_mix",
+                json!({"title": "x", "songs": []}),
+                "at least one",
+            ),
+            (
+                "create_mix",
+                json!({"title": " ", "songs": [{"song_id": song}]}),
+                "title",
+            ),
+            (
+                "create_mix",
+                json!({"title": "x", "songs": [{"song_id": mix}]}),
+                "is a mix",
+            ),
+            (
+                "create_mix",
+                json!({"title": "x", "songs": [{"song_id": unknown}]}),
+                "no song",
+            ),
+            (
+                "create_mix",
+                json!({"title": "x", "songs": [{"song_id": song, "volume": 3}]}),
+                "volume",
+            ),
+            ("import_songs", json!({"files": []}), "empty"),
         ] {
             let error = call(&mut h, tool, arguments.clone()).unwrap_err();
             assert!(error.contains(reason), "{tool} {arguments}: {error}");
@@ -894,6 +1202,38 @@ mod tests {
         assert!(step(0, 8.0).is_err());
         assert!(step(2, 8.0).is_err());
         assert!(step(1, 1e6).is_err(), "longer than the songs");
+    }
+
+    #[test]
+    fn mixes_are_arranged_and_renamed() {
+        let mut h = project();
+        let (a, b, m) = (song_id(&h, "A"), song_id(&h, "B"), song_id(&h, "M"));
+        let new = json!({"title": " Neu ", "songs": [{"song_id": b}, {"song_id": a}]});
+        let Ok(Step::Arrange(new)) = plan(h.project(), "create_mix", new) else {
+            panic!("no mix");
+        };
+        assert!(new.is_new && !h.project().songs.contains_key(&new.song));
+        assert_eq!(new.title, "Neu");
+        assert_eq!((new.songs[0].song_id, new.songs[1].song_id), (b, a));
+        assert_eq!(new.songs[1].overlap_beats, None);
+
+        // The parts can be given back as they were read.
+        let details = call(&mut h, "get_song_analysis", json!({"song_id": m})).unwrap();
+        let mut parts = details["parts"].clone();
+        for part in parts.as_array_mut().unwrap() {
+            assert!(part.as_object_mut().unwrap().remove("title").is_some());
+        }
+        let edit = json!({"song_id": m, "songs": parts});
+        let Ok(Step::Arrange(edit)) = plan(h.project(), "edit_mix", edit) else {
+            panic!("no mix");
+        };
+        assert!(!edit.is_new && edit.song == m && edit.title == "M");
+        assert_eq!(edit.songs[1].overlap_beats, Some(16.0));
+
+        let renamed = json!({"song_id": m, "title": "Abend"});
+        call(&mut h, "edit_mix", renamed).unwrap();
+        assert!(h.project().songs[&m].mix.is_some());
+        assert_eq!(h.project().songs[&m].title, "Abend");
     }
 
     #[test]
