@@ -373,16 +373,18 @@ fn join(rows: &mut Vec<Row>, songs: impl Iterator<Item = usize>, lanes: &[Lane])
     let maps: Vec<_> = lanes.iter().map(|l| (l.map, l.duration_s)).collect();
     for i in songs {
         let structure = |lane: &Lane| {
-            let bars = whole_bars(lane.duration_s, lane.map) / bar(lane.map);
-            lane.loudness.profile.structure(lane.map, bars as u32)
+            let end = lane.map.meters()[0].beat + whole_bars(lane.duration_s, lane.map);
+            let bars = lane.map.bar_at(end + 1e-6).map_or(0, |at| at.bar);
+            lane.loudness.profile.structure(lane.map, bars)
         };
         let (first, second) = (&lanes[i - 1], &lanes[i]);
         let in_key = in_key(first, second).unwrap_or(true);
-        let found = Transition::between(&structure(first), &structure(second), in_key);
+        let (before, after) = (structure(first), structure(second));
+        let found = Transition::between((&before, first.map), (&after, second.map), in_key);
         let mut changed = rows.clone();
-        changed[i - 1].to = f64::from(found.to) * bar(first.map);
-        changed[i].from = f64::from(found.from) * bar(second.map);
-        changed[i].overlap = f64::from(found.overlap) * bar(second.map);
+        changed[i - 1].to = found.to;
+        changed[i].from = found.from;
+        changed[i].overlap = found.overlap;
         changed[i].by_stems = first.loudness.has_stems() && second.loudness.has_stems();
         if fits(&changed, &maps) {
             *rows = changed;
@@ -972,6 +974,22 @@ mod tests {
         assert_eq!((rows[0].from, rows[0].to), (0.0, 192.0));
         for row in &rows[1..] {
             assert_eq!((row.from, row.to, row.overlap), (32.0, 192.0, 32.0));
+        }
+
+        // The same music, but its bars begin two beats later from 5 s on.
+        let map = map.with_new_one(5.5).unwrap();
+        let lanes = lanes.map(|lane| Lane { map: &map, ..lane });
+        let to = whole_bars(48.0, &map);
+        let mut rows = vec![Row { to, ..row }; 3];
+        join(&mut rows, 1..3, &lanes);
+        assert!(rows[1].overlap >= 16.0);
+        let bars = Bars::of_song(&map);
+        let is_line = |place: f64| (bars.next(place) - place).abs() < 1e-6;
+        for (i, row) in rows.iter().enumerate() {
+            assert!(is_line(row.from) && is_line(row.to), "{row:?}");
+            assert!(is_line(row.from + row.overlap), "{row:?}");
+            let next = rows.get(i + 1).map_or(0.0, |next| next.overlap);
+            assert!(is_line(row.to - next), "{row:?}");
         }
     }
 
