@@ -365,6 +365,18 @@ impl Project {
                 new.extend(part.cues(song, start));
             }
         }
+        // The beats of the mix itself may have been changed by hand.
+        let map = |part: &MixPart| self.songs.get(&part.song)?.tempo_map.as_ref();
+        let maps: Option<Vec<_>> = recipe.parts.iter().map(map).collect();
+        let guess = maps.and_then(|maps| recipe.tempo_map(&maps).ok());
+        if let (Some(grid), Some(edited)) = (result.rendered_grid(guess), &result.tempo_map) {
+            let cues = Song {
+                tempo_map: Some(grid),
+                cues: new,
+                ..Song::new("", "", 1.0)
+            };
+            new = cues.with_grid(edited.clone(), true).cues;
+        }
         result
             .cues
             .retain(|c| c.origin.is_none_or(|o| o.song != song.id));
@@ -698,6 +710,43 @@ mod tests {
         let parts = vec![part(&a, 0.0, 64.0, 0.0), part(&b, 0.0, 64.0, 16.0)];
         let expected = [(0.0, 4.0), (21.0, 4.0), (56.0, 4.0)];
         assert_eq!(counts(&Mix { parts }, &[&a, &b]), expected);
+    }
+
+    #[test]
+    fn cues_reach_a_mix_whose_beats_were_changed_by_hand() {
+        let (mut a, b) = (song(120.0), song(140.0));
+        a.cues = vec![LaserCue::new(ShapeId::new(), 60.0, 4.0)];
+        let recipe = Mix::of_whole_songs(&[&a, &b], 8).unwrap();
+        let grid = recipe.tempo_map(&maps(&[&a, &b])).unwrap();
+        let end = recipe.starts(&maps(&[&a, &b]))[1] + recipe.parts[1].length_beats;
+        let mut mix = Song::new("Mix", "mix.wav", grid.time_at(end));
+        mix.mix = Some(recipe);
+        mix.mix_grid = Some(grid.clone());
+        // The first song begins on time 0 of the mix.
+        let expected_s = a.tempo_map.as_ref().unwrap().time_at(60.0);
+        let counted = grid.with_new_one(10.0).unwrap();
+        let faster = counted.with_section(1, |s| s.with_tempo_times(2.0));
+        let shifted = counted.with_section(0, |s| s.with_one_at(1.0));
+        for (map, length) in [
+            (counted, 4.0),
+            (faster.unwrap(), 8.0),
+            (shifted.unwrap(), 4.0),
+        ] {
+            mix.tempo_map = Some(map.clone());
+            // Also if an older version of the program made the mix.
+            for mix_grid in [Some(grid.clone()), None] {
+                mix.mix_grid = mix_grid;
+                let songs = [&a, &b, &mix].map(|s| (s.id, s.clone()));
+                let project = Project {
+                    songs: songs.into(),
+                    ..Project::default()
+                };
+                let cues = project.mix_with_cues_of(mix.id, a.id).unwrap().cues;
+                let from_s = map.time_at(cues[0].start_beat);
+                assert!((from_s - expected_s).abs() < 1e-6, "{from_s}");
+                assert!((cues[0].length_beats - length).abs() < 1e-6);
+            }
+        }
     }
 
     #[test]

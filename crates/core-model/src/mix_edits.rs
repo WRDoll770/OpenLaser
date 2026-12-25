@@ -115,8 +115,7 @@ impl Song {
             return song;
         };
         let known = old.mix_grid.is_some();
-        let old_grid = old.mix_grid.clone();
-        let old_grid = old_grid.unwrap_or_else(|| likely_grid(old_mix, edited, guess, old));
+        let old_grid = old.rendered_grid(guess).unwrap_or_else(|| edited.clone());
         let old_mix = Computed::new(old_mix, &old_grid);
         let new = Computed::new(mix, grid);
         if known && new.is_like(&old_mix) {
@@ -143,6 +142,15 @@ impl Song {
             cue
         }));
         song
+    }
+
+    /// The grid that a mix was rendered with. `guess` is what its recipe gives today,
+    /// for mixes from before [`Song::mix_grid`] existed.
+    pub(crate) fn rendered_grid(&self, guess: Option<TempoMap>) -> Option<TempoMap> {
+        self.mix_grid.clone().or_else(|| {
+            let edited = self.tempo_map.as_ref()?;
+            Some(likely_grid(self.mix.as_ref()?, edited, guess, self))
+        })
     }
 }
 
