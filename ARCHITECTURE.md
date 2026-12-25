@@ -15,13 +15,13 @@ Grundlage ist das Projekt-Briefing. Wo E es später geändert hat, gilt die spä
 |---|---|---|---|
 | `core-model` | Datenmodell, Tempo-Map, Commands, Undo/Redo. Kein I/O, keine Threads. | – | vorhanden |
 | `laser-engine` | Effekte, Point-Optimizer, Safety-Guard, Treiber-Schnittstelle, ein Ausgabe-Thread pro Interface | `core-model` | vorhanden |
-| `storage` | SQLite-Library, Autosave, Export und Import | `core-model` | Library vorhanden, Export in Phase 2 |
-| `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | Fenster vorhanden, wächst mit |
+| `storage` | SQLite-Library, Autosave, Export und Import | `core-model` | vorhanden |
+| `app-ui` | Oberfläche (`eframe`/`egui`), verdrahtet alle Teile, enthält `main` | alle | vorhanden |
 | `audio-engine` | Wiedergabe über `cpal`, Decoding mit `symphonia`, Preload, Songposition für die Laser | `core-model` | vorhanden |
 | `show-control` | Führt `ShowAction` aus: Laden, Preload, Play, Pause, zurück zum Anfang, gehaltene Formen | `core-model` | vorhanden |
 | `midi-sync` | Noten und MTC, rein und raus (`midir`) | `core-model` | vorhanden |
-| `analysis-offline` | Tempo-Map, Übergänge | `core-model` | Phase 2 bis 4 |
-| `stem-separation` | Trennt Songs in Drums, Bass, Gesang und Rest, siehe [`docs/stem-model.md`](docs/stem-model.md) | keine | Phase 3 |
+| `analysis-offline` | Tempo-Map, Übergänge | `core-model` | vorhanden |
+| `stem-separation` | Trennt Songs in Drums, Bass, Gesang und Rest, siehe [`docs/stem-model.md`](docs/stem-model.md) | keine | vorhanden |
 | `mcp-server` | Zugang für KI-Assistenten (MCP über stdio), abschaltbar | `core-model` | vorhanden |
 
 Crates werden angelegt, sobald ihr Arbeitspaket beginnt. `show-control` kommt gegenüber dem Briefing dazu, damit der automatische Show-Ablauf ohne Audio- und MIDI-Hardware testbar ist. Außer `app-ui` kennt kein Crate ein anderes als `core-model`.

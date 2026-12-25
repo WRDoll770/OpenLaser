@@ -1,6 +1,6 @@
 # Roadmap
 
-Die Arbeitspakete stehen als GitHub-Issues mit den Labels `phase-1` bis `phase-4`.
+Alle vier Phasen sind umgesetzt. Was noch offen ist, steht in den [GitHub-Issues](https://github.com/WRDoll770/OpenLaser/issues).
 
 ## Phase 1: Core-Model und Laser
 
