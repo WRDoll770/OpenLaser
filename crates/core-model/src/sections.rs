@@ -24,6 +24,40 @@ impl TempoMap {
         begun.saturating_sub(1)
     }
 
+    /// The first bar line at `beat` or after it. In front of bar 1 the bars of the
+    /// first section go on backwards.
+    pub fn next_bar_line(&self, beat: f64) -> f64 {
+        let section = self.section_of(beat);
+        let meter = self.meters()[section];
+        let length = meter.beats_per_bar();
+        let line = meter.beat + ((beat - SAME - meter.beat) / length).ceil() * length;
+        // A new section cuts the bar before it short.
+        let next = self.meters().get(section + 1);
+        next.map_or(line, |next| next.beat.min(line))
+    }
+
+    /// The last bar line at `beat` or before it.
+    pub fn last_bar_line(&self, beat: f64) -> f64 {
+        let meter = self.meter_at(beat);
+        let length = meter.beats_per_bar();
+        meter.beat + ((beat + SAME - meter.beat) / length).floor() * length
+    }
+
+    /// Where a bar begins, counted from zero as in [`Self::bar_at`].
+    pub fn bar_line(&self, bar: u32) -> f64 {
+        let mut left = f64::from(bar);
+        for pair in self.meters().windows(2) {
+            let length = pair[0].beats_per_bar();
+            let bars = ((pair[1].beat - pair[0].beat) / length - SAME).ceil();
+            if left < bars {
+                return pair[0].beat + left * length;
+            }
+            left -= bars;
+        }
+        let last = self.meters()[self.meters().len() - 1];
+        last.beat + left * last.beats_per_bar()
+    }
+
     /// Makes the beat next to `time_s` the "one" of a bar in its section. Neither
     /// beats nor cues move, only the counting changes.
     pub fn with_one_at(&self, time_s: f64) -> Result<Self, ModelError> {
@@ -173,6 +207,28 @@ impl TempoMap {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bar_lines_follow_every_section() {
+        // Bar lines at 0, 4, 6, 10, 14, 18, 21, 25, ...
+        let map = mix();
+        let lines = [0.0, 4.0, 6.0, 10.0, 14.0, 18.0, 21.0, 25.0, 29.0];
+        for (bar, line) in (0u32..).zip(lines) {
+            assert_eq!(map.bar_line(bar), line);
+            assert_eq!(map.bar_at(line).unwrap().bar, bar);
+            assert_eq!(
+                (map.last_bar_line(line), map.next_bar_line(line)),
+                (line, line)
+            );
+        }
+        for pair in lines.windows(2) {
+            let between = pair[0] + 0.7;
+            assert_eq!(map.last_bar_line(between), pair[0]);
+            assert_eq!(map.next_bar_line(between), pair[1]);
+        }
+        let before = (map.last_bar_line(-1.0), map.next_bar_line(-5.0));
+        assert_eq!(before, (-4.0, -4.0));
+    }
 
     /// 120 bpm from 1 s on, with a new one at beat 6 (4 s) and at beat 21 (11.5 s).
     fn mix() -> TempoMap {

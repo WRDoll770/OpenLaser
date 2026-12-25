@@ -91,32 +91,60 @@ pub(crate) enum Snap {
 }
 
 impl Snap {
-    /// Beats between two such places.
-    fn step(self, bar: f64) -> Option<f64> {
+    /// The nearest place, where `bars` are the bar lines of the song or the mix.
+    fn nearest(self, beat: f64, bars: Bars) -> f64 {
         match self {
-            Self::Off => None,
-            Self::Beat => Some(1.0),
-            Self::Bar => Some(bar),
+            Self::Off => beat,
+            Self::Beat => beat.round(),
+            Self::Bar => {
+                let (before, after) = (bars.last(beat), bars.next(beat));
+                if beat - before < after - beat {
+                    before
+                } else {
+                    after
+                }
+            }
         }
     }
 
-    fn nearest(self, beat: f64, bar: f64) -> f64 {
-        self.step(bar)
-            .map_or(beat, |step| (beat / step).round() * step)
+    /// The nearest place between `least` and `most`, if there is one.
+    fn within(self, beat: f64, bars: Bars, least: f64, most: f64) -> Option<f64> {
+        const LITTLE: f64 = 1e-6;
+        let (first, last) = match self {
+            Self::Off => (least, most),
+            Self::Beat => ((least - LITTLE).ceil(), (most + LITTLE).floor()),
+            Self::Bar => (bars.next(least), bars.last(most)),
+        };
+        let place = self.nearest(beat, bars).min(last).max(first);
+        (place >= least - LITTLE && place <= most + LITTLE).then_some(place)
+    }
+}
+
+/// The bar lines of a grid, for places that count in beats from `zero`.
+#[derive(Clone, Copy)]
+struct Bars<'a> {
+    map: &'a TempoMap,
+    zero: f64,
+}
+
+impl<'a> Bars<'a> {
+    /// For places that count from the first bar line of a song, as in [`Row`].
+    fn of_song(map: &'a TempoMap) -> Self {
+        let zero = map.meters()[0].beat;
+        Self { map, zero }
     }
 
-    /// The nearest place between `least` and `most`, if there is one.
-    fn within(self, beat: f64, bar: f64, least: f64, most: f64) -> Option<f64> {
-        const LITTLE: f64 = 1e-6;
-        let place = match self.step(bar) {
-            None => beat.min(most).max(least),
-            Some(step) => {
-                let first = ((least - LITTLE) / step).ceil();
-                let last = ((most + LITTLE) / step).floor();
-                (beat / step).round().min(last).max(first) * step
-            }
-        };
-        (place >= least - LITTLE && place <= most + LITTLE).then_some(place)
+    fn next(self, place: f64) -> f64 {
+        self.map.next_bar_line(place + self.zero) - self.zero
+    }
+
+    fn last(self, place: f64) -> f64 {
+        self.map.last_bar_line(place + self.zero) - self.zero
+    }
+
+    /// Beats in the bar around a place, unless a new "one" cuts it short.
+    fn length_at(self, place: f64) -> f64 {
+        self.map.meter_at(place + self.zero).beats_per_bar()
     }
 }
 
@@ -135,7 +163,10 @@ pub(crate) struct Held {
     /// Beat of the mix under the mouse at the beginning.
     pub from_beat: f64,
     pub map: TempoMap,
-    /// Beat of the mix on which the first bar line of the song lies.
+    /// The mix as it would be without this song and those after it. Its bar lines
+    /// stay where they are while the song moves.
+    pub map_before: TempoMap,
+    /// Beat of the mix on which the first bar line lies that is played of the song.
     pub origin: f64,
     pub before: Vec<Row>,
 }
@@ -162,7 +193,7 @@ pub(crate) fn moved(held: &Held, beats: f64, snap: Snap, maps: &[(&TempoMap, f64
                 None => (0.0, to - next),
             };
             let most = most.min(to - 1.0);
-            if let Some(new) = snap.within(from + beats, bar(map), least, most) {
+            if let Some(new) = snap.within(from + beats, Bars::of_song(map), least, most) {
                 row.from = new;
                 if before.is_some() {
                     row.overlap = (overlap - (new - from)).max(0.0);
@@ -173,8 +204,11 @@ pub(crate) fn moved(held: &Held, beats: f64, snap: Snap, maps: &[(&TempoMap, f64
             // On the lines of the mix, so that the beats of both songs meet.
             let at = held.origin;
             let least = at + overlap - free.min(to - from - next);
-            let bar = bar(maps[0].0);
-            if let Some(new) = snap.within(at + beats, bar, least, at + overlap) {
+            let bars = Bars {
+                map: &held.map_before,
+                zero: 0.0,
+            };
+            if let Some(new) = snap.within(at + beats, bars, least, at + overlap) {
                 row.overlap = (overlap - (new - at)).max(0.0);
             }
         }
@@ -182,7 +216,7 @@ pub(crate) fn moved(held: &Held, beats: f64, snap: Snap, maps: &[(&TempoMap, f64
         Part::End => {
             let least = from + (overlap + next).max(1.0);
             let most = song_end(duration_s, map).max(to);
-            if let Some(new) = snap.within(to + beats, bar(map), least, most) {
+            if let Some(new) = snap.within(to + beats, Bars::of_song(map), least, most) {
                 row.to = new;
             }
         }
@@ -196,8 +230,11 @@ fn bar(map: &TempoMap) -> f64 {
 
 /// Beats in the whole bars of a song, after its pick-up.
 fn whole_bars(duration_s: f64, map: &TempoMap) -> f64 {
-    let beats = map.beat_at(duration_s) - map.meters()[0].beat;
-    (beats / bar(map) + 0.05).floor().max(1.0) * bar(map)
+    let bars = Bars::of_song(map);
+    let beats = map.beat_at(duration_s) - bars.zero;
+    // The last bar may lack a little.
+    let end = bars.last(beats + 0.05 * bars.length_at(beats));
+    end.max(bar(map))
 }
 
 /// Last beat at which a song can be cut.
@@ -208,10 +245,11 @@ fn song_end(duration_s: f64, map: &TempoMap) -> f64 {
 
 /// Bar and beat, both counted from 1: "3" is where bar 3 begins, "3.2" its second
 /// beat and "3.2.50" half a beat later.
-fn place_text(beat: f64, bar: f64) -> String {
-    let hundredths = (beat * 100.0).round();
+fn place_text(place: f64, bars: Bars) -> String {
+    let hundredths = (place * 100.0).round();
     let (whole, rest) = ((hundredths / 100.0).floor(), hundredths % 100.0);
-    let (number, beat) = ((whole / bar).floor() + 1.0, whole % bar + 1.0);
+    let at = bars.map.bar_at(bars.zero + whole + 1e-6);
+    let (number, beat) = at.map_or((1, 1.0), |at| (at.bar + 1, at.beat_in_bar.floor() + 1.0));
     match (beat, rest) {
         (_, 1.0..) => format!("{number}.{beat}.{rest:02}"),
         (1.0, _) => format!("{number}"),
@@ -219,9 +257,9 @@ fn place_text(beat: f64, bar: f64) -> String {
     }
 }
 
-fn place_from(text: &str, bar: f64) -> Option<f64> {
+fn place_from(text: &str, bars: Bars) -> Option<f64> {
     let mut parts = text.trim().split('.').map(|p| p.trim().parse::<u32>().ok());
-    let number = f64::from(parts.next()??.checked_sub(1)?);
+    let number = parts.next()??.checked_sub(1)?;
     let beat = match parts.next() {
         Some(beat) => f64::from(beat?.checked_sub(1)?),
         None => 0.0,
@@ -230,15 +268,17 @@ fn place_from(text: &str, bar: f64) -> Option<f64> {
         Some(rest) => f64::from(rest?) / 100.0,
         None => 0.0,
     };
-    (beat < bar && rest < 1.0).then_some(number * bar + beat + rest)
+    let line = |bar| bars.map.bar_line(bar) - bars.zero;
+    let place = line(number) + beat;
+    (place < line(number.checked_add(1)?) && rest < 1.0).then_some(place + rest)
 }
 
 /// A field for a place in a song.
-fn place_field(value: &mut f64, bar: f64) -> DragValue<'_> {
+fn place_field<'a>(value: &'a mut f64, bars: Bars<'a>) -> DragValue<'a> {
     DragValue::new(value)
         .speed(0.1)
-        .custom_formatter(move |beat, _| place_text(beat, bar))
-        .custom_parser(move |text| place_from(text, bar))
+        .custom_formatter(move |beat, _| place_text(beat, bars))
+        .custom_parser(move |text| place_from(text, bars))
 }
 
 impl Row {
@@ -367,7 +407,7 @@ fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lanes: &[Lane], snap: Snap) 
     let mut edit = None;
     let lane = &lanes[i];
     let before = i.checked_sub(1).map(|i| &lanes[i]);
-    let bar = bar(lane.map);
+    let bars = Bars::of_song(lane.map);
     ui.spacing_mut().item_spacing.y = 3.0;
     ui.horizontal(|ui| {
         let bpm = lane.map.bpm_at(lane.duration_s / 2.0);
@@ -398,29 +438,34 @@ fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lanes: &[Lane], snap: Snap) 
         let label = ui.label("Takt");
         let last = song_end(lane.duration_s, lane.map).max(row.to);
         let hint = "Takt und Beat: 3.2 ist der zweite Beat in Takt 3";
-        let from = place_field(&mut row.from, bar).range(0.0..=row.to - 1.0);
+        let from = place_field(&mut row.from, bars).range(0.0..=row.to - 1.0);
         let from = ui.add(from).labelled_by(label.id).on_hover_text(hint);
         if from.changed() {
-            row.from = snap.nearest(row.from, bar);
+            row.from = snap.nearest(row.from, bars);
         }
         ui.label("bis vor");
-        let to = place_field(&mut row.to, bar).range(row.from + 1.0..=last);
+        let to = place_field(&mut row.to, bars).range(row.from + 1.0..=last);
         if ui.add(to).on_hover_text(hint).changed() {
-            row.to = snap.nearest(row.to, bar).min(last);
+            row.to = snap.nearest(row.to, bars).min(last);
         }
     });
     if i > 0 {
         ui.horizontal(|ui| {
             let label = ui.label("Übergang");
-            let mut bars = row.overlap / bar;
-            let field = DragValue::new(&mut bars)
+            let bar = bars.length_at(row.from);
+            let mut count = row.overlap / bar;
+            let field = DragValue::new(&mut count)
                 .range(0.0..=128.0)
                 .speed(0.05)
                 .max_decimals(2)
                 .suffix(" Takte");
             let field = ui.add(field).labelled_by(label.id);
             if field.changed() {
-                row.overlap = snap.nearest(bars * bar, bar);
+                row.overlap = match snap {
+                    Snap::Off => count * bar,
+                    Snap::Beat => (count * bar).round(),
+                    Snap::Bar => count.round() * bar,
+                };
             }
             field.on_hover_text("So lange läuft er zusammen mit dem Song davor");
             let known = before.is_some_and(|b| b.loudness.is_known()) && lane.loudness.is_known();
@@ -850,6 +895,7 @@ mod tests {
             from_x: 0.0,
             from_beat: 0.0,
             map: map.clone(),
+            map_before: map.clone(),
             origin: 168.0,
             before: rows.to_vec(),
         };
@@ -931,13 +977,65 @@ mod tests {
 
     #[test]
     fn places_are_written_as_bar_and_beat() {
+        let map = TempoMap::constant(120.0, 0.0).unwrap();
+        let bars = Bars::of_song(&map);
         for (beat, text) in [(0.0, "1"), (8.0, "3"), (9.0, "3.2"), (9.5, "3.2.50")] {
-            assert_eq!(place_text(beat, 4.0), text);
-            assert_eq!(place_from(text, 4.0), Some(beat));
+            assert_eq!(place_text(beat, bars), text);
+            assert_eq!(place_from(text, bars), Some(beat));
         }
         for wrong in ["", "0", "2.5", "2.0", "x"] {
-            assert_eq!(place_from(wrong, 4.0), None, "{wrong}");
+            assert_eq!(place_from(wrong, bars), None, "{wrong}");
         }
+        // Bar 2 has only two beats because of a new one.
+        let map = map.with_new_one(3.0).unwrap();
+        let bars = Bars::of_song(&map);
+        for (beat, text) in [(5.0, "2.2"), (6.0, "3"), (10.5, "4.1.50"), (15.0, "5.2")] {
+            assert_eq!(place_text(beat, bars), text);
+            assert_eq!(place_from(text, bars), Some(beat));
+        }
+        assert_eq!(place_from("2.3", bars), None);
+    }
+
+    #[test]
+    fn songs_snap_to_the_bars_of_each_section() {
+        // Bar lines at 0, 4, then at 6, 10, ... 198.
+        let map = TempoMap::constant(120.0, 0.0).unwrap();
+        let map = map.with_new_one(3.0).unwrap();
+        let maps = [(&map, 100.0); 2];
+        assert_eq!(whole_bars(100.0, &map), 198.0);
+        let row = Row {
+            song: SongId::new(),
+            from: 0.0,
+            to: 198.0,
+            overlap: 16.0,
+            volume: 100,
+            by_stems: false,
+        };
+        let held = |row_index, part, from: f64| {
+            let mut before = vec![row; 2];
+            before[1].from = from;
+            Held {
+                row: row_index,
+                part,
+                from_x: 0.0,
+                from_beat: 0.0,
+                map: map.clone(),
+                map_before: map.clone(),
+                origin: 182.0 + Bars::of_song(&map).next(from) - from,
+                before,
+            }
+        };
+        let pull = |held: Held, beats| moved(&held, beats, Snap::Bar, &maps)[held.row];
+        // Cut on the lines of its own section.
+        assert_eq!(pull(held(0, Part::Start, 0.0), 4.8).from, 4.0);
+        assert_eq!(pull(held(0, Part::Start, 0.0), 5.2).from, 6.0);
+        assert_eq!(pull(held(0, Part::Start, 0.0), 8.8).from, 10.0);
+        assert_eq!(pull(held(0, Part::End, 0.0), -9.0).to, 190.0);
+        // Moved on those of the song before.
+        assert_eq!(pull(held(1, Part::Middle, 0.0), 4.9).overlap, 12.0);
+        // It begins one beat before a bar line, which is what has to fit.
+        assert_eq!(pull(held(1, Part::Middle, 5.0), 3.2).overlap, 13.0);
+        assert_eq!(pull(held(1, Part::Middle, 5.0), 0.1).overlap, 17.0);
     }
 
     #[test]
