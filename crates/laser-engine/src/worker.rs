@@ -169,6 +169,10 @@ impl Worker {
             self.counters.simplified_frames.fetch_add(1, Relaxed);
         }
         self.rehearsal.follow(&self.guard);
+        // Until songs can say otherwise.
+        for guard in [&mut self.guard, &mut self.rehearsal] {
+            guard.set_dimmer(1.0);
+        }
         let (frame, fault) = self.guard.check(raw, &self.config, !armed, start_s);
         if fault {
             self.counters.safety_faults.fetch_add(1, Relaxed);
