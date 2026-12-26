@@ -12,7 +12,7 @@ use laser_engine::{EngineError, LIVE_SLOTS, LaserEngine, Show};
 use midi_sync::{Event, InputInfo, Message, MidiInputs, MidiOutputs, Note};
 use show_control::{Rig, ShowControl, ShowError, Trigger};
 
-use crate::file_dialog::escape_in_dialog;
+use crate::file_dialog::DialogEscape;
 use crate::separation::StemFolder;
 use crate::timecode::{TimecodeInput, follow_timecode};
 
@@ -383,6 +383,7 @@ impl Drop for ShowThread {
 }
 
 fn run(control: &SharedControl, incoming: &Receiver<Input>) {
+    let mut escape = DialogEscape::default();
     loop {
         match incoming.recv_timeout(TICK) {
             Ok(Input::Midi(event)) => handle_midi(&mut control.lock(), event),
@@ -392,7 +393,7 @@ fn run(control: &SharedControl, incoming: &Receiver<Input>) {
         let mut control = control.lock();
         control.rig.poll();
         let now_s = control.rig.engine.epoch().elapsed().as_secs_f64();
-        if escape_in_dialog() {
+        if escape.is_down() {
             control.rig.engine.blackout();
         }
         end_timed(&mut control, now_s);

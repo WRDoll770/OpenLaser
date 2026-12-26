@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
 
 use storage::{BACKUP_EXTENSION, PACKAGE_EXTENSION};
 
@@ -65,28 +66,55 @@ impl Drop for Showing {
     }
 }
 
+/// How long Escape still counts after the dialog lost the keyboard.
+const LINGER: Duration = Duration::from_millis(100);
+
 /// The dialog has the keyboard while it is open, so the window never hears of
 /// the Escape key. This one asks the keyboard itself. The space bar is left
 /// alone, because it belongs to file names there.
-pub fn escape_in_dialog() -> bool {
-    SHOWING.load(Relaxed) > 0 && escape_is_down()
+#[derive(Default)]
+pub struct DialogEscape {
+    /// When a dialog last had the keyboard.
+    in_dialog: Option<Instant>,
 }
 
-/// Any thread may ask. Keys pressed in other programs do not count.
+impl DialogEscape {
+    /// To be asked all the time, by any thread. Keys pressed in other programs do
+    /// not count.
+    pub fn is_down(&mut self) -> bool {
+        let in_dialog = SHOWING.load(Relaxed) > 0 && is_in_front();
+        self.check(in_dialog, Instant::now(), escape_is_down)
+    }
+
+    /// Escape also closes the dialog, which may be gone before anybody has asked
+    /// for the key.
+    fn check(&mut self, in_dialog: bool, now: Instant, is_down: impl FnOnce() -> bool) -> bool {
+        if in_dialog {
+            self.in_dialog = Some(now);
+        }
+        self.in_dialog
+            .is_some_and(|last| now.duration_since(last) < LINGER)
+            && is_down()
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn escape_is_down() -> bool {
-    use objc2_app_kit::NSRunningApplication;
     use objc2_core_graphics::{CGEventSource, CGEventSourceStateID};
 
     const ESCAPE: u16 = 53;
     CGEventSource::key_state(CGEventSourceStateID::CombinedSessionState, ESCAPE)
-        && NSRunningApplication::currentApplication().isActive()
 }
 
-/// Any thread may ask. Keys pressed in other programs do not count.
+/// Whether OpenLaser is the program with the keyboard.
+#[cfg(target_os = "macos")]
+fn is_in_front() -> bool {
+    objc2_app_kit::NSRunningApplication::currentApplication().isActive()
+}
+
 #[cfg(windows)]
 fn escape_is_down() -> bool {
-    winsafe::GetAsyncKeyState(winsafe::co::VK::ESCAPE) && is_in_front()
+    winsafe::GetAsyncKeyState(winsafe::co::VK::ESCAPE)
 }
 
 /// Whether the window with the keyboard is one of ours. Dialogs are.
@@ -100,6 +128,11 @@ fn is_in_front() -> bool {
 /// button has to do while a dialog is open.
 #[cfg(not(any(target_os = "macos", windows)))]
 fn escape_is_down() -> bool {
+    false
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn is_in_front() -> bool {
     false
 }
 
@@ -249,16 +282,31 @@ mod tests {
         let asked = std::thread::spawn(|| {
             let _showing = Showing::new();
             assert!(SHOWING.load(Relaxed) > 0);
-            escape_in_dialog()
+            // Also if no window of the test is in front.
+            DialogEscape::default().is_down() || escape_is_down()
         });
         assert!(!asked.join().unwrap());
+    }
+
+    #[test]
+    fn escape_counts_although_it_has_closed_the_dialog() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut escape = DialogEscape::default();
+        // Pressed in another program, without a dialog.
+        assert!(!escape.check(false, at(0), || true));
+
+        assert!(!escape.check(true, at(5), || false));
+        assert!(escape.check(false, at(20), || true));
+
+        // Later it belongs to somebody else again.
+        assert!(!escape.check(false, at(500), || true));
     }
 
     #[cfg(windows)]
     mod windows {
         use std::process::Command;
         use std::thread::sleep;
-        use std::time::{Duration, Instant};
 
         use winsafe::{HwKbMouse, KEYBDINPUT, SendInput, co};
 
@@ -286,9 +334,10 @@ mod tests {
         fn tap() -> bool {
             let watch = std::thread::spawn(|| {
                 let start = Instant::now();
+                let mut escape = DialogEscape::default();
                 let mut seen = false;
                 while start.elapsed() < Duration::from_millis(500) {
-                    seen |= escape_in_dialog();
+                    seen |= escape.is_down();
                     sleep(Duration::from_millis(5));
                 }
                 seen
@@ -306,7 +355,7 @@ mod tests {
             until("the dialog does not come to the front", is_in_front);
             // Until it listens to keys.
             sleep(Duration::from_millis(500));
-            assert!(!escape_in_dialog());
+            assert!(!DialogEscape::default().is_down());
             dialog
         }
 
