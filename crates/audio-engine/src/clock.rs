@@ -105,12 +105,14 @@ impl TransportTracker {
         self.last
     }
 
-    /// The sound card is gone: the music stands still.
-    pub fn stop(&mut self) -> Option<Transport> {
-        if !self.last.playing {
+    /// Without the sound card, or until another song is there, the music stands still
+    /// at a place.
+    pub fn stop(&mut self, song_s: f64) -> Option<Transport> {
+        if !self.last.playing && self.last.song_s == song_s {
             return None;
         }
         self.last.playing = false;
+        self.last.song_s = song_s;
         Some(self.last)
     }
 }
