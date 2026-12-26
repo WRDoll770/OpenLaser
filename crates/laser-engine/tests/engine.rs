@@ -4,7 +4,8 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use core_model::{
-    Color, DriverSettings, Effects, Geometry, InterfaceConfig, Point, Shape, Targets, VectorPath,
+    BlockedArea, Color, DriverSettings, Effects, Geometry, InterfaceConfig, Point, Shape, Targets,
+    VectorPath,
 };
 use laser_engine::{DriverRegistry, EngineError, LaserEngine, SimulatedDevice};
 
@@ -49,11 +50,19 @@ fn several_interfaces_run_independently_and_need_arming() {
     let configs = ["left", "middle", "right"].map(InterfaceConfig::new);
     for (config, device) in configs.iter().zip(&devices) {
         engine
-            .add_interface(config.clone(), Box::new(device.clone()))
+            .add_interface(
+                config.clone(),
+                BlockedArea::default(),
+                Box::new(device.clone()),
+            )
             .unwrap();
     }
     assert_eq!(
-        engine.add_interface(configs[0].clone(), Box::new(SimulatedDevice::default())),
+        engine.add_interface(
+            configs[0].clone(),
+            BlockedArea::default(),
+            Box::new(SimulatedDevice::default())
+        ),
         Err(EngineError::AlreadyRunning)
     );
 
@@ -85,7 +94,11 @@ fn several_interfaces_run_independently_and_need_arming() {
         .live_on(1, beam_fan(), Effects::default(), &Targets::All)
         .unwrap();
     engine
-        .add_interface(late.clone(), Box::new(device.clone()))
+        .add_interface(
+            late.clone(),
+            BlockedArea::default(),
+            Box::new(device.clone()),
+        )
         .unwrap();
     wait_until(|| engine.preview(late.id).iter().any(|p| p.color.is_lit()));
     assert!(lit_frames(&device) > 0);
@@ -100,6 +113,20 @@ fn several_interfaces_run_independently_and_need_arming() {
     assert!(device.stop_count() >= 1, "what was queued is discarded");
     let mut shown = engine.preview(late.id).iter();
     assert!(shown.any(|p| p.color.is_lit()), "but can be seen here");
+
+    // What is blocked while it runs goes dark, on this interface only.
+    engine.arm();
+    engine.block(late.id, BlockedArea::everything()).unwrap();
+    wait_until(|| engine.preview(late.id).iter().all(|p| !p.color.is_lit()));
+    let lit = lit_frames(&device);
+    wait_for_frames(&device);
+    assert_eq!(lit_frames(&device), lit);
+    let others = lit_frames(&devices[0]);
+    wait_until(|| lit_frames(&devices[0]) > others + 5);
+    assert_eq!(
+        engine.block(InterfaceConfig::new("x").id, BlockedArea::default()),
+        Err(EngineError::NotRunning)
+    );
 
     engine.remove_interface(configs[0].id).unwrap();
     assert!(devices[0].stop_count() >= 1, "removed interface goes dark");

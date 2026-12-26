@@ -1,4 +1,6 @@
-use core_model::{Color, InterfaceConfig, Point, SafetyZone};
+use std::sync::Arc;
+
+use core_model::{BlockedArea, Color, InterfaceConfig, Point, SafetyZone};
 
 use crate::frame::{DelayLine, LaserPoint, MAX_FRAME_POINTS};
 
@@ -42,20 +44,29 @@ pub(crate) struct SafetyGuard {
     /// Checked colours still waiting for the mirrors.
     pending: DelayLine<Color>,
     last: Point,
+    /// Dark whatever the settings of the interface say.
+    blocked: Arc<BlockedArea>,
     /// See [`Self::set_dimmer`].
     dimmer: f32,
 }
 
 impl SafetyGuard {
-    pub fn new() -> Self {
+    pub fn new(blocked: Arc<BlockedArea>) -> Self {
         Self {
             points: Vec::with_capacity(MAX_FRAME_POINTS),
             exposure: vec![0.0; GRID * GRID],
             allowance: vec![1.0; GRID * GRID],
             pending: DelayLine::new(Color::BLACK),
             last: Point::default(),
+            blocked,
             dimmer: 1.0,
         }
+    }
+
+    /// Counts from the next frame on. The caller keeps a reference to the old area,
+    /// so that it is not freed here.
+    pub fn block(&mut self, blocked: Arc<BlockedArea>) {
+        self.blocked = blocked;
     }
 
     /// Where the galvos will be once everything checked so far has been played.
@@ -99,9 +110,7 @@ impl SafetyGuard {
                 }
             } else {
                 self.limit_master(config.safety.max_intensity);
-                for zone in &config.safety.zones {
-                    self.limit_zone(zone);
-                }
+                self.limit_zones(config);
                 self.limit_exposure(config.safety.max_spot_exposure);
                 self.dim();
                 self.delay_colors(config);
@@ -142,9 +151,17 @@ impl SafetyGuard {
             p.color = self.pending.push(p.color, delay);
         }
         if delay > 0 {
-            for zone in &config.safety.zones {
-                self.limit_zone(zone);
-            }
+            self.limit_zones(config);
+        }
+    }
+
+    fn limit_zones(&mut self, config: &InterfaceConfig) {
+        for zone in &config.safety.zones {
+            self.limit_where(zone.max_intensity, |from, to| touches(zone, from, to));
+        }
+        let blocked = self.blocked.clone();
+        if !blocked.is_empty() {
+            self.limit_where(0.0, |from, to| blocked.crosses(from, to));
         }
     }
 
@@ -177,14 +194,14 @@ impl SafetyGuard {
     /// Also catches lines that cross a zone between two points outside of it.
     /// Both ends are dimmed, because colour and position are never perfectly
     /// aligned on real hardware.
-    fn limit_zone(&mut self, zone: &SafetyZone) {
+    fn limit_where(&mut self, max: f32, touches: impl Fn(Point, Point) -> bool) {
         let mut from = self.last;
         for i in 0..self.points.len() {
             let to = self.points[i].pos;
-            if touches(zone, from, to) {
-                self.points[i].color = capped(self.points[i].color, zone.max_intensity);
+            if touches(from, to) {
+                self.points[i].color = capped(self.points[i].color, max);
                 if i > 0 {
-                    self.points[i - 1].color = capped(self.points[i - 1].color, zone.max_intensity);
+                    self.points[i - 1].color = capped(self.points[i - 1].color, max);
                 }
             }
             from = to;
@@ -304,7 +321,7 @@ mod tests {
     fn standing_beam_is_dimmed_to_the_exposure_limit() {
         let mut c = config();
         c.safety.max_spot_exposure = 0.1;
-        let mut guard = SafetyGuard::new();
+        let mut guard = SafetyGuard::new(Arc::default());
         for count in [1, 10, 1000] {
             let raw = vec![lit(0.0, 0.0); count];
             let (frame, fault) = guard.check(&raw, &c, false, 0.0);
@@ -321,7 +338,7 @@ mod tests {
         c.safety.max_spot_exposure = 0.1;
         c.safety.max_intensity = 0.5;
         let level = |raw: &[LaserPoint], dimmer: f32| {
-            let mut guard = SafetyGuard::new();
+            let mut guard = SafetyGuard::new(Arc::default());
             guard.set_dimmer(dimmer);
             let (frame, fault) = guard.check(raw, &c, false, 0.0);
             assert!(!fault);
@@ -348,7 +365,7 @@ mod tests {
         c.safety.max_spot_exposure = 0.05;
         // A line that gets slower and slower: neighbouring spots differ a lot.
         let raw: Vec<_> = (0..200).map(|i| lit(1.0 - 0.97f32.powi(i), 0.0)).collect();
-        let mut guard = SafetyGuard::new();
+        let mut guard = SafetyGuard::new(Arc::default());
         let (frame, fault) = guard.check(&raw, &c, false, 0.0);
         assert!(!fault);
         let mut grid = vec![0.0; GRID * GRID];
@@ -376,7 +393,7 @@ mod tests {
             max_intensity: 0.0,
             margin: 0.0,
         });
-        let mut guard = SafetyGuard::new();
+        let mut guard = SafetyGuard::new(Arc::default());
         let (frame, _) = guard.check(&line(), &c, false, 0.0);
         let dark: Vec<f32> = frame
             .points()
@@ -402,7 +419,7 @@ mod tests {
             max_intensity: 0.2,
             margin: 0.15,
         });
-        let mut guard = SafetyGuard::new();
+        let mut guard = SafetyGuard::new(Arc::default());
         let (frame, _) = guard.check(&line(), &c, false, 0.0);
         assert!(frame.points().iter().all(|p| p.color.level() <= 0.2001));
     }
@@ -411,7 +428,7 @@ mod tests {
     fn light_follows_the_mirrors_across_frames() {
         let mut c = config();
         c.scanner.color_delay_us = 200.0; // 6 points at 30 kpps
-        let mut guard = SafetyGuard::new();
+        let mut guard = SafetyGuard::new(Arc::default());
         let mut raw = line();
         for p in &mut raw[..20] {
             p.color = Color::BLACK;
@@ -435,7 +452,7 @@ mod tests {
     fn blackout_also_drops_delayed_light() {
         let mut c = config();
         c.scanner.color_delay_us = 500.0;
-        let mut guard = SafetyGuard::new();
+        let mut guard = SafetyGuard::new(Arc::default());
         guard.check(&line(), &c, false, 0.0);
         let rest = [LaserPoint {
             pos: Point::new(1.0, 0.0),
@@ -463,7 +480,7 @@ mod tests {
             max_intensity: 0.0,
             margin: 0.0,
         });
-        let mut guard = SafetyGuard::new();
+        let mut guard = SafetyGuard::new(Arc::default());
         let (frame, _) = guard.check(&line(), &c, false, 0.0);
         let points = frame.points();
         for (i, p) in points.iter().enumerate().filter(|(_, p)| p.color.is_lit()) {
@@ -474,9 +491,45 @@ mod tests {
     }
 
     #[test]
+    fn blocked_area_is_dark_whatever_the_zones_allow() {
+        // A single cell, and a border as wide as one: narrower than the steps of
+        // the line.
+        let column = BlockedArea::cell(Point::new(0.51, 0.0)).1;
+        let mut area = BlockedArea::default();
+        for row in 0..BlockedArea::CELLS {
+            area.block(row, (column, column));
+        }
+        for delay_us in [0.0, 200.0] {
+            let mut c = config();
+            c.scanner.color_delay_us = delay_us;
+            let mut guard = SafetyGuard::new(Arc::new(area.clone()));
+            let (frame, fault) = guard.check(&line(), &c, false, 0.0);
+            assert!(!fault);
+            let points = frame.points();
+            let delay = c.scanner.color_delay_points();
+            assert!(points.iter().any(|p| p.color.is_lit()));
+            for i in 1..points.len() {
+                // Where it is sent, and where it appears.
+                for at in [Some(i), i.checked_sub(delay)] {
+                    let Some(at) = at.filter(|at| *at > 0) else {
+                        continue;
+                    };
+                    if points[i].color.is_lit() {
+                        assert!(!area.crosses(points[at - 1].pos, points[at].pos), "{i}");
+                    }
+                }
+            }
+            guard.block(Arc::new(BlockedArea::everything()));
+            let back: Vec<_> = line().into_iter().rev().collect();
+            let (frame, _) = guard.check(&back, &c, false, 0.0);
+            assert!(frame.points().iter().all(|p| !p.color.is_lit()));
+        }
+    }
+
+    #[test]
     fn bad_frames_become_darkness_and_the_next_good_one_plays() {
         let c = config();
-        let mut guard = SafetyGuard::new();
+        let mut guard = SafetyGuard::new(Arc::default());
         for bad in [
             vec![],
             vec![lit(f32::NAN, 0.0)],
