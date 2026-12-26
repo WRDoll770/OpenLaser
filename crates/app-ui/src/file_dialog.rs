@@ -335,11 +335,18 @@ mod tests {
             let watch = std::thread::spawn(|| {
                 let start = Instant::now();
                 let mut escape = DialogEscape::default();
-                let mut seen = false;
+                let (mut seen, mut old, mut trace) = (false, false, Vec::new());
                 while start.elapsed() < Duration::from_millis(500) {
+                    let (key, showing) = (escape_is_down(), SHOWING.load(Relaxed));
+                    let front = is_in_front();
+                    old |= key && showing > 0 && front;
+                    if key {
+                        trace.push((start.elapsed().as_millis(), showing, front));
+                    }
                     seen |= escape.is_down();
                     sleep(Duration::from_millis(5));
                 }
+                println!("TAP old={old} new={seen} {trace:?}");
                 seen
             });
             sleep(Duration::from_millis(100));
