@@ -164,8 +164,9 @@ impl TempoMap {
             if let Some(end) = end {
                 let last = markers[markers.len() - 1];
                 // The last beat of a section only fills the gap to the next one
-                // and says nothing about the tempo.
-                if markers.len() > 1 && last.beat >= end - 1.0 - SAME {
+                // and says nothing about the tempo. Within that beat the tempo only
+                // changes if it was meant to.
+                if markers.len() > 1 && (last.beat - (end - 1.0)).abs() <= SAME {
                     markers.pop();
                     let before = markers[markers.len() - 1];
                     tail_bpm = (last.beat - before.beat) / (last.time_s - before.time_s) * 60.0;
@@ -371,5 +372,23 @@ mod tests {
         let map = old.with_section(0, |s| s.steady(Some(150.0))).unwrap();
         let starts: Vec<_> = map.meters().iter().map(|m| m.beat).collect();
         assert_eq!(starts, [0.0, 11.0, 19.0, 27.0]);
+    }
+
+    #[test]
+    fn new_one_moves_no_beat_when_the_tempo_changes_between_beats() {
+        // Half the tempo puts the changes at 3.5 and 6.25 beats.
+        let at = |beat, time_s| WarpMarker { beat, time_s };
+        let markers = vec![at(0.0, 0.0), at(7.0, 3.5), at(12.5, 7.0)];
+        let one = TempoMap::constant(120.0, 0.0).unwrap().meters().to_vec();
+        let map = TempoMap::new(markers, 90.0, one).unwrap();
+        let old = map.with_tempo_times(0.5).unwrap();
+        for beat in [4.0, 7.0] {
+            let map = old.with_new_one(old.time_at(beat)).unwrap();
+            assert_eq!(map.meters()[1].beat, beat);
+            for i in 0..=120 {
+                let time_s = f64::from(i) * 0.1;
+                close(map.beat_at(time_s), old.beat_at(time_s));
+            }
+        }
     }
 }
