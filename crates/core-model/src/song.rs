@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::{LaserCue, Mix, ModelError, SongId, StemCurve, StemMix, TempoMap, ensure};
+use crate::{
+    Command, CueId, LaserCue, Mix, ModelError, RemovedCue, SongId, StemCurve, StemMix, TempoMap,
+    ensure,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -40,6 +43,9 @@ pub struct Song {
     pub tempo_map: Option<TempoMap>,
     #[serde(default)]
     pub cues: Vec<LaserCue>,
+    /// Cues of its songs that a mix does not take over any more.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed_cues: Vec<RemovedCue>,
     /// How the audio file was made, if it is a mix of other songs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix: Option<Mix>,
@@ -65,6 +71,7 @@ impl Song {
             stem_curves: Vec::new(),
             tempo_map: None,
             cues: Vec::new(),
+            removed_cues: Vec::new(),
             mix: None,
             mix_grid: None,
             timecode_start_s: None,
@@ -114,7 +121,27 @@ impl Song {
         for point in song.stem_curves.iter_mut().flat_map(|c| &mut c.points) {
             point.beat = moved(point.beat);
         }
+        for cue in &mut song.removed_cues {
+            cue.beat = moved(cue.beat);
+        }
         song
+    }
+
+    /// Removes one of the cues. A mix remembers it, so that the cue does not come
+    /// back from its song when the mix is computed again.
+    pub fn command_without_cue(&self, id: CueId) -> Command {
+        let cue = self.cues.iter().find(|c| c.id == id);
+        let origin = cue.and_then(|cue| Some((cue.origin?, cue.start_beat)));
+        let Some((origin, beat)) = origin.filter(|_| self.mix.is_some()) else {
+            return Command::RemoveCue {
+                song: self.id,
+                cue: id,
+            };
+        };
+        let mut song = self.clone();
+        song.cues.retain(|c| c.id != id);
+        song.removed_cues.push(RemovedCue { origin, beat });
+        Command::PutSong(Box::new(song))
     }
 
     pub fn validate(&self) -> Result<(), ModelError> {

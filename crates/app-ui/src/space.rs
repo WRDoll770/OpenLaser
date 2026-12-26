@@ -379,7 +379,7 @@ pub struct Space {
     camera: Camera,
     /// Where the picture is in the window.
     shown: Rect,
-    selected: BTreeSet<LaserId>,
+    pub(crate) selected: BTreeSet<LaserId>,
     held: Option<Held>,
     /// Where a frame around several lasers begins that is being drawn.
     frame_from: Option<Pos2>,

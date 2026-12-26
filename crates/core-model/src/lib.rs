@@ -23,7 +23,7 @@ mod timecode;
 mod transport;
 
 pub use control::{MidiBinding, MidiSettings, SendTimecode, ShowAction};
-pub use cue::{CueNote, CueOrigin, LaserCue, Targets};
+pub use cue::{CueNote, CueOrigin, LaserCue, RemovedCue, Targets};
 pub use effects::{Effects, Lfo, Param, ResolvedEffects, Strobe, Waveform};
 pub use geometry::{Color, Geometry, Point, Shape, VectorPath};
 pub use ids::{CueId, InterfaceId, LaserId, ShapeId, SongId};

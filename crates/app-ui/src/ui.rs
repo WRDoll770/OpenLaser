@@ -93,6 +93,15 @@ impl App {
         }
         self.keyboard(ui);
         let top = Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        let mut bottom = top.response.rect.bottom();
+        // In a line of its own: in the top bar there is no room for long texts.
+        // Locked, it waits: it may name songs, and somebody else could close it.
+        if !self.session.lock().is_locked()
+            && let Some(error) = self.session.error.clone()
+        {
+            let line = Panel::top("error").show(ui, |ui| self.error_line(ui, &error));
+            bottom = line.response.rect.bottom();
+        }
         if let Some(problem) = self.session.save_problem() {
             let text = format!("Änderungen werden nicht gespeichert. {problem}");
             Panel::top("unsaved").show(ui, |ui| {
@@ -118,6 +127,7 @@ impl App {
                 self.shapes(ui);
             });
         });
+        let lasers = self.space.selected.clone();
         Panel::right("settings").default_size(330.0).show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| self.settings(ui));
         });
@@ -128,12 +138,16 @@ impl App {
                 .show(ui, |ui| self.draw_panel(ui));
         }
         egui::CentralPanel::default().show(ui, |ui| self.stage_view(ui));
-        self.midi_window(ui, top.response.rect.bottom());
-        self.mix_window(ui, top.response.rect.bottom());
-        self.stem_window(ui, top.response.rect.bottom());
-        self.timecode_window(ui, top.response.rect.bottom());
-        self.assistant_window(ui, top.response.rect.bottom());
-        self.login_window(ui, top.response.rect.bottom());
+        // Otherwise the delete key would still remove the cue selected before.
+        if self.space.selected != lasers && !self.space.selected.is_empty() {
+            self.cues.deselect();
+        }
+        self.midi_window(ui, bottom);
+        self.mix_window(ui, bottom);
+        self.stem_window(ui, bottom);
+        self.timecode_window(ui, bottom);
+        self.assistant_window(ui, bottom);
+        self.login_window(ui, bottom);
 
         // An edit ends when mouse and keyboard let go of the control.
         let ctx = ui.ctx();
@@ -210,7 +224,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let shut = self.session.lock().is_locked();
             let armed = self.session.control().rig.engine.is_armed();
             let button = |text: &str, fill| {
@@ -266,15 +280,19 @@ impl App {
                 self.assistant_button(ui);
                 self.lock_button(ui);
             }
-            if let Some(error) = self.session.error.clone() {
-                ui.separator();
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                if ui.button("Verstanden").clicked() {
-                    self.session.error = None;
-                }
-            }
         });
         ui.add_space(4.0);
+    }
+
+    fn error_line(&mut self, ui: &mut Ui, error: &str) {
+        ui.horizontal(|ui| {
+            // First, so that it is always there to be clicked.
+            if ui.button("Verstanden").clicked() {
+                self.session.error = None;
+            }
+            let text = RichText::new(error).color(ui.visuals().error_fg_color);
+            ui.add(egui::Label::new(text).wrap());
+        });
     }
 
     fn library_menu(&mut self, ui: &mut Ui) {
@@ -790,6 +808,7 @@ pub(crate) mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
 
     use super::*;
+    use crate::login::Login;
 
     impl App {
         /// One turn of a visible window, in the order of eframe.
@@ -851,6 +870,32 @@ pub(crate) mod tests {
         assert_eq!(lit(&mut h), [true, true]);
         click(&mut h, "Tunnel");
         assert_eq!(lit(&mut h), [false, false]);
+    }
+
+    #[test]
+    fn long_errors_and_small_windows_leave_every_button_in_reach() {
+        let mut h = harness();
+        h.set_size(Vec2::new(900.0, 560.0));
+        h.state_mut().session.error = Some("Ein langer Fehler. ".repeat(20));
+        h.run_steps(3);
+        for label in ["Verstanden", "KI-Zugang", "Library", "Sperre"] {
+            let place = h.get_by_label(label).rect();
+            assert!(place.right() <= 900.0, "{label}: {place}");
+        }
+        // Nobody but the user gets to read it or to close it.
+        let (login, _) = Login::new("Erika", "geheim").unwrap();
+        let session = &mut h.state_mut().session;
+        session.with_lock(|lock| {
+            lock.set_login(Some(login));
+            lock.lock();
+        });
+        h.run_steps(3);
+        assert!(h.query_by_label("Verstanden").is_none());
+        let session = &mut h.state_mut().session;
+        session.with_lock(|lock| lock.unlock("Erika".into()));
+        h.run_steps(3);
+        click(&mut h, "Verstanden");
+        assert_eq!(h.state().session.error, None);
     }
 
     #[test]

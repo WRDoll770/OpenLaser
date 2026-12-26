@@ -673,6 +673,9 @@ fn draw_beats(
     duration_s: f64,
     line: impl Fn(f32, f32, Stroke),
 ) {
+    if view.rect.width() < 1.0 {
+        return; // No distance between lines would ever be wide enough.
+    }
     let from = map.beat_at(view.from_s.max(0.0)).ceil() as i64;
     let to = map.beat_at(view.to_s.min(duration_s)).floor() as i64;
     let per_beat = view.rect.width() / (to - from).max(1) as f32;

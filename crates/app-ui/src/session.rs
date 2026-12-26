@@ -123,7 +123,8 @@ pub struct Session {
     drawing: Option<Shape>,
     look: LiveLook,
     imports: (Sender<Imported>, Receiver<Imported>),
-    importing: usize,
+    /// Files that are still being read.
+    importing: Vec<PathBuf>,
     /// Where the audio of imported song packages goes; none without a library.
     audio_dir: Option<PathBuf>,
     /// Finished exports: title and result.
@@ -164,7 +165,8 @@ type Exported = (String, Result<(), PackageError>);
 
 /// A mix that is being rendered.
 pub(crate) struct MixJob {
-    /// The finished song, except for its length.
+    /// The finished song, except for its length and what was done in the old mix by
+    /// hand.
     pub song: Song,
     /// It takes the place of an existing one.
     replaces: bool,
@@ -224,12 +226,7 @@ impl Session {
                 }
                 session.remove_old_mixes();
                 // Whatever was not finished last time.
-                let songs: Vec<_> = session.project().songs.keys().copied().collect();
-                for id in songs {
-                    if session.wants_tempo(id) {
-                        session.analyze(id, false);
-                    }
-                }
+                session.find_missing_tempos();
                 session
             }
             Err(error) => Self::unsaved(&error.to_string()),
@@ -260,7 +257,7 @@ impl Session {
                 strobe: false,
             },
             imports: channel(),
-            importing: 0,
+            importing: Vec::new(),
             audio_dir: None,
             exports: channel(),
             exporting: 0,
@@ -326,7 +323,7 @@ impl Session {
         if files.is_empty() {
             return;
         }
-        self.importing += files.len();
+        self.importing.extend(files.iter().cloned());
         let results = self.imports.0.clone();
         let audio_dir = self.audio_dir.clone();
         std::thread::spawn(move || {
@@ -522,7 +519,16 @@ impl Session {
         });
     }
 
-    /// The mix as a song, except for its file and its length, and its sound.
+    /// What was made in the mix itself stays. The sound follows the songs alone.
+    fn with_edits(&self, song: Song, edits: Option<SongId>) -> Song {
+        match edits.and_then(|id| self.project().songs.get(&id)) {
+            Some(old) => song.with_edits_of(old, self.computed_grid(old)),
+            None => song,
+        }
+    }
+
+    /// The mix as a song, except for its file, its length and what was done in the
+    /// old mix by hand, and its sound.
     fn planned_song(
         &self,
         title: String,
@@ -544,7 +550,6 @@ impl Session {
             })
         };
         let inputs = parts.iter().enumerate().map(input).collect::<Option<_>>()?;
-        let old = edits.and_then(|id| songs.get(&id));
         let song = Song {
             id: edits.unwrap_or_else(SongId::new),
             analysis: AnalysisState::Ready,
@@ -553,11 +558,6 @@ impl Session {
             mix: Some(mix.clone()),
             mix_grid: Some(map.clone()),
             ..Song::new(title, "", 1.0)
-        };
-        // What was made in the mix itself stays. The sound follows the songs alone.
-        let song = match old {
-            Some(old) => song.with_edits_of(old, self.computed_grid(old)),
-            None => song,
         };
         let sound = MixSound {
             mix,
@@ -587,6 +587,7 @@ impl Session {
         let Some((song, sound)) = self.planned_song(title, mix, map, edits) else {
             return;
         };
+        let song = self.with_edits(song, edits);
         self.listening = Some((id, format!("{} (Vorhören)", song.title)));
         let mut project = self.project().clone();
         project.songs.insert(id, Song { id, ..song });
@@ -610,10 +611,14 @@ impl Session {
         let Some(job) = self.mix.take() else { return };
         match result {
             Ok(Some(duration_s)) => {
-                let mut song = Song {
+                let song = Song {
                     duration_s,
                     ..job.song.clone()
                 };
+                // Only now, because the old mix may have been changed meanwhile.
+                let mut song = self.with_edits(song, Some(job.song.id));
+                let shapes = &self.project().shapes;
+                song.cues.retain(|cue| shapes.contains_key(&cue.shape));
                 // What was entered for the mix is not part of its recipe.
                 if let Some(old) = self.project().songs.get(&song.id) {
                     song.artist.clone_from(&old.artist);
@@ -624,7 +629,7 @@ impl Session {
                 // Removed in the meantime, so nobody wants it any more.
                 if !job.replaces || self.project().songs.contains_key(&song.id) {
                     let id = song.id;
-                    self.execute(Command::PutSong(Box::new(song)));
+                    self.execute_in_background(Command::PutSong(Box::new(song)));
                     self.reload(id);
                 }
             }
@@ -639,7 +644,13 @@ impl Session {
         self.failures.push(reason.clone());
         let old = self.failures.len().saturating_sub(KEEP);
         self.failures.drain(..old);
-        self.error = Some(reason);
+        // Of several broken files each one is named.
+        self.error = Some(match self.error.take() {
+            Some(shown) if shown.lines().count() < 5 && !shown.contains(&reason) => {
+                format!("{shown}\n{reason}")
+            }
+            _ => reason,
+        });
     }
 
     /// Lets the player use the new sound of a song. Music that is playing goes on.
@@ -661,7 +672,11 @@ impl Session {
 
     /// Number of files still being imported.
     pub fn importing(&self) -> usize {
-        self.importing
+        self.importing.len()
+    }
+
+    pub(crate) fn is_importing(&self, file: &Path) -> bool {
+        self.importing.iter().any(|f| f == file)
     }
 
     pub fn lock(&self) -> &Lock {
@@ -727,14 +742,16 @@ impl Session {
 
     fn poll_results(&mut self) {
         while let Ok((file, result)) = self.imports.1.try_recv() {
-            self.importing -= 1;
+            if let Some(at) = self.importing.iter().position(|f| *f == file) {
+                self.importing.swap_remove(at);
+            }
             match result {
                 Ok(found) => {
                     let (id, command) = match found {
                         Found::Audio(song) => (song.id, Command::PutSong(Box::new(song))),
                         Found::Package(p) => (p.song.id, p.into_command(self.project())),
                     };
-                    self.execute(command);
+                    self.execute_in_background(command);
                     self.analyze(id, false);
                 }
                 Err(error) => {
@@ -780,7 +797,7 @@ impl Session {
                         analysis: AnalysisState::Ready,
                         ..song.with_grid(map, true)
                     };
-                    self.execute(Command::PutSong(Box::new(song)));
+                    self.execute_in_background(Command::PutSong(Box::new(song)));
                 }
                 // The present map is better than none.
                 Some(Err(reason)) if done.replace && song.tempo_map.is_some() => {
@@ -908,6 +925,14 @@ impl Session {
         self.run(command);
     }
 
+    /// For what gets finished while the user does something else. An error that is
+    /// shown stays, nobody may have read it yet.
+    fn execute_in_background(&mut self, command: Command) {
+        let shown = self.error.take();
+        self.execute(command);
+        self.error = self.error.take().or(shown);
+    }
+
     fn run(&mut self, command: Command) {
         // Beforehand, because the lasers may turn down what the project allows.
         self.error = None;
@@ -942,6 +967,17 @@ impl Session {
             self.save();
         }
         self.project_changed();
+        self.find_missing_tempos();
+    }
+
+    /// Going back to before a song was analyzed also takes its tempo away.
+    fn find_missing_tempos(&mut self) {
+        let songs: Vec<_> = self.project().songs.keys().copied().collect();
+        for id in songs {
+            if self.wants_tempo(id) && !self.is_analyzing(id) {
+                self.analyze(id, false);
+            }
+        }
     }
 
     pub fn redo(&mut self) {
@@ -950,6 +986,7 @@ impl Session {
             self.save();
         }
         self.project_changed();
+        self.find_missing_tempos();
     }
 
     /// Current settings including an edit in progress.
@@ -1276,6 +1313,22 @@ mod tests {
         s.execute(Command::RemoveInterface(second));
         drop(s);
         assert_eq!(Session::open(&library).project().interfaces.len(), 1);
+    }
+
+    #[test]
+    fn broken_files_are_named_even_if_others_can_be_imported() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = |name: &str| dir.path().join(name);
+        crate::timeline::tests::write_clicks(&file("gut.wav"));
+        let mut s = Session::open(&file("library.sqlite"));
+        s.import(["weg.wav", "fort.wav", "gut.wav"].map(file).to_vec());
+        while s.importing() > 0 {
+            s.poll();
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert_eq!(s.project().songs.len(), 1);
+        let error = s.error.clone().unwrap();
+        assert!(error.contains("weg.wav") && error.contains("fort.wav"));
     }
 
     #[test]

@@ -48,6 +48,11 @@ enum Part {
 }
 
 impl CueEditor {
+    /// Something else was selected, which the keys now are for.
+    pub fn deselect(&mut self) {
+        self.selected = None;
+    }
+
     pub fn is_holding(&self) -> bool {
         self.held.is_some()
     }
@@ -243,7 +248,7 @@ impl App {
             && let Some(before) = self.session.project().songs.get(&song)
             && before.cues.iter().any(|c| c.id == cue.id && *c != cue)
         {
-            self.put_cue(song, cue);
+            self.put_cue(song, cue.edited());
         }
     }
 
@@ -251,7 +256,7 @@ impl App {
     pub(crate) fn cue_row(&mut self, ui: &mut Ui, song: &Song) {
         let cues = self.cues.cues(song);
         let selected = cues.into_iter().find(|c| Some(c.id) == self.cues.selected);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.set_min_height(22.0);
             self.pass_on_cues(ui, song.id);
             let Some(cue) = selected else {
@@ -271,19 +276,23 @@ impl App {
                 let next = LaserCue {
                     id: CueId::new(),
                     start_beat: cue.start_beat + cue.length_beats,
+                    origin: None,
                     ..cue.clone()
                 };
                 self.put_cue(song.id, next);
             }
             self.split_button(ui, song.id, &cue);
             let ctx = ui.ctx();
+            // In front of the timeline the mix editor has the keyboard.
             let key = !ctx.text_edit_focused()
+                && !self.mixes.is_open()
                 && ctx.input(|i| i.key_pressed(Key::Delete) || i.key_pressed(Key::Backspace));
             let button = ui.button("Cue löschen").on_hover_text("Taste Entf");
             if button.clicked() || key {
                 self.cues.draft = None;
-                let (song, cue) = (song.id, cue.id);
-                self.session.execute(Command::RemoveCue { song, cue });
+                if let Some(song) = self.session.project().songs.get(&song.id) {
+                    self.session.execute(song.command_without_cue(cue.id));
+                }
             }
         });
     }
@@ -298,11 +307,13 @@ impl App {
         let hint = "Jeder Laser bekommt eine eigene Kopie, die sich einzeln ändern lässt";
         if ui.button("Aufteilen").on_hover_text(hint).clicked() {
             let copy = |(at, id): (usize, &InterfaceId)| {
-                let cue = LaserCue {
-                    id: if at == 0 { cue.id } else { CueId::new() },
+                let mut cue = LaserCue {
                     targets: Targets::Only(vec![*id]),
-                    ..cue.clone()
+                    ..cue.clone().edited()
                 };
+                if at > 0 {
+                    (cue.id, cue.origin) = (CueId::new(), None);
+                }
                 Command::PutCue { song, cue }
             };
             let copies = lasers.iter().enumerate().map(copy).collect();
@@ -734,6 +745,35 @@ mod tests {
         h.run_steps(2);
         assert_eq!(cues(&h).len(), 1);
         assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn delete_key_spares_the_cue_once_a_laser_is_selected() {
+        let (mut h, _dir) = with_song();
+        let shape = *h.state().session.project().shapes.keys().next().unwrap();
+        h.state_mut().add_cue_at_playhead(shape);
+        click(&mut h, "3D");
+        click(&mut h, "+ Neuer Laser");
+        h.key_press_modifiers(Modifiers::NONE, Key::Delete);
+        h.run_steps(2);
+        assert_eq!(cues(&h).len(), 1);
+    }
+
+    #[test]
+    fn going_back_before_the_analysis_finds_the_tempo_again() {
+        let (mut h, _dir) = with_song();
+        let mut old = song(h.state()).clone();
+        let session = &mut h.state_mut().session;
+        // Renamed before the analysis was finished.
+        let map = old.tempo_map.take().unwrap();
+        old.analysis = core_model::AnalysisState::NotAnalyzed;
+        session.execute(Command::PutSong(Box::new(old.clone())));
+        old.title = "Neu".into();
+        session.execute(Command::PutSong(Box::new(old.clone())));
+        session.undo();
+        assert!(session.is_analyzing(old.id));
+        wait(&mut h, |app| app.session.analyses_left() == 0);
+        assert_eq!(song(h.state()).tempo_map, Some(map));
     }
 
     #[test]
