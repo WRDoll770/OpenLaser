@@ -235,6 +235,14 @@ impl Project {
         })
     }
 
+    /// For a new interface.
+    pub fn free_interface_name(&self) -> String {
+        let taken = |name: &str| self.interfaces.values().any(|i| i.name == name);
+        let mut names = (1..).map(|n| format!("Laser {n}"));
+        let free = names.find(|name| !taken(name));
+        free.expect("an unused number always exists")
+    }
+
     /// Everything in it, in an order in which it can be added. Without the access
     /// for assistants: a backup from elsewhere must not switch that on.
     pub fn into_commands(self) -> Vec<Command> {

@@ -15,6 +15,8 @@ workspace = true
 [dependencies]
 analysis-offline = { version = "0.1.0", path = "../analysis-offline" }
 argon2 = "0.6.0"
+base64 = "0.23.1"
+png = "0.18.1"
 audio-engine = { version = "0.1.0", path = "../audio-engine" }
 core-model = { version = "0.1.0", path = "../core-model" }
 directories = "6.0.0"

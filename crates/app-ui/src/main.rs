@@ -16,6 +16,8 @@ mod mix_orders;
 mod mixes;
 mod player;
 mod preview;
+mod raster;
+mod scene_picture;
 mod second_factor;
 mod separation;
 mod session;

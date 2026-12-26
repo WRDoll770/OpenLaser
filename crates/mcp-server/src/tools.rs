@@ -2,13 +2,14 @@
 //! functions of the project.
 
 use core_model::{
-    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, LaserId, MeterChange, Mix, MixPart,
-    ModelError, PlacedLaser, Position, Project, Shape, ShapeId, Song, SongId, Targets, TempoMap,
-    VectorPath, WarpMarker,
+    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, MeterChange, Mix, MixPart, ModelError,
+    Project, Shape, ShapeId, Song, SongId, Targets, TempoMap, VectorPath, WarpMarker,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
+
+use crate::venue::{self, Picture};
 
 /// Longest time for which a shape may be shown live. It goes out by itself, even
 /// if the assistant is never heard of again.
@@ -66,6 +67,8 @@ pub enum Step {
         seconds: f64,
     },
     Blackout,
+    /// Draw the venue. Sends nothing to the lasers.
+    Picture(Picture),
     /// Render a mix again.
     Render {
         song: SongId,
@@ -179,7 +182,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         schema,
         read_only,
     };
-    vec![
+    let mut all = vec![
         tool(
             "list_songs",
             "All songs and mixes of the library.",
@@ -203,58 +206,6 @@ pub(crate) fn tools() -> Vec<Tool> {
             "One shape with its paths, in the form create_shape takes.",
             object(json!({"shape_id": id("From list_shapes")}), &["shape_id"]),
             true,
-        ),
-        tool(
-            "list_interfaces",
-            "The laser interfaces (projectors) of this show.",
-            object(json!({}), &[]),
-            true,
-        ),
-        tool(
-            "list_lasers",
-            "The lasers as they stand at the venue, for the 3D view. Each shows what its interface \
-             sends; several can share one.",
-            object(json!({}), &[]),
-            true,
-        ),
-        tool(
-            "place_laser",
-            "Places a laser in the 3D view or changes one. Whatever is left out stays as it is. \
-             This does not change what the interfaces send.",
-            object(
-                json!({
-                    "laser_id": id("From list_lasers. Without this a new laser is placed."),
-                    "name": {"type": "string"},
-                    "interface_id": {
-                        "type": ["string", "null"],
-                        "format": "uuid",
-                        "description": "What it shows, from list_interfaces. Null: nothing.",
-                    },
-                    "position": {
-                        "type": "object",
-                        "description": "Metres from the middle of the stage floor.",
-                        "properties": {
-                            "x": {"type": "number", "description": "To the audience's right"},
-                            "y": {"type": "number", "description": "Up"},
-                            "z": {"type": "number", "description": "Towards the audience"},
-                        },
-                        "required": ["x", "y", "z"],
-                    },
-                    "pan": {"type": "number", "description": "Degrees to the audience's right, 0 points at them."},
-                    "tilt": {"type": "number", "description": "Degrees upwards."},
-                    "roll": {"type": "number", "description": "Degrees around the beam."},
-                    "power_w": {"type": "number", "exclusiveMinimum": 0},
-                    "spread": {"type": "number", "description": "Degrees between the outermost beams."},
-                }),
-                &[],
-            ),
-            false,
-        ),
-        tool(
-            "remove_laser",
-            "Takes a laser out of the 3D view.",
-            object(json!({"laser_id": id("From list_lasers")}), &["laser_id"]),
-            false,
         ),
         tool(
             "create_shape",
@@ -508,7 +459,9 @@ pub(crate) fn tools() -> Vec<Tool> {
             object(json!({}), &[]),
             false,
         ),
-    ]
+    ];
+    all.extend(venue::tools());
+    all
 }
 
 fn path_schema() -> Value {
@@ -552,7 +505,7 @@ fn path_schema() -> Value {
     })
 }
 
-fn effects_schema() -> Value {
+pub(crate) fn effects_schema() -> Value {
     let param = |description: &str| {
         json!({
             "type": "object",
@@ -599,7 +552,7 @@ fn effects_schema() -> Value {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Nothing {}
+pub(crate) struct Nothing {}
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -659,36 +612,6 @@ struct ChangedCue {
 struct OfCue {
     song_id: SongId,
     cue_id: CueId,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct OfLaser {
-    laser_id: LaserId,
-}
-
-/// Tells `null` from a field that is left out.
-fn given<'de, D, T>(value: D) -> Result<Option<T>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    T::deserialize(value).map(Some)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ChangedLaser {
-    laser_id: Option<LaserId>,
-    name: Option<String>,
-    #[serde(default, deserialize_with = "given")]
-    interface_id: Option<Option<InterfaceId>>,
-    position: Option<Position>,
-    pan: Option<f32>,
-    tilt: Option<f32>,
-    roll: Option<f32>,
-    power_w: Option<f32>,
-    spread: Option<f32>,
 }
 
 #[derive(Deserialize)]
@@ -787,6 +710,9 @@ struct ChangedMix {
 
 /// Works out what a call means. The error text is for the assistant.
 pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, String> {
+    if let Some(step) = venue::plan(project, tool, arguments.clone()) {
+        return step;
+    }
     Ok(match tool {
         "list_songs" => {
             let Nothing {} = read(arguments)?;
@@ -807,23 +733,6 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
         "get_shape" => {
             let OfShape { shape_id } = read(arguments)?;
             Step::Answer(json!(shape(project, shape_id)?))
-        }
-        "list_interfaces" => {
-            let Nothing {} = read(arguments)?;
-            let interfaces = project.interfaces.values();
-            let line = interfaces.map(|i| json!({"id": i.id, "name": i.name}));
-            Step::Answer(json!({"interfaces": line.collect::<Vec<_>>()}))
-        }
-        "list_lasers" => {
-            let Nothing {} = read(arguments)?;
-            let lasers: Vec<_> = project.lasers.values().collect();
-            Step::Answer(json!({"lasers": lasers}))
-        }
-        "place_laser" => place_laser(project, read(arguments)?)?,
-        "remove_laser" => {
-            let OfLaser { laser_id } = read(arguments)?;
-            laser(project, laser_id)?;
-            Step::Edit(Command::RemoveLaser(laser_id), json!({"removed": laser_id}))
         }
         "create_shape" => {
             let NewShape { name, tags, paths } = read(arguments)?;
@@ -938,7 +847,7 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
     })
 }
 
-fn read<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
+pub(crate) fn read<T: DeserializeOwned>(arguments: Value) -> Result<T, String> {
     let arguments = match arguments {
         Value::Null => json!({}),
         given => given,
@@ -951,7 +860,7 @@ fn song(project: &Project, id: SongId) -> Result<&Song, String> {
     song.ok_or_else(|| "no song with this id, see list_songs".into())
 }
 
-fn shape(project: &Project, id: ShapeId) -> Result<&Shape, String> {
+pub(crate) fn shape(project: &Project, id: ShapeId) -> Result<&Shape, String> {
     let shape = project.shapes.get(&id);
     shape.ok_or_else(|| "no shape with this id, see list_shapes".into())
 }
@@ -962,42 +871,16 @@ fn cue(project: &Project, song_id: SongId, id: CueId) -> Result<&LaserCue, Strin
     cue.ok_or_else(|| "this song has no cue with this id, see get_song_analysis".into())
 }
 
-fn targets(project: &Project, ids: Option<Vec<InterfaceId>>) -> Result<Option<Targets>, String> {
+pub(crate) fn targets(
+    project: &Project,
+    ids: Option<Vec<InterfaceId>>,
+) -> Result<Option<Targets>, String> {
     if let Some(ids) = &ids
         && !ids.iter().all(|id| project.interfaces.contains_key(id))
     {
         return Err("no interface with this id, see list_interfaces".into());
     }
     Ok(ids.map(Targets::Only))
-}
-
-fn laser(project: &Project, id: LaserId) -> Result<&PlacedLaser, String> {
-    let laser = project.lasers.get(&id);
-    laser.ok_or_else(|| "no laser with this id, see list_lasers".into())
-}
-
-fn place_laser(project: &Project, change: ChangedLaser) -> Result<Step, String> {
-    let mut placed = match change.laser_id {
-        Some(id) => laser(project, id)?.clone(),
-        None => PlacedLaser::new("Laser", None),
-    };
-    if let Some(interface) = change.interface_id {
-        targets(project, interface.map(|id| vec![id]))?;
-        placed.interface = interface;
-    }
-    placed.name = change.name.unwrap_or(placed.name);
-    placed.position = change.position.unwrap_or(placed.position);
-    for (value, new) in [
-        (&mut placed.pan, change.pan),
-        (&mut placed.tilt, change.tilt),
-        (&mut placed.roll, change.roll),
-        (&mut placed.power_w, change.power_w),
-        (&mut placed.spread, change.spread),
-    ] {
-        *value = new.unwrap_or(*value);
-    }
-    let answer = json!({"laser": placed});
-    Ok(Step::Edit(Command::PutLaser(placed), answer))
 }
 
 fn put_cue(song: &Song, cue: LaserCue) -> Result<Step, String> {
@@ -1275,12 +1158,12 @@ fn song_details(project: &Project, song: &Song) -> Value {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use core_model::{Geometry, History, InterfaceConfig, Point};
 
     use super::*;
 
-    fn project() -> History {
+    pub(crate) fn project() -> History {
         let mut history = History::default();
         let shape = Shape::new(
             "Kreis",
@@ -1313,7 +1196,11 @@ mod tests {
         songs.find(|s| s.title == title).unwrap().id
     }
 
-    fn call(history: &mut History, tool: &str, arguments: Value) -> Result<Value, String> {
+    pub(crate) fn call(
+        history: &mut History,
+        tool: &str,
+        arguments: Value,
+    ) -> Result<Value, String> {
         match plan(history.project(), tool, arguments)? {
             Step::Answer(answer) => Ok(answer),
             Step::Edit(command, answer) => {
@@ -1367,35 +1254,6 @@ mod tests {
         assert!(call(&mut h, "remove_laser_cue", removed).is_err());
         assert!(h.undo(), "undo works for the assistant's edits, too");
         assert_eq!(h.project().songs[&song].cues.len(), 1);
-    }
-
-    #[test]
-    fn lasers_are_placed_and_moved() {
-        let mut h = project();
-        let interface = *h.project().interfaces.keys().next().unwrap();
-        let new = json!({"name": "Links", "interface_id": interface, "power_w": 10});
-        let placed = call(&mut h, "place_laser", new).unwrap();
-        let id = placed["laser"]["id"].clone();
-        let position = json!({"x": -4, "y": 3, "z": 0});
-        let moved = json!({"laser_id": id, "position": position, "pan": 15});
-        call(&mut h, "place_laser", moved).unwrap();
-        let all = call(&mut h, "list_lasers", json!({})).unwrap();
-        let laser = &all["lasers"][0];
-        assert_eq!(laser["position"]["x"], -4.0);
-        assert_eq!(laser["power_w"], 10.0);
-        assert_eq!(laser["interface"], json!(interface), "stays as it is");
-        let off = json!({"laser_id": id, "interface_id": null});
-        let off = call(&mut h, "place_laser", off).unwrap();
-        assert_eq!(off["laser"]["interface"], Value::Null);
-        for wrong in [
-            json!({"interface_id": SongId::new()}),
-            json!({"laser_id": SongId::new()}),
-            json!({"tilt": 100}),
-        ] {
-            assert!(call(&mut h, "place_laser", wrong).is_err());
-        }
-        call(&mut h, "remove_laser", json!({"laser_id": id})).unwrap();
-        assert!(h.project().lasers.is_empty());
     }
 
     #[test]

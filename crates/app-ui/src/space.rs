@@ -27,7 +27,7 @@ const GRIP: f32 = 14.0;
 const SELECTED: Color32 = Color32::from_rgb(90, 160, 255);
 
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
-struct V3 {
+pub(crate) struct V3 {
     x: f32,
     y: f32,
     z: f32,
@@ -84,7 +84,7 @@ impl V3 {
 
 /// Looks at `target` from a distance, like a camera on a string.
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct Camera {
+pub(crate) struct Camera {
     target: V3,
     distance: f32,
     /// Degrees to the right of the audience's middle.
@@ -93,7 +93,7 @@ struct Camera {
     pitch: f32,
 }
 
-const VIEWS: [(&str, Camera); 4] = [
+pub(crate) const VIEWS: [(&str, Camera); 4] = [
     (
         "Schräg",
         Camera {
@@ -133,7 +133,7 @@ const VIEWS: [(&str, Camera); 4] = [
 ];
 
 /// The camera, ready for one picture.
-struct Lens {
+pub(crate) struct Lens {
     eye: V3,
     right: V3,
     up: V3,
@@ -144,7 +144,7 @@ struct Lens {
 }
 
 impl Camera {
-    fn lens(&self, rect: Rect) -> Lens {
+    pub(crate) fn lens(&self, rect: Rect) -> Lens {
         let yaw = self.yaw.to_radians();
         // Never below the floor.
         let lowest = ((0.3 - self.target.y) / self.distance)
@@ -180,6 +180,27 @@ struct Corner {
 }
 
 impl Lens {
+    /// From one place to another, which must not be the same. `opening` is the
+    /// angle from the lower to the upper edge in degrees.
+    pub(crate) fn looking(eye: V3, target: V3, opening: f32, rect: Rect) -> Self {
+        let forward = (target - eye).normalized();
+        // Level, unless it looks straight up or down.
+        let level = v3(-forward.z, 0.0, forward.x);
+        let right = if level.dot(level) > 1e-8 {
+            level.normalized()
+        } else {
+            v3(1.0, 0.0, 0.0)
+        };
+        Self {
+            eye,
+            right,
+            up: right.cross(forward),
+            forward,
+            middle: rect.center(),
+            scale: rect.height() / 2.0 / (opening / 2.0).to_radians().tan(),
+        }
+    }
+
     fn see(&self, p: V3, light: f32) -> Corner {
         let d = p - self.eye;
         let at = v3(d.dot(self.right), d.dot(self.up), d.dot(self.forward));
@@ -190,7 +211,7 @@ impl Lens {
         self.middle + vec2(at.x, -at.y) * (self.scale / at.z)
     }
 
-    fn point(&self, p: V3) -> Option<Pos2> {
+    pub(crate) fn point(&self, p: V3) -> Option<Pos2> {
         let at = self.see(p, 1.0).at;
         (at.z > NEAR_M).then(|| self.flat(at))
     }
@@ -371,6 +392,49 @@ fn add_light(
             3.0,
             color,
         );
+    }
+}
+
+/// Everything that is to be seen.
+pub(crate) struct Venue<'a> {
+    pub lasers: &'a [PlacedLaser],
+    /// What the interfaces show.
+    pub frames: &'a BTreeMap<InterfaceId, Vec<LaserPoint>>,
+    /// Clearly weaker than real light.
+    pub dimmed: bool,
+}
+
+impl Venue<'_> {
+    pub fn draw_floor(&self, painter: &Painter, lens: &Lens) {
+        draw_floor(painter, lens);
+    }
+
+    pub fn draw_light(&self, painter: &Painter, lens: &Lens) {
+        let strongest = self.lasers.iter().map(|l| l.power_w).fold(0.0, f32::max);
+        let mut mesh = Mesh::default();
+        for laser in self.lasers {
+            let points = laser.interface.and_then(|id| self.frames.get(&id));
+            // The eye sees a tenth of the light as about a third as bright.
+            let strength = (laser.power_w / strongest).sqrt();
+            let strength = if self.dimmed {
+                strength * 0.45
+            } else {
+                strength
+            };
+            add_light(&mut mesh, lens, laser, points.map_or(&[], |p| p), strength);
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+
+    pub fn draw_housings(
+        &self,
+        painter: &Painter,
+        lens: &Lens,
+        selected: impl Fn(LaserId) -> bool,
+    ) {
+        for laser in self.lasers {
+            draw_laser(painter, lens, laser, selected(laser.id));
+        }
     }
 }
 
@@ -604,21 +668,16 @@ impl App {
 
         let painter = ui.painter_at(rect);
         painter.rect_filled(rect, 4.0, Color32::BLACK);
-        draw_floor(&painter, &lens);
-        let strongest = lasers.iter().map(|l| l.power_w).fold(0.0, f32::max);
-        let mut mesh = Mesh::default();
-        for laser in &lasers {
-            let points = laser.interface.and_then(|id| frames.get(&id));
-            // The eye sees a tenth of the light as about a third as bright.
-            let strength = (laser.power_w / strongest).sqrt();
-            let strength = if armed { strength } else { strength * 0.45 };
-            add_light(&mut mesh, &lens, laser, points.map_or(&[], |p| p), strength);
-        }
-        painter.add(Shape::mesh(mesh));
-        for laser in &lasers {
-            let selected = !locked && self.space.selected.contains(&laser.id);
-            draw_laser(&painter, &lens, laser, selected);
-        }
+        let venue = Venue {
+            lasers: &lasers,
+            frames: &frames,
+            dimmed: !armed,
+        };
+        venue.draw_floor(&painter, &lens);
+        venue.draw_light(&painter, &lens);
+        venue.draw_housings(&painter, &lens, |id| {
+            !locked && self.space.selected.contains(&id)
+        });
         if let (Some(from), Some(to)) = (self.space.frame_from, response.interact_pointer_pos()) {
             let frame = Rect::from_two_pos(from, to);
             painter.rect_filled(frame, 0.0, SELECTED.gamma_multiply(0.15));
@@ -1106,6 +1165,39 @@ mod tests {
         assert!(close(to(&laser, 0.0, 0.0), v3(0.0, 1.0, 0.0)));
         (laser.tilt, laser.roll) = (0.0, 90.0);
         assert!(close(to(&laser, 1.0, 0.0), v3(0.0, -half, half)));
+    }
+
+    #[test]
+    fn free_camera_sees_the_same_as_the_usual_one() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0));
+        let opening = 2.0 * (LENS / 2.0).atan().to_degrees();
+        for (name, camera) in VIEWS {
+            let usual = camera.lens(rect);
+            let free = Lens::looking(usual.eye, camera.target, opening, rect);
+            for p in [v3(0.0, 3.0, 1.0), v3(-4.0, 6.0, 2.0), v3(3.0, 1.0, -2.0)] {
+                let (a, b) = (usual.point(p).unwrap(), free.point(p).unwrap());
+                assert!(a.distance(b) < 0.5, "{name}: {a} {b}");
+            }
+        }
+        let down = Lens::looking(v3(0.0, 9.0, 0.0), v3(0.0, 0.0, 0.0), 50.0, rect);
+        let ahead = down.point(v3(1.0, 0.0, 1.0)).unwrap() - rect.center();
+        assert!(ahead.x > 0.0 && ahead.y > 0.0, "the audience is below");
+    }
+
+    #[test]
+    fn aimed_lasers_hit_the_place() {
+        let mut laser = PlacedLaser::new("x", None);
+        laser.position = Position {
+            x: -3.0,
+            y: 5.0,
+            z: 1.0,
+        };
+        for (x, y, z) in [(4.0, 0.0, 12.0), (-9.0, 8.0, -6.0), (-3.0, 0.0, 1.0)] {
+            laser.aim_at(Position { x, y, z }).unwrap();
+            laser.validate().unwrap();
+            let to = (v3(x, y, z) - laser.position.into()).normalized();
+            assert!(close(direction(&laser, Point::new(0.0, 0.0)), to));
+        }
     }
 
     #[test]
