@@ -83,9 +83,22 @@ fn escape_is_down() -> bool {
         && NSRunningApplication::currentApplication().isActive()
 }
 
-/// Asking is only possible on macOS without `unsafe`. Elsewhere the blackout
+/// Any thread may ask. Keys pressed in other programs do not count.
+#[cfg(windows)]
+fn escape_is_down() -> bool {
+    winsafe::GetAsyncKeyState(winsafe::co::VK::ESCAPE) && is_in_front()
+}
+
+/// Whether the window with the keyboard is one of ours. Dialogs are.
+#[cfg(windows)]
+fn is_in_front() -> bool {
+    winsafe::HWND::GetForegroundWindow()
+        .is_some_and(|window| window.GetWindowThreadProcessId().1 == std::process::id())
+}
+
+/// Wayland tells nobody about keys that go to other windows. The blackout
 /// button has to do while a dialog is open.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", windows)))]
 fn escape_is_down() -> bool {
     false
 }
@@ -229,8 +242,8 @@ fn ask_where(question: Question, name: &str, answer: Sender<Vec<PathBuf>>) {
 mod tests {
     use super::*;
 
-    /// On macOS this really asks the system, which must neither fail nor need a
-    /// permission. Nobody presses keys during the test.
+    /// On macOS and Windows this really asks the system, which must neither fail
+    /// nor need a permission. Nobody presses keys during the test.
     #[test]
     fn keyboard_can_be_asked_from_any_thread() {
         let asked = std::thread::spawn(|| {
@@ -239,5 +252,92 @@ mod tests {
             escape_in_dialog()
         });
         assert!(!asked.join().unwrap());
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use std::process::Command;
+        use std::thread::sleep;
+        use std::time::{Duration, Instant};
+
+        use winsafe::{HwKbMouse, KEYBDINPUT, SendInput, co};
+
+        use super::super::*;
+
+        fn until(what: &str, mut done: impl FnMut() -> bool) {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(20), "{what}");
+                sleep(Duration::from_millis(20));
+            }
+        }
+
+        fn key(flags: co::KEYEVENTF) {
+            let input = KEYBDINPUT {
+                wVk: co::VK::ESCAPE,
+                dwFlags: flags,
+                ..Default::default()
+            };
+            SendInput(&[HwKbMouse::Kb(input)]).unwrap();
+        }
+
+        /// A short tap on Escape. Whether somebody who asks as often as the show
+        /// thread gets to know.
+        fn tap() -> bool {
+            let watch = std::thread::spawn(|| {
+                let start = Instant::now();
+                let mut seen = false;
+                while start.elapsed() < Duration::from_millis(500) {
+                    seen |= escape_in_dialog();
+                    sleep(Duration::from_millis(5));
+                }
+                seen
+            });
+            sleep(Duration::from_millis(100));
+            key(co::KEYEVENTF::default());
+            sleep(Duration::from_millis(50));
+            key(co::KEYEVENTF::KEYUP);
+            watch.join().unwrap()
+        }
+
+        fn open() -> FileDialog {
+            let mut dialog = FileDialog::default();
+            dialog.open(Question::ImportSongs);
+            until("the dialog does not come to the front", is_in_front);
+            // Until it listens to keys.
+            sleep(Duration::from_millis(500));
+            assert!(!escape_in_dialog());
+            dialog
+        }
+
+        fn wait_for_end(mut dialog: FileDialog) {
+            until("the dialog stays open", || {
+                assert!(dialog.take().is_empty());
+                !dialog.is_open()
+            });
+        }
+
+        #[test]
+        #[ignore = "opens windows and presses keys"]
+        fn escape_counts_in_our_dialog_only() {
+            // The key also closes the dialog, which must not be quicker.
+            for _ in 0..5 {
+                let dialog = open();
+                assert!(tap());
+                wait_for_end(dialog);
+            }
+
+            let dialog = open();
+            let mut other = Command::new("notepad.exe").spawn().unwrap();
+            until("the other program stays behind", || !is_in_front());
+            sleep(Duration::from_millis(500));
+            let seen = tap();
+            other.kill().unwrap();
+            other.wait().unwrap();
+            assert!(!seen);
+            until("the dialog does not come back", is_in_front);
+            assert!(tap());
+            wait_for_end(dialog);
+        }
     }
 }
