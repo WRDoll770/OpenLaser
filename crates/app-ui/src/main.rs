@@ -11,6 +11,7 @@ mod file_dialog;
 mod lock;
 mod login;
 mod midi;
+mod mix_cuts;
 mod mix_lanes;
 mod mix_orders;
 mod mixes;

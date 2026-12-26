@@ -42,6 +42,49 @@ impl Stem {
     pub const ALL: [Self; 4] = [Self::Drums, Self::Bass, Self::Vocals, Self::Other];
 }
 
+/// Some of the stems of a song. Kept as a list of their names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "Vec<Stem>", into = "Vec<Stem>")]
+pub struct StemSet([bool; 4]);
+
+impl StemSet {
+    pub const ALL: Self = Self([true; 4]);
+
+    pub fn has(self, stem: Stem) -> bool {
+        self.0[stem as usize]
+    }
+
+    pub fn is_all(&self) -> bool {
+        *self == Self::ALL
+    }
+
+    pub fn toggle(&mut self, stem: Stem) {
+        self.0[stem as usize] ^= true;
+    }
+
+    pub fn iter(self) -> impl Iterator<Item = Stem> {
+        Stem::ALL.into_iter().filter(move |stem| self.has(*stem))
+    }
+}
+
+impl Default for StemSet {
+    fn default() -> Self {
+        Self::ALL
+    }
+}
+
+impl From<Vec<Stem>> for StemSet {
+    fn from(stems: Vec<Stem>) -> Self {
+        Self(Stem::ALL.map(|stem| stems.contains(&stem)))
+    }
+}
+
+impl From<StemSet> for Vec<Stem> {
+    fn from(set: StemSet) -> Self {
+        set.iter().collect()
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StemMix {
@@ -68,6 +111,14 @@ impl StemMix {
             Stem::Vocals => &mut self.vocals,
             Stem::Other => &mut self.other,
         }
+    }
+
+    /// The same, but the other stems are silent.
+    pub fn only(mut self, stems: StemSet) -> Self {
+        for stem in Stem::ALL {
+            self.get_mut(stem).mute |= !stems.has(stem);
+        }
+        self
     }
 
     /// Volume that is left after mute and solo.

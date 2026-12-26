@@ -2,8 +2,9 @@
 //! functions of the project.
 
 use core_model::{
-    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, MeterChange, Mix, MixPart, ModelError,
-    Project, Shape, ShapeId, Song, SongId, Targets, TempoMap, VectorPath, WarpMarker,
+    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, MeterChange, Mix, MixLayer, MixPart,
+    ModelError, Project, Shape, ShapeId, Song, SongId, StemSet, Targets, TempoMap, VectorPath,
+    WarpMarker,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -34,6 +35,29 @@ pub struct MixSong {
     pub speed: f64,
     /// `None`: if both songs have stems.
     pub by_stems: Option<bool>,
+    #[serde(default)]
+    pub stems: StemSet,
+    /// Pieces of songs that lie over this one.
+    #[serde(default)]
+    pub layers: Vec<LayerSong>,
+}
+
+/// As [`MixLayer`], in the words of the other tools.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayerSong {
+    pub song_id: SongId,
+    pub at_beat: f64,
+    pub from_beat: f64,
+    pub length_beats: f64,
+    #[serde(default = "unchanged")]
+    pub volume: f32,
+    #[serde(default)]
+    pub stems: StemSet,
+    #[serde(default)]
+    pub fade_beats: f64,
+    #[serde(default = "own_speed")]
+    pub pace: f64,
 }
 
 fn unchanged() -> f32 {
@@ -141,10 +165,58 @@ pub(crate) fn tools() -> Vec<Tool> {
         }
         more
     };
+    let stems = json!({
+        "type": "array",
+        "items": {"enum": ["drums", "bass", "vocals", "other"]},
+        "description": "Only these are heard; other is the melody and everything else. The song has \
+            to be separated into stems by the user. Without this all of it is heard.",
+    });
+    let layers = json!({
+        "type": "array",
+        "description": "Pieces of songs that are heard on top of this one, such as the melody or the \
+            voice of the next song as a teaser. They follow the tempo of the mix, keep their key \
+            and move along with this song.",
+        "items": {
+            "type": "object",
+            "properties": {
+                "song_id": id("From list_songs, not a mix."),
+                "at_beat": {
+                    "type": "number",
+                    "description": "Where it begins, in beats of the song it lies over.",
+                },
+                "from_beat": {
+                    "type": "number",
+                    "description": "Which part is heard, in beats of its own song. Bar lines on bar lines sound best.",
+                },
+                "length_beats": {
+                    "type": "number",
+                    "exclusiveMinimum": 0,
+                    "description": "In beats of the mix. It may last beyond the song below.",
+                },
+                "stems": stems,
+                "volume": {"type": "number", "minimum": 0, "maximum": MixPart::MAX_VOLUME},
+                "fade_beats": {
+                    "type": "number",
+                    "minimum": 0,
+                    "description": "Fades in and out over so many beats. Without this it begins and ends at once.",
+                },
+                "pace": {
+                    "type": "number",
+                    "minimum": MixLayer::PACES.start(),
+                    "maximum": MixLayer::PACES.end(),
+                    "description": "Beats of its song per beat of the mix, usually 1. With 0.5 a song of \
+                        180 bpm goes along as if it had 90.",
+                },
+            },
+            "required": ["song_id", "at_beat", "from_beat", "length_beats"],
+            "additionalProperties": false,
+        },
+    });
     let mix_songs = json!({
         "type": "array",
         "minItems": 1,
-        "description": "In the order in which they play.",
+        "description": "In the order in which they play. To cut a song, or to repeat a part of it, \
+            list it several times with different cuts and overlap_beats 0.",
         "items": {
             "type": "object",
             "properties": {
@@ -181,6 +253,8 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "type": "boolean",
                     "description": "Drums, bass and vocals change over one after the other, if both songs are separated.",
                 },
+                "stems": stems,
+                "layers": layers,
             },
             "required": ["song_id"],
             "additionalProperties": false,
@@ -963,6 +1037,15 @@ fn arrange(
                 "speed goes from {least} to {most}, 1 is as the song"
             ));
         }
+        for layer in &part.layers {
+            let above = self::song(project, layer.song_id)?;
+            if above.mix.is_some() {
+                return Err(format!(
+                    "{} is a mix and cannot lie over a song",
+                    above.title
+                ));
+            }
+        }
     }
     Ok(Step::Arrange(Arrangement {
         song: edits.unwrap_or_else(SongId::new),
@@ -1179,6 +1262,18 @@ fn song_details(project: &Project, song: &Song) -> Value {
     answer["cues"] = song.cues.iter().map(cue_line).collect();
     if let Some(mix) = &song.mix {
         // In the form that edit_mix takes, apart from the title.
+        let layer = |l: &MixLayer| {
+            json!({
+                "song_id": l.song,
+                "at_beat": l.at_beat,
+                "from_beat": l.from_beat,
+                "length_beats": l.length_beats,
+                "volume": l.volume,
+                "stems": l.stems,
+                "fade_beats": l.fade_beats,
+                "pace": l.pace,
+            })
+        };
         let part = |p: &MixPart| {
             json!({
                 "song_id": p.song,
@@ -1189,6 +1284,8 @@ fn song_details(project: &Project, song: &Song) -> Value {
                 "volume": p.volume,
                 "speed": p.speed,
                 "by_stems": p.by_stems,
+                "stems": p.stems,
+                "layers": p.layers.iter().map(layer).collect::<Vec<_>>(),
             })
         };
         answer["keep_key"] = json!(mix.keep_key);
@@ -1511,7 +1608,21 @@ pub(crate) mod tests {
         assert_eq!(new.songs[1].overlap_beats, None);
         assert!(new.keep_key && new.songs[1].speed == 1.0);
 
-        // The parts can be given back as they were read.
+        // The parts can be given back as they were read, with what lies over them.
+        let mut mix = h.project().songs[&m].clone();
+        let recipe = mix.mix.as_mut().unwrap();
+        recipe.parts[0].stems = vec![core_model::Stem::Drums].into();
+        recipe.parts[0].layers = vec![MixLayer {
+            song: b,
+            at_beat: 8.0,
+            from_beat: 16.0,
+            length_beats: 4.0,
+            pace: 0.5,
+            volume: 0.7,
+            stems: vec![core_model::Stem::Other].into(),
+            fade_beats: 1.0,
+        }];
+        h.execute(Command::PutSong(Box::new(mix))).unwrap();
         let details = call(&mut h, "get_song_analysis", json!({"song_id": m})).unwrap();
         let mut parts = details["parts"].clone();
         for part in parts.as_array_mut().unwrap() {
@@ -1523,6 +1634,13 @@ pub(crate) mod tests {
         };
         assert!(!edit.is_new && edit.song == m && edit.title == "M");
         assert_eq!(edit.songs[1].overlap_beats, Some(16.0));
+        assert!(edit.songs[0].stems.iter().eq([core_model::Stem::Drums]));
+        let layer = &edit.songs[0].layers[0];
+        assert_eq!((layer.song_id, layer.at_beat, layer.pace), (b, 8.0, 0.5));
+        assert!(layer.stems.iter().eq([core_model::Stem::Other]));
+        let within = json!([{"song_id": m, "at_beat": 0, "from_beat": 0, "length_beats": 4}]);
+        let wrong = json!({"title": "X", "songs": [{"song_id": a, "layers": within}]});
+        assert!(plan(h.project(), "create_mix", wrong).is_err());
 
         // Another tempo, once with the key and once like a record.
         let slower = json!([{"song_id": a, "speed": 0.8}]);

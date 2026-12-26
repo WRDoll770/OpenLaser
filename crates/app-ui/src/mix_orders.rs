@@ -1,8 +1,8 @@
 //! Mixes that an assistant puts together. They wait until their songs have been
 //! read and are then rendered like those of the window.
 
-use core_model::{Mix, Song, SongId, TempoMap};
-use mcp_server::{Arrangement, MixSong};
+use core_model::{Mix, MixLayer, Song, SongId, StemSet, TempoMap};
+use mcp_server::{Arrangement, LayerSong, MixSong};
 use serde_json::{Value, json};
 
 use crate::mix_lanes::Lane;
@@ -42,10 +42,11 @@ impl Session {
     }
 
     fn go_on_with(&mut self, order: Arrangement) -> Result<(), String> {
-        for part in &order.songs {
-            self.want_loudness(part.song_id);
-        }
-        if order.songs.iter().any(|p| self.is_analyzing(p.song_id)) {
+        let layers = |part: &MixSong| part.layers.iter().map(|l| l.song_id).collect::<Vec<_>>();
+        let mut songs: Vec<_> = order.songs.iter().flat_map(layers).collect();
+        songs.extend(order.songs.iter().map(|part| part.song_id));
+        songs.iter().for_each(|song| self.want_loudness(*song));
+        if songs.iter().any(|song| self.is_analyzing(*song)) {
             self.mix_order = Some(MixOrder(order));
             return Ok(());
         }
@@ -82,6 +83,13 @@ impl Session {
             .map(|((song, part), lane)| row(song, part, lane.map))
             .collect::<Result<_, _>>()?;
 
+        for (row, part) in rows.iter_mut().zip(parts) {
+            row.stems = self.stems_there(part.song_id, part.stems)?;
+            for layer in &part.layers {
+                row.layers.push(self.layer(layer)?);
+            }
+        }
+
         let length = |row: &Row| row.to - row.from;
         for i in 1..rows.len() {
             let most = half(length(&rows[i - 1]).min(length(&rows[i])));
@@ -113,6 +121,47 @@ impl Session {
         let maps: Vec<_> = lanes.iter().map(|lane| lane.map).collect();
         let map = mix.tempo_map(&maps).map_err(|e| e.to_string())?;
         Ok((mix, map))
+    }
+
+    /// Without its stems the whole song would be heard, which nobody wants then.
+    fn stems_there(&self, song: SongId, stems: StemSet) -> Result<StemSet, String> {
+        let song = self.project().songs.get(&song);
+        let song = song.ok_or("a song of the mix has been removed")?;
+        if stems.is_all() || self.stems_of(song).is_some() {
+            return Ok(stems);
+        }
+        Err(format!(
+            "{} is not separated into stems, ask the user to do that in the app: right click on \
+             the song",
+            song.title
+        ))
+    }
+
+    fn layer(&self, layer: &LayerSong) -> Result<MixLayer, String> {
+        let stems = self.stems_there(layer.song_id, layer.stems)?;
+        let song = &self.project().songs[&layer.song_id];
+        let map = song.tempo_map.as_ref();
+        let map = map
+            .ok_or_else(|| format!("{} has no tempo map, no tempo was found in it", song.title))?;
+        let (first, last) = (map.beat_at(0.0), map.beat_at(song.duration_s));
+        let end = layer.from_beat + layer.length_beats * layer.pace;
+        if !(layer.from_beat >= first - 0.01 && end <= last + 0.01) {
+            return Err(format!(
+                "a layer of {} would play its beats {:.2} to {end:.2}, but it has only {first:.2} \
+                 to {last:.2}",
+                song.title, layer.from_beat
+            ));
+        }
+        Ok(MixLayer {
+            song: layer.song_id,
+            at_beat: layer.at_beat,
+            from_beat: layer.from_beat,
+            length_beats: layer.length_beats,
+            pace: layer.pace,
+            volume: layer.volume,
+            stems,
+            fade_beats: layer.fade_beats,
+        })
     }
 
     /// What is still being done, and what has failed since the last time.

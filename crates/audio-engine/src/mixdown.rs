@@ -21,7 +21,7 @@ const RATE: u32 = 44_100;
 /// straight lines in between.
 const BLOCK: usize = 64;
 
-/// One song of the mix, in the order of [`Mix::parts`].
+/// One song of the mix.
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixInput {
     pub file: PathBuf,
@@ -35,6 +35,7 @@ pub struct MixInput {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MixSound {
     pub mix: Mix,
+    /// First those of [`Mix::parts`], then those of [`Mix::layers`].
     pub inputs: Vec<MixInput>,
     /// [`Mix::tempo_map`]
     pub tempo_map: TempoMap,
@@ -75,11 +76,12 @@ fn render(
 /// Mixes the songs bit by bit, for a file or while it plays.
 pub(crate) struct MixReader {
     sound: Arc<MixSound>,
-    /// Beats of the mix.
+    /// Beats of the mix at which its parts begin.
     starts: Vec<f64>,
-    ends: Vec<f64>,
+    /// In the order in which they begin.
+    clips: Vec<Clip>,
     voices: Vec<Voice>,
-    /// Next song to begin.
+    /// Next clip to begin.
     next: usize,
     /// Next block to be mixed. The limiter gives it back a little later.
     block: usize,
@@ -96,18 +98,13 @@ impl MixReader {
     pub fn open(sound: Arc<MixSound>, start_s: f64) -> Self {
         let maps: Vec<_> = sound.inputs.iter().map(|i| &i.tempo_map).collect();
         let starts = sound.mix.starts(&maps);
-        let ends: Vec<_> = starts
-            .iter()
-            .zip(&sound.mix.parts)
-            .map(|(start, part)| start + part.length_beats)
-            .collect();
-        let end_s = sound
-            .tempo_map
-            .time_at(ends.iter().copied().fold(0.0, f64::max));
+        let clips = Clip::all(&sound.mix, &starts);
+        let end = clips.iter().map(|clip| clip.end).fold(0.0, f64::max);
+        let end_s = sound.tempo_map.time_at(end);
         let frame = (start_s.max(0.0) * f64::from(RATE)).round() as usize;
         Self {
             starts,
-            ends,
+            clips,
             voices: Vec::new(),
             next: 0,
             block: frame / BLOCK,
@@ -153,7 +150,7 @@ impl MixReader {
             inputs,
             tempo_map,
         } = &*self.sound;
-        let (starts, ends) = (&self.starts, &self.ends);
+        let clips = &self.clips;
         let beat_at = |block: usize| {
             let frame = (block * BLOCK) as f64;
             tempo_map.beat_at(frame / f64::from(RATE))
@@ -161,47 +158,145 @@ impl MixReader {
         let (from, to) = (beat_at(self.block), beat_at(self.block + 1));
         let start = (self.block * BLOCK) as i64;
         // Frame of the song that is heard at a frame of the mix.
-        let course = |part: usize| {
+        let course = |clip: usize| {
+            let clip = &clips[clip];
             move |frame: i64| {
                 let beat = tempo_map.beat_at(frame as f64 / f64::from(RATE));
-                let beat = beat - starts[part] + mix.parts[part].from_beat;
-                inputs[part].tempo_map.time_at(beat) * f64::from(RATE)
+                let beat = (beat - clip.start) * clip.pace + clip.from_beat;
+                inputs[clip.input].tempo_map.time_at(beat) * f64::from(RATE)
             }
         };
-        while starts.get(self.next).is_some_and(|start| *start < to) {
-            let part = self.next;
+        while clips.get(self.next).is_some_and(|clip| clip.start < to) {
+            let new = self.next;
             self.next += 1;
-            if ends[part] <= from {
+            let clip = &clips[new];
+            if clip.end <= from {
                 continue; // Over before the place where the playback began.
             }
-            let course = course(part);
+            let course = course(new);
             // A little more, because blocks do not begin where songs do.
-            let end = tempo_map.time_at(ends[part]) * f64::from(RATE);
+            let end = tempo_map.time_at(clip.end) * f64::from(RATE);
             let stretch = mix.keep_key && changes_speed(&course, start, end as i64);
-            let voice = Voice::open(part, mix, &inputs[part], start, &course, stretch)?;
+            // A song that was only cut goes on as if it had not been.
+            let before = self.voices.iter_mut().find(|voice| {
+                let old = &clips[voice.last_clip()];
+                old.is_followed_by(clip, mix)
+                    && inputs[old.input] == inputs[clip.input]
+                    && voice.stretches() == stretch
+            });
+            if let Some(voice) = before {
+                voice.clips.push(new);
+                continue;
+            }
+            let song = SongAt {
+                mix,
+                input: &inputs[clip.input],
+                part: clip.part(mix),
+            };
+            let voice = Voice::open(new, &song, start, &course, stretch)?;
             self.voices.push(voice);
         }
-        self.voices.retain(|voice| ends[voice.part] > from);
+        for voice in &mut self.voices {
+            voice.clips.retain(|clip| clips[*clip].end > from);
+        }
+        self.voices.retain(|voice| !voice.clips.is_empty());
+        let layers = mix.placed_layers(&self.starts);
         let mut out = [[0.0; 2]; BLOCK];
         for voice in &mut self.voices {
-            let part = voice.part;
             let has_stems = voice.song.stems.is_some();
             let gain = |beat: f64| {
-                let into = beat - starts[part];
-                if into >= -1e-9 && beat <= ends[part] + 1e-9 {
-                    mix.gain(part, into, has_stems)
-                } else {
-                    PartGain {
-                        bass: 0.0,
-                        rest: 0.0,
+                let mut sum = PartGain {
+                    bass: 0.0,
+                    rest: 0.0,
+                };
+                for clip in &voice.clips {
+                    let clip = &clips[*clip];
+                    let into = beat - clip.start;
+                    if into < -1e-9 || beat > clip.end + 1e-9 {
+                        continue;
                     }
+                    let gain = match clip.part(mix) {
+                        Some(part) => mix.gain(part, into, has_stems),
+                        None => {
+                            let gain = layers[clip.input - mix.parts.len()].gain(beat);
+                            PartGain {
+                                bass: gain,
+                                rest: gain,
+                            }
+                        }
+                    };
+                    sum.bass += gain.bass;
+                    sum.rest += gain.rest;
                 }
+                sum
             };
             let gains = (gain(from), gain(to));
-            voice.add(&self.sinc, start, &course(part), gains, &mut out)?;
+            let course = course(voice.last_clip());
+            voice.add(&self.sinc, start, &course, gains, &mut out)?;
         }
         Ok(out)
     }
+}
+
+/// A piece of a song at its place in the mix.
+struct Clip {
+    /// Index in [`MixSound::inputs`].
+    input: usize,
+    /// Beats of the mix.
+    start: f64,
+    end: f64,
+    /// Beat of the song at the start, and how many of them go into one of the mix.
+    from_beat: f64,
+    pace: f64,
+}
+
+impl Clip {
+    fn all(mix: &Mix, starts: &[f64]) -> Vec<Self> {
+        let parts = starts.iter().zip(&mix.parts).map(|(start, part)| Self {
+            input: 0,
+            start: *start,
+            end: start + part.length_beats,
+            from_beat: part.from_beat,
+            pace: 1.0,
+        });
+        let layers = mix.placed_layers(starts).into_iter().map(|placed| Self {
+            input: 0,
+            start: placed.start,
+            end: placed.end,
+            from_beat: placed.from_beat,
+            pace: placed.layer.pace,
+        });
+        let clips = parts.chain(layers).enumerate();
+        let mut clips: Vec<_> = clips.map(|(input, clip)| Self { input, ..clip }).collect();
+        clips.sort_by(|a, b| a.start.total_cmp(&b.start));
+        clips
+    }
+
+    /// `None` for a layer.
+    fn part(&self, mix: &Mix) -> Option<usize> {
+        (self.input < mix.parts.len()).then_some(self.input)
+    }
+
+    /// Whether the same music simply goes on.
+    fn is_followed_by(&self, next: &Self, mix: &Mix) -> bool {
+        let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+        let (Some(part), Some(next_part)) = (self.part(mix), next.part(mix)) else {
+            return false;
+        };
+        let by_stems = |part: usize| mix.parts.get(part).is_some_and(|p| p.by_stems);
+        same(self.end, next.start)
+            && same(self.from_beat + self.end - self.start, next.from_beat)
+            // These fades belong to one part alone.
+            && ![part, next_part, next_part + 1].into_iter().any(by_stems)
+    }
+}
+
+/// What a [`SongReader`] has to know.
+struct SongAt<'a> {
+    mix: &'a Mix,
+    input: &'a MixInput,
+    /// `None` for a layer.
+    part: Option<usize>,
 }
 
 /// Reads the file of a song bit by bit and mixes its stems, if it has any.
@@ -215,7 +310,8 @@ struct SongReader {
 
 impl SongReader {
     /// `first`: frame to begin with.
-    fn open(part: usize, mix: &Mix, input: &MixInput, first: i64) -> Result<Self, AudioError> {
+    fn open(song: &SongAt, first: i64) -> Result<Self, AudioError> {
+        let SongAt { mix, input, part } = *song;
         let sound = Sound::Song {
             file: input.file.clone(),
             stems: input.stems.as_ref().map(|(files, _)| files.clone()),
@@ -223,12 +319,14 @@ impl SongReader {
         let source = LayerSource::open(&sound, RATE, first as f64 / f64::from(RATE))?;
         let stems = input.stems.as_ref().filter(|_| source.has_stems());
         let stems = stems.map(|(_, play)| {
-            let from = mix.parts[part].from_beat;
-            let fades = mix.stem_fades(part).map(|fade| {
-                let seconds = |(beat, gain)| (input.tempo_map.time_at(from + beat), gain);
-                fade.into_iter().map(seconds).collect()
-            });
-            let play = play.clone().with_fades(fades);
+            let mut play = play.clone();
+            if let Some(part) = part {
+                let from = mix.parts[part].from_beat;
+                play = play.with_fades(mix.stem_fades(part).map(|fade| {
+                    let seconds = |(beat, gain)| (input.tempo_map.time_at(from + beat), gain);
+                    fade.into_iter().map(seconds).collect()
+                }));
+            }
             let mixer = Mixer::new(&play, RATE, first as u64);
             (play, mixer)
         });
@@ -259,7 +357,8 @@ impl SongReader {
 
 /// A song while it is heard in the mix.
 struct Voice {
-    part: usize,
+    /// The clip that is heard. Two of them where one goes over into the next.
+    clips: Vec<usize>,
     song: SongReader,
     speed: Speed,
     bass: LowPass,
@@ -282,9 +381,8 @@ enum Speed {
 impl Voice {
     /// `start`: frame of the mix from which on it is heard.
     fn open(
-        part: usize,
-        mix: &Mix,
-        input: &MixInput,
+        clip: usize,
+        song: &SongAt,
         start: i64,
         course: &Course,
         stretch: bool,
@@ -295,7 +393,7 @@ impl Voice {
             (first, Speed::KeepKey(Box::new(stretcher)))
         } else {
             // Between two samples the song would lose a little of its brilliance.
-            let shift = if mix.keep_key {
+            let shift = if song.mix.keep_key {
                 nearest(course(start)) as f64 - course(start)
             } else {
                 0.0
@@ -311,11 +409,20 @@ impl Voice {
             (first, speed)
         };
         Ok(Self {
-            part,
-            song: SongReader::open(part, mix, input, first)?,
+            clips: vec![clip],
+            song: SongReader::open(song, first)?,
             speed,
             bass: LowPass::new(180.0),
         })
+    }
+
+    /// There is always one.
+    fn last_clip(&self) -> usize {
+        self.clips.last().copied().unwrap_or_default()
+    }
+
+    fn stretches(&self) -> bool {
+        matches!(self.speed, Speed::KeepKey(_))
     }
 
     /// Adds the block that begins at a frame of the mix. The volume goes from one
@@ -703,6 +810,115 @@ mod tests {
         assert!(loudest(start - 4.0, start - 0.5) > 0.5);
         assert!((0.3..0.45).contains(&loudest(start + 1.5, start + 2.5)));
         assert!(loudest(start + 4.1, start + 16.0) < 0.001);
+    }
+
+    /// Everything that is heard of a mix.
+    fn listen(sound: MixSound) -> Vec<Frame> {
+        let mut frames = Vec::new();
+        let mut source = Source::mix(&Arc::new(sound), RATE, 0.0).unwrap();
+        while source.read(&mut frames).unwrap() {}
+        frames
+    }
+
+    #[test]
+    fn cut_song_sounds_as_if_it_was_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = song(dir.path(), "a.wav", 120.0, 0.8);
+        for speed in [1.0, 0.8] {
+            let mut mix = Mix::of_whole_songs(&[&a.0], 4).unwrap();
+            mix.parts[0].speed = speed;
+            let sound = |mix: Mix| MixSound {
+                tempo_map: mix
+                    .tempo_map(&vec![&a.1.tempo_map; mix.parts.len()])
+                    .unwrap(),
+                inputs: vec![a.1.clone(); mix.parts.len()],
+                mix,
+            };
+            let whole = listen(sound(mix.clone()));
+            for _ in 0..3 {
+                // In the middle of a beat, which is the hardest.
+                let last = mix.parts.last_mut().unwrap();
+                let mut rest = last.clone();
+                last.length_beats = 10.3;
+                rest.from_beat += 10.3;
+                rest.length_beats -= 10.3;
+                mix.parts.push(rest);
+            }
+            let cut = listen(sound(mix));
+            assert_eq!(whole.len(), cut.len());
+            for (i, (a, b)) in whole.iter().zip(&cut).enumerate() {
+                let end = i + 2 * BLOCK >= whole.len();
+                assert!(
+                    end || (a[0] - b[0]).abs() < 1e-3,
+                    "{speed} {i}: {a:?} {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn layer_is_heard_over_the_song_on_its_beats() {
+        let dir = tempfile::tempdir().unwrap();
+        let below = song(dir.path(), "a.wav", 120.0, 0.0);
+        let mut above = song(dir.path(), "b.wav", 90.0, 0.8);
+        // All of it is singing.
+        let mut frames = Vec::new();
+        let mut source = Source::open(&above.1.file, RATE, 0.0).unwrap();
+        while source.read(&mut frames).unwrap() {}
+        let silence = vec![Frame::default(); frames.len()];
+        let files = StemFiles::in_folder(dir.path().join("stems"));
+        let mut writer = StemWriter::create(&files, RATE).unwrap();
+        writer.write([&silence, &silence, &frames]).unwrap();
+        writer.finish().unwrap();
+        let mut mix = Mix::of_whole_songs(&[&below.0], 4).unwrap();
+        let mut play = |stem: Stem, pace: f64| {
+            mix.parts[0].layers = vec![core_model::MixLayer {
+                song: above.0.id,
+                at_beat: 16.0,
+                from_beat: 8.0,
+                length_beats: 16.0,
+                pace,
+                volume: 1.0,
+                stems: vec![stem].into(),
+                fade_beats: 0.0,
+            }];
+            let play = StemPlay::default().only(vec![stem].into());
+            above.1.stems = Some((files.clone(), play));
+            let tempo_map = mix.tempo_map(&[&below.1.tempo_map]).unwrap();
+            let sound = MixSound {
+                mix: mix.clone(),
+                inputs: vec![below.1.clone(), above.1.clone()],
+                tempo_map: tempo_map.clone(),
+            };
+            (tempo_map, listen(sound))
+        };
+        for (pace, every) in [(1.0, 1.0), (0.5, 2.0)] {
+            let (map, sound) = play(Stem::Vocals, pace);
+            let shift = mix_shift(&map, &below.1.tempo_map);
+            let frame = |beat: f64| (map.time_at(beat + shift) * f64::from(RATE)) as usize;
+            let loud = |f: &Frame| f[0].abs() > 0.25;
+            assert!(!sound[..frame(15.9)].iter().any(loud));
+            assert!(!sound[frame(32.1)..].iter().any(loud));
+            let clicks = (1..).map(|n| 16.0 + f64::from(n) * every);
+            for beat in clicks.take_while(|beat| *beat < 31.5) {
+                let at = frame(beat);
+                let first = (at - 1000..at + 1000).find(|i| loud(&sound[*i]));
+                assert!(
+                    first.is_some_and(|f| f.abs_diff(at) < 100),
+                    "{beat} {first:?} {at}"
+                );
+                let after = at + 1500..frame(beat + every) - 500;
+                assert!(!sound[after].iter().any(loud), "{beat}");
+            }
+        }
+        // There are no drums in it.
+        let (_, sound) = play(Stem::Drums, 1.0);
+        assert!(sound.iter().all(|f| f[0].abs() < 0.01));
+    }
+
+    /// Beats between the count of the mix and that of its first song.
+    fn mix_shift(mix: &TempoMap, song: &TempoMap) -> f64 {
+        mix.markers()[0].beat - song.beat_at(0.0)
     }
 
     #[test]

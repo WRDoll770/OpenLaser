@@ -540,16 +540,26 @@ impl Session {
         let parts = mix.parts.iter().map(|part| songs.get(&part.song));
         let parts = parts.collect::<Option<Vec<_>>>()?;
         let by_stems = |i: usize| mix.parts.get(i).is_some_and(|p| p.by_stems);
-        let input = |(i, song): (usize, &&Song)| {
+        let input = |song: &Song, play: StemPlay, always: bool| {
             Some(MixInput {
                 file: song.audio_file.clone(),
                 tempo_map: song.tempo_map.clone()?,
-                stems: Some(StemPlay::of(song))
-                    .filter(|play| !play.is_neutral() || by_stems(i) || by_stems(i + 1))
+                stems: Some(play)
+                    .filter(|play| !play.is_neutral() || always)
                     .and_then(|play| Some((self.stems_of(song)?, play))),
             })
         };
-        let inputs = parts.iter().enumerate().map(input).collect::<Option<_>>()?;
+        let below = parts.iter().zip(&mix.parts).enumerate();
+        let below = below.map(|(i, (song, part))| {
+            let play = StemPlay::of(song).only(part.stems);
+            input(song, play, by_stems(i) || by_stems(i + 1))
+        });
+        // What is set in the stem window of the song is meant for the whole song.
+        let above = mix.layers().map(|layer| {
+            let play = StemPlay::default().only(layer.stems);
+            input(songs.get(&layer.song)?, play, false)
+        });
+        let inputs = below.chain(above).collect::<Option<_>>()?;
         let song = Song {
             id: edits.unwrap_or_else(SongId::new),
             analysis: AnalysisState::Ready,

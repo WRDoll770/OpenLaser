@@ -47,6 +47,8 @@ const MIGRATIONS: &[&str] = &[
 ",
     // Songs of a mix have a speed. Without it the mix would be another one.
     "",
+    // Mixes have layers, and parts of which only some stems are heard.
+    "",
 ];
 
 const TABLES: [&str; 6] = [

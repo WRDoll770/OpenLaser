@@ -1,8 +1,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CueId, CueOrigin, LaserCue, MeterChange, ModelError, Project, Song, SongId, Stem, TempoMap,
-    WarpMarker, ensure,
+    CueId, CueOrigin, LaserCue, MeterChange, ModelError, Project, Song, SongId, Stem, StemSet,
+    TempoMap, WarpMarker, ensure,
 };
 
 /// Several songs played into each other. The result is a [`Song`] of its own,
@@ -20,8 +20,9 @@ pub struct Mix {
     pub keep_key: bool,
 }
 
-/// Positions are beats of the song itself.
-#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+/// A song, or a piece of one: a song that is cut in two becomes two parts without
+/// overlap. Positions are beats of the song itself.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MixPart {
     pub song: SongId,
     pub from_beat: f64,
@@ -39,6 +40,46 @@ pub struct MixPart {
     /// other. Songs without stems fade as usual.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub by_stems: bool,
+    /// What is heard of the song, if it has been separated.
+    #[serde(default, skip_serializing_if = "StemSet::is_all")]
+    pub stems: StemSet,
+    /// Pieces that lie over this part and move along with it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub layers: Vec<MixLayer>,
+}
+
+/// A piece of a song that is heard on top of the mix, such as the melody of the next
+/// song as a teaser. It follows the tempo of the mix and brings no cues.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MixLayer {
+    pub song: SongId,
+    /// Beat of the song below at which it begins.
+    pub at_beat: f64,
+    /// Beat of its own song at which it begins.
+    pub from_beat: f64,
+    /// In beats of the mix. It may last beyond the part below.
+    pub length_beats: f64,
+    /// Beats of its own song per beat of the mix. With `0.5` a song that was counted
+    /// twice as fast as it feels goes along at half its tempo.
+    #[serde(default = "own_speed")]
+    pub pace: f64,
+    #[serde(default = "unchanged")]
+    pub volume: f32,
+    #[serde(default, skip_serializing_if = "StemSet::is_all")]
+    pub stems: StemSet,
+    /// How long it fades in and out.
+    #[serde(default)]
+    pub fade_beats: f64,
+}
+
+/// Where a [`MixLayer`] is heard. Beats of the mix.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PlacedLayer<'a> {
+    pub layer: &'a MixLayer,
+    pub start: f64,
+    pub end: f64,
+    /// Beat of its own song at `start`.
+    pub from_beat: f64,
 }
 
 fn unchanged() -> f32 {
@@ -92,6 +133,8 @@ impl Mix {
                 volume: 1.0,
                 speed: 1.0,
                 by_stems: false,
+                stems: StemSet::ALL,
+                layers: Vec::new(),
             })
         };
         let parts: Result<Vec<_>, ModelError> = songs.iter().enumerate().map(part).collect();
@@ -129,6 +172,25 @@ impl Mix {
                 MixPart::SPEEDS.contains(&part.speed),
                 "speed is out of range",
             )?;
+            for layer in &part.layers {
+                check(
+                    layer.at_beat.is_finite()
+                        && layer.from_beat.is_finite()
+                        && layer.length_beats.is_finite()
+                        && layer.length_beats > 0.0
+                        && layer.fade_beats.is_finite()
+                        && layer.fade_beats >= 0.0,
+                    "layer has no valid length",
+                )?;
+                check(
+                    (0.0..=MixPart::MAX_VOLUME).contains(&layer.volume),
+                    "volume of a layer is out of range",
+                )?;
+                check(
+                    MixLayer::PACES.contains(&layer.pace),
+                    "pace of a layer is out of range",
+                )?;
+            }
         }
         for i in 0..self.parts.len() {
             let before = if i > 0 {
@@ -161,6 +223,35 @@ impl Mix {
             end = start + part.length_beats;
         }
         starts
+    }
+
+    /// All pieces that lie over the songs, part by part.
+    pub fn layers(&self) -> impl Iterator<Item = &MixLayer> {
+        self.parts.iter().flat_map(|part| &part.layers)
+    }
+
+    /// The same with their place, for the [`Self::starts`] of the parts. What would be
+    /// heard before or after the mix is cut off.
+    pub fn placed_layers<'a>(&'a self, starts: &[f64]) -> Vec<PlacedLayer<'a>> {
+        let ends = starts.iter().zip(&self.parts);
+        let end = ends.map(|(s, p)| s + p.length_beats).fold(0.0, f64::max);
+        let first = starts.first().copied().unwrap_or(0.0);
+        let parts = self.parts.iter().zip(starts);
+        parts
+            .flat_map(|(part, start)| {
+                let shift = start - part.from_beat;
+                part.layers.iter().map(move |layer| {
+                    let wanted = layer.at_beat + shift;
+                    let start = wanted.clamp(first, end);
+                    PlacedLayer {
+                        layer,
+                        start,
+                        end: (wanted + layer.length_beats).clamp(start, end),
+                        from_beat: layer.from_beat + (start - wanted) * layer.pace,
+                    }
+                })
+            })
+            .collect()
     }
 
     /// `position` in beats since the start of the part. With `has_stems` without
@@ -345,6 +436,25 @@ impl Mix {
     }
 }
 
+impl MixLayer {
+    pub const PACES: std::ops::RangeInclusive<f64> = 0.25..=4.0;
+}
+
+impl PlacedLayer<'_> {
+    /// Volume at a beat of the mix.
+    pub fn gain(&self, beat: f64) -> f32 {
+        // At least about 10 ms, or it would click.
+        let most = (self.end - self.start) / 2.0;
+        let length = self.layer.fade_beats.max(0.02).min(most);
+        let inside = (beat - self.start).min(self.end - beat);
+        if length <= 0.0 {
+            return 0.0;
+        }
+        let share = (inside / length).clamp(0.0, 1.0);
+        (share * std::f64::consts::FRAC_PI_2).sin() as f32 * self.layer.volume
+    }
+}
+
 impl MixPart {
     /// Louder songs would only be squeezed by the limiter.
     pub const MAX_VOLUME: f32 = 2.0;
@@ -523,6 +633,77 @@ mod tests {
     }
 
     #[test]
+    fn layers_move_with_the_song_below() {
+        let (a, b) = (song(120.0), song(120.0));
+        let songs = [&a, &b];
+        let mut mix = Mix::of_whole_songs(&songs, 4).unwrap();
+        let layer = MixLayer {
+            song: a.id,
+            at_beat: 40.0,
+            from_beat: 8.0,
+            length_beats: 16.0,
+            pace: 0.5,
+            volume: 0.8,
+            stems: vec![Stem::Vocals].into(),
+            fade_beats: 4.0,
+        };
+        mix.parts[1].layers = vec![
+            layer.clone(),
+            // Reaches beyond the end of the mix.
+            MixLayer {
+                at_beat: mix.parts[1].length_beats - 4.0,
+                ..layer.clone()
+            },
+        ];
+        // Begins before the mix does.
+        mix.parts[0].layers = vec![MixLayer {
+            at_beat: -5.0,
+            ..layer.clone()
+        }];
+        mix.validate().unwrap();
+        let starts = mix.starts(&maps(&songs));
+        let placed = mix.placed_layers(&starts);
+        let first = starts[0];
+        let shift = first - mix.parts[0].from_beat;
+        assert_eq!(placed[0].start, first);
+        assert!((placed[0].end - (11.0 + shift)).abs() < 1e-9);
+        let cut = first - (shift - 5.0);
+        assert!((placed[0].from_beat - (8.0 + cut * 0.5)).abs() < 1e-9);
+        let on = starts[1] + 40.0;
+        assert_eq!((placed[1].start, placed[1].end), (on, on + 16.0));
+        assert_eq!(placed[2].end, starts[1] + mix.parts[1].length_beats);
+        // Fades in and out.
+        let gain = |beat: f64| placed[1].gain(on + beat);
+        assert_eq!((gain(-1.0), gain(0.0), gain(8.0)), (0.0, 0.0, 0.8));
+        assert!((0.5..0.6).contains(&gain(2.0)) && (0.5..0.6).contains(&gain(14.0)));
+
+        let text = serde_json::to_string(&mix).unwrap();
+        assert!(text.contains(r#""stems":["vocals"]"#));
+        assert_eq!(serde_json::from_str::<Mix>(&text).unwrap(), mix);
+        for wrong in [
+            MixLayer {
+                length_beats: 0.0,
+                ..layer.clone()
+            },
+            MixLayer {
+                pace: 0.0,
+                ..layer.clone()
+            },
+            MixLayer {
+                volume: 9.0,
+                ..layer.clone()
+            },
+            MixLayer {
+                fade_beats: -1.0,
+                ..layer
+            },
+        ] {
+            mix.parts[0].layers = vec![wrong];
+            assert!(mix.validate().is_err());
+        }
+    }
+
+    #[test]
     fn stems_change_over_one_after_the_other() {
         let songs = [song(120.0), song(120.0), song(120.0)];
         let mut mix = Mix::of_whole_songs(&songs.each_ref(), 4).unwrap();
@@ -674,6 +855,8 @@ mod tests {
             volume: 1.0,
             speed: 1.0,
             by_stems: false,
+            stems: StemSet::ALL,
+            layers: Vec::new(),
         }
     }
 

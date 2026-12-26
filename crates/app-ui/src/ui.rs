@@ -203,6 +203,7 @@ impl App {
         if typing || self.session.show_mode() || self.session.lock().is_locked() {
             return;
         }
+        self.mix_keys(ctx);
         // Redo first: the plain shortcut would also match with Shift held.
         let redo = ctx.input_mut(|i| {
             i.consume_key(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z)

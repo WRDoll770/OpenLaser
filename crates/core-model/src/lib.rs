@@ -31,11 +31,11 @@ pub use interface::{
     DriverSettings, GeometricCorrection, InterfaceConfig, MAX_SYNC_OFFSET_MS, SafetyConfig,
     SafetyZone, ScannerProfile,
 };
-pub use mix::{Mix, MixPart, PartGain};
+pub use mix::{Mix, MixLayer, MixPart, PartGain, PlacedLayer};
 pub use placed::{PlacedLaser, Position};
 pub use project::{AtTimecode, Command, History, Project};
 pub use song::{AnalysisState, Song};
-pub use stems::{CurvePoint, Stem, StemCurve, StemLevel, StemMix, StemParam, curve_at};
+pub use stems::{CurvePoint, Stem, StemCurve, StemLevel, StemMix, StemParam, StemSet, curve_at};
 pub use stroke::StrokeSmoothing;
 pub use tempo::{BarPosition, MeterChange, TempoMap, WarpMarker};
 pub use timecode::{FrameRate, Timecode};
