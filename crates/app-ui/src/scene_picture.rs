@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use core_model::{InterfaceId, PlacedLaser};
+use core_model::{BlockedArea, InterfaceId, PlacedLaser};
 use eframe::egui::{Rect, Vec2};
 use laser_engine::{LaserPoint, still_frame};
 use mcp_server::{PICTURE, Picture, View};
@@ -37,7 +37,12 @@ impl Session {
                     let shapes = looks.filter_map(|look| {
                         Some((project.shapes.get(&look.shape_id)?, &look.effects))
                     });
-                    still_frame(config, &shapes.collect::<Vec<_>>(), order.beat)
+                    still_frame(
+                        config,
+                        &BlockedArea::default(),
+                        &shapes.collect::<Vec<_>>(),
+                        order.beat,
+                    )
                 }
             };
             frames.insert(id, points);

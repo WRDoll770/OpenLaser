@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 
-use core_model::{InterfaceConfig, Transport};
+use core_model::{BlockedArea, InterfaceConfig, Transport};
 use rtrb::Consumer;
 
 use crate::device::LaserDevice;
@@ -24,6 +24,7 @@ pub(crate) enum Message {
     Show(Arc<Show>),
     Transport(Transport),
     Config(Arc<InterfaceConfig>),
+    Block(Arc<BlockedArea>),
     LiveBpm(f64),
     LiveOn(usize, LiveShape),
     LiveOff(usize, f64),
@@ -96,6 +97,7 @@ pub(crate) struct Worker {
 impl Worker {
     pub fn new(
         config: Arc<InterfaceConfig>,
+        blocked: Arc<BlockedArea>,
         device: Box<dyn LaserDevice>,
         messages: Consumer<Message>,
         armed: Arc<AtomicBool>,
@@ -112,8 +114,8 @@ impl Worker {
             scene: Scene::new(),
             paths: PathBuffer::new(),
             optimizer: PointOptimizer::new(),
-            guard: SafetyGuard::new(),
-            rehearsal: SafetyGuard::new(),
+            guard: SafetyGuard::new(blocked.clone()),
+            rehearsal: SafetyGuard::new(blocked),
             stream_s: None,
             was_armed: false,
             retry_at_s: f64::NEG_INFINITY,
@@ -206,6 +208,10 @@ impl Worker {
                 Message::Show(show) => self.scene.show = show,
                 Message::Transport(transport) => self.scene.transport = transport,
                 Message::Config(config) => self.config = config,
+                Message::Block(area) => {
+                    self.guard.block(area.clone());
+                    self.rehearsal.block(area);
+                }
                 Message::LiveBpm(bpm) => self.scene.live_bpm = bpm,
                 Message::LiveOn(slot, live) => self.scene.live[slot] = Some(live),
                 Message::LiveOff(slot, at_s) => {
@@ -292,6 +298,7 @@ mod tests {
         let counters = Arc::<Counters>::default();
         let worker = Worker::new(
             Arc::new(config),
+            Arc::default(),
             device,
             rx,
             armed.clone(),
@@ -415,6 +422,7 @@ mod tests {
         let armed = Arc::<AtomicBool>::default();
         let mut worker = Worker::new(
             Arc::new(config),
+            Arc::default(),
             Box::new(device.clone()),
             rx,
             armed.clone(),
@@ -524,6 +532,11 @@ mod tests {
         // The first show replaces the worker's empty placeholder, which is freed
         // before any output starts. The engine sends it on creation.
         tx.push(Message::Show(first.clone())).unwrap();
+        // Not empty, so that every point is looked up.
+        let mut area = BlockedArea::default();
+        area.block(200, (10, 240));
+        let areas = [(); 2].map(|()| Arc::new(area.clone()));
+        tx.push(Message::Block(areas[0].clone())).unwrap();
         worker.receive();
         let before = alloc_probe::count();
         tx.push(playing()).unwrap();
@@ -533,6 +546,7 @@ mod tests {
             if i == 500 {
                 tx.push(Message::Show(second.clone())).unwrap();
                 tx.push(Message::LiveOff(0, now)).unwrap();
+                tx.push(Message::Block(areas[1].clone())).unwrap();
             }
             now += worker.step(now).clamp(0.0005, 0.004);
         }

@@ -99,6 +99,7 @@ Szene → Effekte → Geometrie-Korrektur → PointOptimizer → SafetyGuard →
 - **SafetyGuard:** prüft jedes Bild nach dem Optimizer.
   - Ungültige Zahlen oder zu große Sprünge: Das ganze Bild wird dunkel.
   - Zonen begrenzen die Helligkeit, auch für Linien, die eine Zone nur zwischen zwei Punkten kreuzen.
+  - `BlockedArea` ist ein Raster aus 256 × 256 Feldern, das unabhängig von den Zonen der Einstellungen ganz dunkel bleibt. Die Prüfung dauert immer gleich lang, egal aus wie vielen Zonen es entstanden ist.
   - Kein Fleck bekommt mehr als `max_spot_exposure` der Bilddauer an Licht. Das dimmt stehende Strahlen.
 - **Farbverzögerung:** Galvos sind träger als Laserdioden. Der Guard prüft jede Farbe dort, wo sie erscheinen soll, und verzögert sie erst danach. Zonen gelten zusätzlich am angesteuerten Ort, falls die Verzögerung falsch eingestellt ist.
 - **`SafeFrame`** kann nur der Guard erzeugen, und Treiber nehmen nichts anderes an.

@@ -11,8 +11,8 @@ use std::thread::sleep;
 use std::time::Duration;
 
 use core_model::{
-    Color, Command, Effects, Geometry, History, InterfaceConfig, LaserCue, Lfo, Param, Point,
-    SafetyZone, Shape, Song, TempoMap, Transport, VectorPath, Waveform,
+    BlockedArea, Color, Command, Effects, Geometry, History, InterfaceConfig, LaserCue, Lfo, Param,
+    Point, SafetyZone, Shape, Song, TempoMap, Transport, VectorPath, Waveform,
 };
 use laser_engine::{DriverRegistry, LaserEngine, Show, SimulatedDevice, SimulatedFrame};
 
@@ -110,7 +110,11 @@ fn main() -> Result<(), Box<dyn Error>> {
     );
     let rows = [left, right].map(|config| (config, SimulatedDevice::default()));
     for (config, device) in &rows {
-        engine.add_interface(config.clone(), Box::new(device.clone()))?;
+        engine.add_interface(
+            config.clone(),
+            BlockedArea::default(),
+            Box::new(device.clone()),
+        )?;
     }
     engine.set_show(Show::for_song(history.project(), song_id)?)?;
     engine.arm();

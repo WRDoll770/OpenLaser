@@ -4,7 +4,9 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
-use core_model::{Effects, InterfaceConfig, InterfaceId, ModelError, Shape, Targets, Transport};
+use core_model::{
+    BlockedArea, Effects, InterfaceConfig, InterfaceId, ModelError, Shape, Targets, Transport,
+};
 use rtrb::{Producer, RingBuffer};
 use thread_priority::{ThreadPriority, set_current_thread_priority};
 
@@ -69,6 +71,7 @@ enum Shared {
     Show(Arc<Show>),
     Shape(Arc<Shape>),
     Config(Arc<InterfaceConfig>),
+    Area(Arc<BlockedArea>),
 }
 
 impl Shared {
@@ -77,6 +80,7 @@ impl Shared {
             Self::Show(a) => Arc::strong_count(a) > 1,
             Self::Shape(a) => Arc::strong_count(a) > 1,
             Self::Config(a) => Arc::strong_count(a) > 1,
+            Self::Area(a) => Arc::strong_count(a) > 1,
         }
     }
 }
@@ -127,9 +131,11 @@ impl LaserEngine {
     }
 
     /// Starts an output thread for one interface. Any number may run at once.
+    /// `blocked` stays dark from the first frame on, see [`Self::block`].
     pub fn add_interface(
         &mut self,
         config: InterfaceConfig,
+        blocked: BlockedArea,
         device: Box<dyn LaserDevice>,
     ) -> Result<(), EngineError> {
         let id = config.id;
@@ -156,11 +162,13 @@ impl LaserEngine {
             }
         }
         let config = Arc::new(config);
+        let blocked = Arc::new(blocked);
         let counters = Arc::<Counters>::default();
         let quit = Arc::<AtomicBool>::default();
         let (writer, reader) = preview::channel();
         let mut worker = Worker::new(
             config.clone(),
+            blocked.clone(),
             device,
             rx,
             self.armed.clone(),
@@ -184,6 +192,7 @@ impl LaserEngine {
             })
             .map_err(|e| EngineError::Thread(e.to_string()))?;
         self.shared.push(Shared::Config(config));
+        self.shared.push(Shared::Area(blocked));
         self.outputs.insert(
             id,
             Output {
@@ -217,6 +226,17 @@ impl LaserEngine {
         let config = Arc::new(config);
         self.shared.push(Shared::Config(config.clone()));
         output.send(Message::Config(config))
+    }
+
+    /// Keeps a part of the field dark, in addition to the zones in the settings,
+    /// and in place of what was blocked before. If this fails the old area still
+    /// counts, so the caller should not let any light out.
+    pub fn block(&mut self, id: InterfaceId, area: BlockedArea) -> Result<(), EngineError> {
+        self.collect_garbage();
+        let output = self.outputs.get_mut(&id).ok_or(EngineError::NotRunning)?;
+        let area = Arc::new(area);
+        self.shared.push(Shared::Area(area.clone()));
+        output.send(Message::Block(area))
     }
 
     pub fn set_show(&mut self, show: Show) -> Result<(), EngineError> {

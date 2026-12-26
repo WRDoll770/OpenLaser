@@ -1,4 +1,6 @@
-use core_model::{Effects, InterfaceConfig, Shape};
+use std::sync::Arc;
+
+use core_model::{BlockedArea, Effects, InterfaceConfig, Shape};
 
 use crate::frame::LaserPoint;
 use crate::optimizer::PointOptimizer;
@@ -12,6 +14,7 @@ use crate::safety::SafetyGuard;
 /// `beat` counts from the moment at which the shapes were switched on.
 pub fn still_frame(
     config: &InterfaceConfig,
+    blocked: &BlockedArea,
     shapes: &[(&Shape, &Effects)],
     beat: f64,
 ) -> Vec<LaserPoint> {
@@ -22,7 +25,7 @@ pub fn still_frame(
     for (shape, effects) in shapes {
         paths.add_shape(shape, &effects.resolve(beat), &config.correction);
     }
-    let mut guard = SafetyGuard::new();
+    let mut guard = SafetyGuard::new(Arc::new(blocked.clone()));
     let mut optimizer = PointOptimizer::new();
     let (raw, _) = optimizer.render(&paths, &config.scanner, guard.last_position());
     let (frame, _) = guard.check(raw, &config, false, 0.0);
@@ -43,7 +46,12 @@ mod tests {
             },
         };
         let shape = Shape::new("x", vec![line(-0.5), line(0.5)]);
-        let points = still_frame(config, &[(&shape, &Effects::default())], 0.0);
+        let points = still_frame(
+            config,
+            &BlockedArea::default(),
+            &[(&shape, &Effects::default())],
+            0.0,
+        );
         let lit = points.iter().filter(|p| p.color.is_lit());
         lit.map(|p| p.pos).collect()
     }
