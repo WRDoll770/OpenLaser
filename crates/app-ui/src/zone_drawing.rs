@@ -195,7 +195,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use eframe::egui::{Modifiers, Vec2};
+    use core_model::{Command, PlacedLaser};
+    use eframe::egui::{Modifiers, Shape, Vec2};
     use egui_kittest::Harness;
 
     use super::*;
@@ -252,5 +253,49 @@ mod tests {
         drag(&mut h, at(0.6, 0.6), at(0.9, 0.9), Modifiers::NONE);
         assert_eq!(zones(&h).len(), 1);
         assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn zones_can_be_hidden_in_the_flat_picture() {
+        let mut h = harness();
+        let interfaces = &h.state().session.project().interfaces;
+        let mut config = interfaces.values().next().unwrap().clone();
+        let id = config.id;
+        let outline = rectangle(-1.0, 1.0, -1.0, -0.4);
+        config.safety.zones.push(new_zone(&[], outline));
+        // Around the laser, so the whole picture is blocked.
+        let mut zone = core_model::RoomZone::new("x");
+        zone.position.z = 0.0;
+        let commands = vec![
+            Command::PutInterface(config),
+            Command::PutLaser(PlacedLaser::new("A", Some(id))),
+            Command::PutRoomZone(zone),
+        ];
+        let session = &mut h.state_mut().session;
+        session.execute(Command::Batch(commands));
+        h.run_steps(3);
+        // Dashes of the outline, and the area of the zone in the room.
+        let drawn = |h: &Harness<'_, App>| {
+            let shapes = || h.output().shapes.iter().map(|s| &s.shape);
+            let red = Color32::from_rgb(200, 60, 60);
+            let dash =
+                |s: &&Shape| matches!(s, Shape::LineSegment { stroke, .. } if stroke.color == red);
+            let area = |s: &&Shape| matches!(s, Shape::Mesh(m) if m.vertices.iter().any(|v| v.color == Color32::from_rgb(70, 18, 18)));
+            (shapes().any(|s| dash(&s)), shapes().any(|s| area(&s)))
+        };
+        assert_eq!(drawn(&h), (true, true));
+        click(&mut h, "Sperrzonen");
+        assert_eq!(drawn(&h), (false, false));
+        let session = &h.state().session;
+        assert_eq!(session.blocked(id).unwrap().share(), 1.0, "still dark");
+        assert_eq!(session.interface(id).unwrap().safety.zones.len(), 1);
+
+        // Whoever draws them sees them.
+        click(&mut h, "Zonen im Bild zeichnen");
+        assert_eq!(drawn(&h), (true, true));
+        click(&mut h, "Fertig");
+        assert_eq!(drawn(&h), (false, false));
+        click(&mut h, "Sperrzonen");
+        assert_eq!(drawn(&h), (true, true));
     }
 }

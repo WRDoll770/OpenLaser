@@ -176,6 +176,11 @@ impl App {
             .on_hover_text("Zonen im Bild zeigen. Ausgeblendet bleiben sie genauso gesperrt.");
     }
 
+    /// For the flat pictures. Whoever draws zones has to see them.
+    pub(crate) fn shows_flat_zones(&self) -> bool {
+        self.space.zones.shown || self.draws_zones()
+    }
+
     pub(crate) fn commit_zone(&mut self) {
         self.space.zones.held = None;
         if let Some(draft) = self.space.zones.draft.take() {

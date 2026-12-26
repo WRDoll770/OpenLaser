@@ -535,6 +535,7 @@ impl App {
             preview::State::Live
         };
         let draws = self.draws_zones();
+        let shows = self.shows_flat_zones();
         let sense = if draws {
             Sense::click_and_drag()
         } else {
@@ -556,8 +557,8 @@ impl App {
                 ui.painter(),
                 rect,
                 points,
-                &config.safety.zones,
-                self.session.blocked(id),
+                if shows { &config.safety.zones } else { &[] },
+                self.session.blocked(id).filter(|_| shows),
                 selected,
                 state,
             );
@@ -722,6 +723,9 @@ impl App {
             }
             ui.toggle_value(draw, "Zonen im Bild zeichnen");
         });
+        if !self.shows_flat_zones() && !config.safety.zones.is_empty() {
+            ui.weak("Die Zonen sind im Bild ausgeblendet, aber weiter gesperrt.");
+        }
         ui.weak(
             "Diese Zonen gelten nur für dieses Interface. Zonen im Raum gibt es in der 3D-Ansicht.",
         );
