@@ -2,13 +2,16 @@
 
 use analysis_offline::Transition;
 use audio_engine::{DeckState, PlayerStatus, StemPlay};
-use core_model::{Command, Mix, MixPart, ModelError, ShowAction, Song, SongId, TempoMap};
+use core_model::{
+    Command, Mix, MixLayer, MixPart, ModelError, ShowAction, Song, SongId, Stem, StemSet, TempoMap,
+};
 use eframe::egui::{
-    self, Button, ComboBox, DragValue, ProgressBar, Rect, ScrollArea, Sense, TextEdit, Ui,
-    UiBuilder, Vec2,
+    self, Button, ComboBox, DragValue, ProgressBar, Rect, RichText, ScrollArea, Sense, TextEdit,
+    Ui, UiBuilder, Vec2,
 };
 
-use crate::mix_lanes::{LANE, Lane, Plan, RULER, Window, fits, lane_rect};
+use crate::mix_cuts::{Copied, Cut, Piece, Places, percent, remove, tracks};
+use crate::mix_lanes::{LANE, Lane, Plan, RULER, Tracks, Window, fits, lane_rect};
 use crate::player::clock;
 use crate::ui::App;
 
@@ -25,7 +28,10 @@ pub struct MixWindow {
     pub(crate) rows: Vec<Row>,
     /// Earlier states, the latest one last.
     undo: Vec<Vec<Row>>,
-    pub(crate) selected: Option<usize>,
+    pub(crate) selected: Option<Piece>,
+    pub(crate) copied: Option<Copied>,
+    /// What a button or key asks for.
+    pub(crate) wanted: Option<Cut>,
     pub(crate) held: Option<Held>,
     pub(crate) window: Window,
     pub(crate) snap: Snap,
@@ -55,6 +61,8 @@ impl Default for MixWindow {
             rows: Vec::new(),
             undo: Vec::new(),
             selected: None,
+            copied: None,
+            wanted: None,
             held: None,
             window: Window::default(),
             snap: Snap::default(),
@@ -71,7 +79,7 @@ impl Default for MixWindow {
 }
 
 /// What part of a song is played. Beats count from its first bar line.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Row {
     pub song: SongId,
     pub from: f64,
@@ -84,6 +92,10 @@ pub(crate) struct Row {
     pub speed: f64,
     /// The stems change over one after the other.
     pub by_stems: bool,
+    /// What is heard of the song.
+    pub stems: StemSet,
+    /// What lies over it, in beats of the songs.
+    pub layers: Vec<MixLayer>,
 }
 
 /// Where songs can be placed and cut.
@@ -97,7 +109,7 @@ pub(crate) enum Snap {
 
 impl Snap {
     /// The nearest place, where `bars` are the bar lines of the song or the mix.
-    fn nearest(self, beat: f64, bars: Bars) -> f64 {
+    pub(crate) fn nearest(self, beat: f64, bars: Bars) -> f64 {
         match self {
             Self::Off => beat,
             Self::Beat => beat.round(),
@@ -113,7 +125,7 @@ impl Snap {
     }
 
     /// The nearest place between `least` and `most`, if there is one.
-    fn within(self, beat: f64, bars: Bars, least: f64, most: f64) -> Option<f64> {
+    pub(crate) fn within(self, beat: f64, bars: Bars, least: f64, most: f64) -> Option<f64> {
         const LITTLE: f64 = 1e-6;
         let (first, last) = match self {
             Self::Off => (least, most),
@@ -127,7 +139,7 @@ impl Snap {
 
 /// The bar lines of a grid, for places that count in beats from `zero`.
 #[derive(Clone, Copy)]
-struct Bars<'a> {
+pub(crate) struct Bars<'a> {
     map: &'a TempoMap,
     zero: f64,
 }
@@ -137,6 +149,10 @@ impl<'a> Bars<'a> {
     fn of_song(map: &'a TempoMap) -> Self {
         let zero = map.meters()[0].beat;
         Self { map, zero }
+    }
+
+    pub(crate) fn of_mix(map: &'a TempoMap) -> Self {
+        Self { map, zero: 0.0 }
     }
 
     fn next(self, place: f64) -> f64 {
@@ -162,7 +178,7 @@ pub(crate) enum Part {
 
 /// A track that the mouse has taken hold of.
 pub(crate) struct Held {
-    pub row: usize,
+    pub piece: Piece,
     pub part: Part,
     pub from_x: f32,
     /// Beat of the mix under the mouse at the beginning.
@@ -173,6 +189,9 @@ pub(crate) struct Held {
     pub map_before: TempoMap,
     /// Beat of the mix on which the first bar line lies that is played of the song.
     pub origin: f64,
+    /// Grid and length of the song, only of a layer.
+    pub song: Option<(TempoMap, f64)>,
+    pub places: Places,
     pub before: Vec<Row>,
 }
 
@@ -180,39 +199,37 @@ pub(crate) struct Held {
 /// pulled only as far as possible. All later songs move along.
 pub(crate) fn moved(held: &Held, beats: f64, snap: Snap, maps: &[(&TempoMap, f64)]) -> Vec<Row> {
     let mut rows = held.before.clone();
-    let i = held.row;
+    let i = held.piece.row;
     let Row {
         from, to, overlap, ..
     } = rows[i];
     let (map, duration_s) = maps[i];
-    let before = i.checked_sub(1).map(|i| rows[i]);
+    let before = i.checked_sub(1).map(|i| &rows[i]);
     // What is left of the neighbours and of the song itself for this transition.
     let free = before.map_or(0.0, |r| r.to - r.from - r.overlap);
+    let before = before.is_some();
     let next = rows.get(i + 1).map_or(0.0, |r| r.overlap);
     let row = &mut rows[i];
     match held.part {
         Part::Start => {
             // The rest of the song stays where it is.
             let (least, most) = match before {
-                Some(_) => ((from + overlap - free).max(0.0), from + overlap),
-                None => (0.0, to - next),
+                true => ((from + overlap - free).max(0.0), from + overlap),
+                false => (0.0, to - next),
             };
             let most = most.min(to - 1.0);
             if let Some(new) = snap.within(from + beats, Bars::of_song(map), least, most) {
                 row.from = new;
-                if before.is_some() {
+                if before {
                     row.overlap = (overlap - (new - from)).max(0.0);
                 }
             }
         }
-        Part::Middle if before.is_some() => {
+        Part::Middle if before => {
             // On the lines of the mix, so that the beats of both songs meet.
             let at = held.origin;
             let least = at + overlap - free.min(to - from - next);
-            let bars = Bars {
-                map: &held.map_before,
-                zero: 0.0,
-            };
+            let bars = Bars::of_mix(&held.map_before);
             if let Some(new) = snap.within(at + beats, bars, least, at + overlap) {
                 row.overlap = (overlap - (new - at)).max(0.0);
             }
@@ -296,6 +313,8 @@ impl Row {
             volume: 100,
             speed: 1.0,
             by_stems: false,
+            stems: StemSet::ALL,
+            layers: Vec::new(),
         }
     }
 
@@ -319,6 +338,8 @@ impl Row {
             volume: (part.volume * 100.0).round() as i64,
             speed: part.speed,
             by_stems: part.by_stems,
+            stems: part.stems,
+            layers: part.layers.clone(),
         }
     }
 
@@ -337,6 +358,8 @@ impl Row {
             volume: self.volume as f32 / 100.0,
             speed: self.speed,
             by_stems: self.by_stems && !is_first,
+            stems: self.stems,
+            layers: self.layers.clone(),
         }
     }
 }
@@ -347,7 +370,9 @@ enum Edit {
     Up(usize),
     /// All songs get this tempo.
     SameTempo(f64),
-    Remove(usize),
+    Remove(Piece),
+    /// The stems of a song are missing.
+    Separate(SongId),
 }
 
 impl MixWindow {
@@ -367,17 +392,18 @@ impl MixWindow {
         let before = if self.open { self.undo.pop() } else { None };
         let Some(rows) = before else { return false };
         self.held = None;
+        self.selected = None;
         self.rows = rows;
         true
     }
+}
 
-    /// After a change of order a transition may be longer than its songs.
-    fn shorten_transitions(&mut self) {
-        let length = |row: &Row| row.to - row.from;
-        for i in 1..self.rows.len() {
-            let most = half(length(&self.rows[i - 1]).min(length(&self.rows[i])));
-            self.rows[i].overlap = self.rows[i].overlap.min(most);
-        }
+/// After a change of order a transition may be longer than its songs.
+pub(crate) fn shorten_transitions(rows: &mut [Row]) {
+    let length = |row: &Row| row.to - row.from;
+    for i in 1..rows.len() {
+        let most = half(length(&rows[i - 1]).min(length(&rows[i])));
+        rows[i].overlap = rows[i].overlap.min(most);
     }
 }
 
@@ -478,7 +504,10 @@ fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lanes: &[Lane], snap: Snap) 
             edit = Some(Edit::Up(i));
         }
         if ui.small_button("Entfernen").clicked() {
-            edit = Some(Edit::Remove(i));
+            edit = Some(Edit::Remove(Piece {
+                row: i,
+                layer: None,
+            }));
         }
     });
     ui.horizontal(|ui| {
@@ -534,6 +563,102 @@ fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lanes: &[Lane], snap: Snap) 
         let most = (MixPart::MAX_VOLUME * 100.0) as i64;
         let field = DragValue::new(&mut row.volume).range(0..=most).suffix(" %");
         ui.add(field).labelled_by(label.id);
+        stem_choice(ui, &mut row.stems, lane.loudness.has_stems());
+    });
+    edit
+}
+
+/// Which stems are heard of a piece.
+fn stem_choice(ui: &mut Ui, stems: &mut StemSet, has_stems: bool) {
+    if !has_stems && stems.is_all() {
+        return;
+    }
+    ui.spacing_mut().item_spacing.x = 3.0;
+    for stem in Stem::ALL {
+        let name = crate::stems::name(stem);
+        let short = name.get(..1).unwrap_or(name);
+        let on = stems.has(stem);
+        let text = RichText::new(short).color(if on {
+            crate::stems::colour(stem)
+        } else {
+            ui.visuals().weak_text_color()
+        });
+        let hint = match on {
+            true => format!("{name} stumm schalten"),
+            false => format!("{name} mitspielen"),
+        };
+        if ui.selectable_label(on, text).on_hover_text(hint).clicked() {
+            stems.toggle(stem);
+        }
+    }
+    if !has_stems {
+        ui.colored_label(ui.visuals().warn_fg_color, "!")
+            .on_hover_text("Der Song hat keine Stems mehr, deshalb ist er ganz zu hören.");
+    }
+}
+
+/// Settings of a piece that lies over the songs.
+fn layer_head(ui: &mut Ui, piece: Piece, layer: &mut MixLayer, lane: &Lane) -> Option<Edit> {
+    let mut edit = None;
+    let bars = Bars::of_song(lane.map);
+    let end = bars.zero + song_end(lane.duration_s, lane.map);
+    ui.spacing_mut().item_spacing.y = 3.0;
+    ui.horizontal(|ui| {
+        ui.weak("Darüber");
+        let bpm = lane.map.bpm_at(lane.duration_s / 2.0);
+        for (text, pace) in [("½", 0.5), ("1", 1.0), ("2", 2.0)] {
+            let hint = format!(
+                "Der Song hat {bpm:.0} BPM und folgt dem Tempo des Mixes. Mit ½ oder 2 zählt er \
+                 halb oder doppelt so schnell, zum Beispiel bei 90 und 180 BPM."
+            );
+            ui.selectable_value(&mut layer.pace, pace, text)
+                .on_hover_text(hint);
+        }
+        if ui.small_button("Entfernen").clicked() {
+            edit = Some(Edit::Remove(piece));
+        }
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label("Ab Takt");
+        let mut from = layer.from_beat - bars.zero;
+        let most = end - bars.zero - layer.length_beats * layer.pace;
+        let field = place_field(&mut from, bars).range(0.0..=most.max(0.0));
+        let hint = "Welche Stelle des Songs zu hören ist. 3.2 ist der zweite Beat in Takt 3.";
+        let field = ui.add(field).labelled_by(label.id).on_hover_text(hint);
+        if field.changed() {
+            layer.from_beat = from + bars.zero;
+        }
+        let label = ui.label("Länge");
+        let most = ((end - layer.from_beat) / layer.pace).max(layer.length_beats);
+        let field = DragValue::new(&mut layer.length_beats)
+            .range(0.25..=most)
+            .speed(0.1)
+            .max_decimals(2)
+            .suffix(" Beats");
+        ui.add(field).labelled_by(label.id);
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label("Blende");
+        let field = DragValue::new(&mut layer.fade_beats)
+            .range(0.0..=64.0)
+            .speed(0.05)
+            .max_decimals(2)
+            .suffix(" Beats");
+        ui.add(field)
+            .labelled_by(label.id)
+            .on_hover_text("So lange wird es ein- und ausgeblendet");
+        if lane.loudness.is_known() && !lane.loudness.has_stems() {
+            let hint = "Danach lässt sich zum Beispiel nur die Melodie darüberlegen";
+            let button = ui.small_button("In Stems trennen").on_hover_text(hint);
+            if button.clicked() {
+                edit = Some(Edit::Separate(layer.song));
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        let label = ui.label("Lautstärke");
+        ui.add(percent(&mut layer.volume)).labelled_by(label.id);
+        stem_choice(ui, &mut layer.stems, lane.loudness.has_stems());
     });
     edit
 }
@@ -574,8 +699,13 @@ impl App {
             let map = songs.get(&part.song)?.tempo_map.as_ref()?;
             Some(Row::from_part(part, map))
         };
-        let rows: Vec<_> = mix.parts.iter().filter_map(row).collect();
-        let missing = mix.parts.len() - rows.len();
+        let mut rows: Vec<_> = mix.parts.iter().filter_map(row).collect();
+        for row in &mut rows {
+            let known = |id| songs.get(&id).is_some_and(|s| s.tempo_map.is_some());
+            row.layers.retain(|layer| known(layer.song));
+        }
+        let layers: usize = rows.iter().map(|row| row.layers.len()).sum();
+        let missing = mix.parts.len() - rows.len() + mix.layers().count() - layers;
         self.mixes = MixWindow {
             open: true,
             title: song.title.clone(),
@@ -635,12 +765,22 @@ impl App {
         let mut area = ui.ctx().content_rect();
         // Never over the blackout button.
         area.min.y = top;
-        egui::Window::new("Mix")
+        let shown = egui::Window::new("Mix")
             .open(&mut open)
             .default_size([(area.width() - 60.0).min(1300.0), 520.0])
             .default_pos([30.0, top + 10.0])
             .constrain_to(area)
             .show(ui.ctx(), |ui| self.mix_form(ui));
+        // The keys belong to whatever was clicked last.
+        let outside = shown.is_some_and(|shown| {
+            let pressed = ui.input(|i| i.pointer.any_pressed().then(|| i.pointer.interact_pos()));
+            pressed
+                .flatten()
+                .is_some_and(|at| !shown.response.rect.contains(at))
+        });
+        if outside && !ui.ctx().any_popup_open() {
+            self.mixes.selected = None;
+        }
         // Saving closes it as well.
         self.mixes.open &= open;
     }
@@ -697,9 +837,11 @@ impl App {
         ui.add_space(6.0);
         // Without song or tempo there is nothing to play.
         let songs = &self.session.project().songs;
-        self.mixes
-            .rows
-            .retain(|row| songs.get(&row.song).is_some_and(|s| s.tempo_map.is_some()));
+        let known = |id: SongId| songs.get(&id).is_some_and(|s| s.tempo_map.is_some());
+        self.mixes.rows.retain(|row| known(row.song));
+        for row in &mut self.mixes.rows {
+            row.layers.retain(|layer| known(layer.song));
+        }
         if self.mixes.rows.is_empty() {
             ui.weak("Songs brauchen ein erkanntes Tempo, um hier zu erscheinen.");
             return;
@@ -715,6 +857,18 @@ impl App {
             }
             return;
         };
+        ui.horizontal_wrapped(|ui| {
+            self.cut_tools(ui);
+            ui.separator();
+            self.lay_song(ui, &plan);
+        });
+        // The buttons may have changed it already.
+        let Ok(plan) = self.planned_mix() else { return };
+        self.cut(ui.ctx(), &plan);
+        let Ok(plan) = self.planned_mix() else { return };
+        if self.mixes.rows.is_empty() {
+            return;
+        }
         self.tracks(ui, &plan);
         self.follow_edits(ui, &plan);
         let rows = &self.mixes.rows;
@@ -728,7 +882,8 @@ impl App {
         self.mixes.join_all = auto.clicked();
         ui.weak(
             "Song ziehen: Übergang länger oder kürzer. Am Rand ziehen: Anfang oder Ende \
-             zuschneiden. Strg oder Cmd mit Mausrad: zoomen.",
+             zuschneiden. Klick: Stück wählen und rote Linie setzen. Strg oder Cmd mit Mausrad: \
+             zoomen.",
         );
         ui.separator();
         self.render_row(ui, &plan);
@@ -826,23 +981,30 @@ impl App {
     fn tracks(&mut self, ui: &mut Ui, plan: &Plan) {
         for row in &self.mixes.rows {
             self.session.want_loudness(row.song);
+            for layer in &row.layers {
+                self.session.want_loudness(layer.song);
+            }
         }
         let songs = &self.session.project().songs;
-        let lanes: Vec<_> = self
-            .mixes
-            .rows
-            .iter()
-            .filter_map(|row| {
-                let song = songs.get(&row.song)?;
-                Some(Lane {
-                    title: &song.title,
-                    map: song.tempo_map.as_ref()?,
-                    duration_s: song.duration_s,
-                    loudness: self.session.loudness(row.song).unwrap_or_default(),
-                })
+        let lane = |id: SongId| {
+            let song = songs.get(&id)?;
+            Some(Lane {
+                title: &song.title,
+                map: song.tempo_map.as_ref()?,
+                duration_s: song.duration_s,
+                loudness: self.session.loudness(id).unwrap_or_default(),
             })
-            .collect();
-        let height = RULER + LANE * lanes.len() as f32;
+        };
+        let rows = &self.mixes.rows;
+        let lanes: Vec<_> = rows.iter().filter_map(|row| lane(row.song)).collect();
+        let above = |row: &Row| row.layers.iter().filter_map(|l| lane(l.song)).collect();
+        let tracks = Tracks {
+            pieces: tracks(rows),
+            layers: rows.iter().map(above).collect(),
+            rows: lanes,
+        };
+        let lanes = &tracks.rows;
+        let height = RULER + LANE * tracks.pieces.len() as f32;
         // The rest of the window needs some space as well.
         let most = (ui.available_height() - 90.0).max(RULER + LANE);
         let before = self.mixes.rows.clone();
@@ -853,39 +1015,58 @@ impl App {
             let size = Vec2::new(ui.available_width(), height);
             let (all, _) = ui.allocate_exact_size(size, Sense::hover());
             let (heads, area) = all.split_left_right_at_x(all.left() + HEAD);
-            for (i, row) in self.mixes.rows.iter_mut().enumerate() {
+            for (i, pieces) in tracks.pieces.iter().enumerate() {
                 let head = lane_rect(heads, i).shrink2(Vec2::new(4.0, 2.0));
+                // Of several pieces the chosen one can be changed.
+                let chosen = pieces.iter().find(|p| self.mixes.selected == Some(**p));
+                let piece = *chosen.unwrap_or(&pieces[0]);
                 let builder = UiBuilder::new().id_salt(i).max_rect(head);
+                let row = &mut self.mixes.rows[piece.row];
                 ui.scope_builder(builder, |ui| {
-                    edit = edit.take().or(track_head(ui, i, row, &lanes, snap));
+                    let new = match piece.layer {
+                        Some(layer) => {
+                            let lane = &tracks.layers[piece.row][layer];
+                            layer_head(ui, piece, &mut row.layers[layer], lane)
+                        }
+                        None => track_head(ui, piece.row, row, lanes, snap),
+                    };
+                    edit = edit.take().or(new);
                 });
             }
-            self.mixes.lanes(ui, area, plan, &lanes);
+            self.mixes.lanes(ui, area, plan, &tracks);
         });
         let maps: Vec<_> = lanes.iter().map(|l| (l.map, l.duration_s)).collect();
         if self.mixes.held.is_none() && !fits(&self.mixes.rows, &maps) {
             self.mixes.rows.clone_from(&before);
         }
+        let mut separate = None;
         match edit {
-            Some(Edit::Join(i)) => join(&mut self.mixes.rows, std::iter::once(i), &lanes),
+            Some(Edit::Join(i)) => join(&mut self.mixes.rows, std::iter::once(i), lanes),
             Some(Edit::Up(i)) => self.mixes.rows.swap(i, i - 1),
             Some(Edit::SameTempo(wanted)) => {
-                for (row, lane) in self.mixes.rows.iter_mut().zip(&lanes) {
+                for (row, lane) in self.mixes.rows.iter_mut().zip(lanes) {
                     row.speed = speed_for(wanted, lane.map.bpm_at(lane.duration_s / 2.0));
                 }
             }
-            Some(Edit::Remove(i)) => drop(self.mixes.rows.remove(i)),
+            Some(Edit::Remove(piece)) => {
+                remove(&mut self.mixes.rows, piece);
+                self.mixes.selected = None;
+            }
+            Some(Edit::Separate(song)) => separate = Some(song),
             None => {}
         }
         if std::mem::take(&mut self.mixes.join_all) {
-            join(&mut self.mixes.rows, 1..lanes.len(), &lanes);
+            join(&mut self.mixes.rows, 1..lanes.len(), lanes);
         }
         if matches!(edit, Some(Edit::Up(_) | Edit::Remove(_))) {
-            self.mixes.shorten_transitions();
+            shorten_transitions(&mut self.mixes.rows);
         }
         // What the mouse does is remembered as one step when it lets go.
         if !was_held && self.mixes.held.is_none() {
             self.mixes.remember(before);
+        }
+        if let Some(song) = separate {
+            self.session.separate(song);
         }
     }
 
@@ -965,25 +1146,29 @@ mod tests {
             volume: 100,
             speed: 1.0,
             by_stems: false,
+            stems: StemSet::ALL,
+            layers: Vec::new(),
         };
-        let rows = [row; 3];
+        let rows = [(); 3].map(|()| row.clone());
         let held = |row, part| Held {
-            row,
+            piece: Piece { row, layer: None },
             part,
             from_x: 0.0,
             from_beat: 0.0,
             map: map.clone(),
             map_before: map.clone(),
             origin: 168.0,
+            song: None,
+            places: Places::default(),
             before: rows.to_vec(),
         };
-        let pull_by = |snap, part, beats| moved(&held(1, part), beats, snap, &maps)[1];
+        let pull_by = |snap, part, beats| moved(&held(1, part), beats, snap, &maps)[1].clone();
         let pull = |part, bars: i32| pull_by(Snap::Bar, part, f64::from(bars) * 4.0 + 0.9);
         let expect = |from: i32, to: i32, overlap: i32| Row {
             from: f64::from(from),
             to: f64::from(to),
             overlap: f64::from(overlap),
-            ..row
+            ..row.clone()
         };
         assert_eq!(pull(Part::Middle, 3), expect(0, 200, 20));
         assert_eq!(pull(Part::Middle, -3), expect(0, 200, 44));
@@ -1044,8 +1229,10 @@ mod tests {
             volume: 100,
             speed: 1.0,
             by_stems: false,
+            stems: StemSet::ALL,
+            layers: Vec::new(),
         };
-        let mut rows = vec![row; 3];
+        let mut rows = vec![row.clone(); 3];
         join(&mut rows, 1..3, &lanes);
         // The end of each song lies under the second half of the next intro.
         assert_eq!((rows[0].from, rows[0].to), (0.0, 192.0));
@@ -1057,7 +1244,7 @@ mod tests {
         let map = map.with_new_one(5.5).unwrap();
         let lanes = lanes.map(|lane| Lane { map: &map, ..lane });
         let to = whole_bars(48.0, &map);
-        let mut rows = vec![Row { to, ..row }; 3];
+        let mut rows = vec![Row { to, ..row.clone() }; 3];
         join(&mut rows, 1..3, &lanes);
         assert!(rows[1].overlap >= 16.0);
         let bars = Bars::of_song(&map);
@@ -1106,22 +1293,30 @@ mod tests {
             volume: 100,
             speed: 1.0,
             by_stems: false,
+            stems: StemSet::ALL,
+            layers: Vec::new(),
         };
         let held = |row_index, part, from: f64| {
-            let mut before = vec![row; 2];
+            let mut before = vec![row.clone(); 2];
             before[1].from = from;
             Held {
-                row: row_index,
+                piece: Piece {
+                    row: row_index,
+                    layer: None,
+                },
                 part,
                 from_x: 0.0,
                 from_beat: 0.0,
                 map: map.clone(),
                 map_before: map.clone(),
                 origin: 182.0 + Bars::of_song(&map).next(from) - from,
+                song: None,
+                places: Places::default(),
                 before,
             }
         };
-        let pull = |held: Held, beats| moved(&held, beats, Snap::Bar, &maps)[held.row];
+        let pull =
+            |held: Held, beats| moved(&held, beats, Snap::Bar, &maps)[held.piece.row].clone();
         // Cut on the lines of its own section.
         assert_eq!(pull(held(0, Part::Start, 0.0), 4.8).from, 4.0);
         assert_eq!(pull(held(0, Part::Start, 0.0), 5.2).from, 6.0);
@@ -1132,6 +1327,105 @@ mod tests {
         // It begins one beat before a bar line, which is what has to fit.
         assert_eq!(pull(held(1, Part::Middle, 5.0), 3.2).overlap, 13.0);
         assert_eq!(pull(held(1, Part::Middle, 5.0), 0.1).overlap, 17.0);
+    }
+
+    #[test]
+    fn pieces_are_cut_and_laid_over_with_buttons_and_keys() {
+        use egui::{Event, Key, Modifiers};
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = harness();
+        h.state_mut().session = Session::open(&dir.path().join("library.sqlite"));
+        let files: Vec<_> = ["A.wav", "B.wav"].map(|n| dir.path().join(n)).into();
+        files.iter().for_each(|f| write_clicks(f));
+        h.state_mut().session.import(files);
+        wait(&mut h, |app| {
+            let songs = &app.session.project().songs;
+            songs.len() == 2 && app.session.analyses_left() == 0
+        });
+        let (a, b) = (song(&h, "A").id, song(&h, "B").id);
+        h.state_mut().change_tempo(a);
+        h.run_steps(3);
+        let rows = |h: &Harness<'_, App>| h.state().mixes.rows.clone();
+        let layers = |h: &Harness<'_, App>| h.state().mixes.rows[0].layers.clone();
+        assert_eq!(rows(&h).len(), 1);
+        let whole = rows(&h)[0].to;
+
+        h.state_mut().mixes.cursor_s = 4.1;
+        click(&mut h, "Teilen");
+        h.run_steps(2);
+        assert_eq!(rows(&h).len(), 2);
+        assert_eq!(rows(&h)[0].to, rows(&h)[1].from);
+        assert_eq!(rows(&h)[1].to, whole);
+        click(&mut h, "Duplizieren");
+        assert_eq!(rows(&h).len(), 3);
+        h.key_press_modifiers(Modifiers::NONE, Key::Delete);
+        h.run_steps(3);
+        assert_eq!(rows(&h).len(), 2);
+        // The first piece is chosen with the mouse, copied and put in at the end.
+        let point = |h: &Harness<'_, App>, track: usize, beat: f64| {
+            let plan = h.state().planned_mix().unwrap();
+            let area = h.state().mixes.area;
+            let part = plan.map.time_at(beat) / (plan.duration_s() * 1.03);
+            let x = area.left() + area.width() * part as f32;
+            egui::pos2(x, lane_rect(area, track).center().y)
+        };
+        let press = |h: &mut Harness<'_, App>, at: egui::Pos2| {
+            h.drag_at(at);
+            h.run_steps(2);
+            h.drop_at(at);
+            h.run_steps(2);
+        };
+        let at = point(&h, 0, 3.0);
+        press(&mut h, at);
+        let first = Piece {
+            row: 0,
+            layer: None,
+        };
+        assert_eq!(h.state().mixes.selected, Some(first));
+        h.event(Event::Copy);
+        h.run_steps(2);
+        h.state_mut().mixes.cursor_s = 1000.0;
+        h.event(Event::Paste("OpenLaser".into()));
+        h.run_steps(2);
+        assert_eq!(rows(&h).len(), 3);
+        assert_eq!((rows(&h)[2].from, rows(&h)[2].to), (0.0, rows(&h)[0].to));
+
+        // Another song is laid over it and pulled two beats to the right.
+        h.state_mut().mixes.cursor_s = 0.0;
+        click(&mut h, "+ Song darüberlegen");
+        h.get_all_by_label("B").last().unwrap().click();
+        h.run_steps(3);
+        assert_eq!(layers(&h).len(), 1);
+        assert_eq!((layers(&h)[0].song, layers(&h)[0].stems), (b, StemSet::ALL));
+        let start = h.state().planned_mix().unwrap().starts[0];
+        let (from, to) = (point(&h, 1, start + 4.0), point(&h, 1, start + 6.0));
+        let before = layers(&h)[0].at_beat;
+        h.drag_at(from);
+        h.run_steps(2);
+        h.hover_at(to);
+        h.run_steps(2);
+        h.drop_at(to);
+        h.run_steps(3);
+        assert!((layers(&h)[0].at_beat - before - 2.0).abs() < 0.5);
+        click(&mut h, "Schritt zurück");
+        assert_eq!(layers(&h)[0].at_beat, before);
+
+        // All of it survives being saved.
+        let title = "A (anderes Tempo)";
+        click(&mut h, "Mix erstellen");
+        wait(&mut h, |app| app.session.mix_progress().is_none());
+        assert_eq!(h.state().session.error, None);
+        let (id, mut known) = (song(&h, title).id, rows(&h));
+        // Without meaning for the first one.
+        known[0].overlap = 0.0;
+        h.state_mut().edit_mix(id);
+        assert_eq!(rows(&h), known);
+        // Without the window the keys belong to the rest again.
+        h.state_mut().mixes.open = false;
+        h.key_press_modifiers(Modifiers::NONE, Key::Delete);
+        h.run_steps(2);
+        assert_eq!(rows(&h), known);
     }
 
     #[test]

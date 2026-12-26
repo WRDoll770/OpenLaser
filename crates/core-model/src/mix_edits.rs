@@ -2,7 +2,7 @@
 //! Such changes belong to a place in one of the songs, not to a time in the mix.
 
 use crate::{
-    CueOrigin, LaserCue, MeterChange, Mix, ModelError, RemovedCue, Song, SongId, TempoMap,
+    CueOrigin, LaserCue, MeterChange, Mix, MixPart, ModelError, RemovedCue, Song, SongId, TempoMap,
     WarpMarker,
 };
 
@@ -69,13 +69,15 @@ impl<'a> Computed<'a> {
     /// Where a place lies in this mix. `None` if it is cut off, or if the next song
     /// has taken over by then.
     fn beat_of(&self, place: Place) -> Option<f64> {
-        let mut parts = self.mix.parts.iter().enumerate();
-        let (i, part) = parts
-            .by_ref()
-            .filter(|p| p.1.song == place.song)
-            .nth(place.nth)?;
-        let beat = place.beat - part.from_beat + self.starts[i];
-        (beat >= self.starts[i] - SAME && beat < self.limit(i) - SAME).then_some(beat)
+        let in_part = |(i, part): (usize, &MixPart)| {
+            let beat = place.beat - part.from_beat + self.starts[i];
+            (beat >= self.starts[i] - SAME && beat < self.limit(i) - SAME).then_some(beat)
+        };
+        let parts = self.mix.parts.iter().enumerate();
+        let mut parts = parts.filter(|p| p.1.song == place.song);
+        // A song that was cut in the meantime has the place in another part.
+        let same = parts.clone().nth(place.nth).and_then(in_part);
+        same.or_else(|| parts.find_map(in_part))
     }
 
     fn is_like(&self, other: &Self) -> bool {
@@ -486,7 +488,7 @@ fn insert(meters: &mut Vec<MeterChange>, meter: MeterChange) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LaserCue, MixPart, ShapeId};
+    use crate::{LaserCue, ShapeId};
 
     /// 100 s with a "one" at 0.5 s.
     fn song(bpm: f64, beats: u8) -> Song {
@@ -505,6 +507,8 @@ mod tests {
             volume: 1.0,
             speed: 1.0,
             by_stems: false,
+            stems: Default::default(),
+            layers: Vec::new(),
         }
     }
 
@@ -690,15 +694,15 @@ mod tests {
         let old = edited(&new, grid, 10.0);
         let again = |parts| ones(&computed(&songs, parts).with_edits_of(&old, None));
         // Cut off at the end, at the beginning, and with the whole song.
-        let first = part(&a, 0.0, 64.0, 0.0);
-        assert_eq!(again(vec![first, part(&b, 0.0, 40.0, 16.0)]), [0.0]);
-        assert_eq!(again(vec![first, part(&b, 44.0, 40.0, 16.0)]), [0.0]);
-        assert_eq!(again(vec![first]), [0.0]);
+        let first = || part(&a, 0.0, 64.0, 0.0);
+        assert_eq!(again(vec![first(), part(&b, 0.0, 40.0, 16.0)]), [0.0]);
+        assert_eq!(again(vec![first(), part(&b, 44.0, 40.0, 16.0)]), [0.0]);
+        assert_eq!(again(vec![first()]), [0.0]);
         // Now the song comes first, and the next one has bars of its own.
         let parts = vec![part(&b, 0.0, 96.0, 0.0), part(&c, 0.0, 60.0, 0.0)];
         assert_eq!(again(parts), [0.0, 42.0, 96.0]);
         // It still counts when the transition reaches beyond it.
-        let parts = vec![first, part(&b, 36.0, 60.0, 16.0)];
+        let parts = vec![first(), part(&b, 36.0, 60.0, 16.0)];
         assert_eq!(again(parts), [0.0, 48.0 + 6.0]);
     }
 

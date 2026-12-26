@@ -1,12 +1,13 @@
 //! The songs of a mix as tracks below each other, on a common time axis.
 
-use core_model::{Mix, TempoMap, curve_at};
+use core_model::{Mix, PlacedLayer, Stem, StemSet, TempoMap, curve_at};
 use eframe::egui::{
     Color32, CornerRadius, CursorIcon, FontId, Painter, PointerButton, Rect, Response, Sense,
     Stroke, StrokeKind, Ui, Vec2, pos2,
 };
 
 use crate::analysis::Loudness;
+use crate::mix_cuts::{Piece, Places, moved_layer};
 use crate::mixes::{Held, MixWindow, Part, Row, moved};
 use crate::stems::draw_moment;
 use crate::timeline::{PLAYHEAD, View, draw_bars};
@@ -31,6 +32,24 @@ pub struct Lane<'a> {
     pub loudness: std::sync::Arc<Loudness>,
 }
 
+/// What there is to draw.
+pub struct Tracks<'a> {
+    /// The song of every row, and of everything that lies over it.
+    pub rows: Vec<Lane<'a>>,
+    pub layers: Vec<Vec<Lane<'a>>>,
+    /// Which of them are in which track.
+    pub(crate) pieces: Vec<Vec<Piece>>,
+}
+
+impl<'a> Tracks<'a> {
+    fn lane(&self, piece: Piece) -> &Lane<'a> {
+        match piece.layer {
+            Some(layer) => &self.layers[piece.row][layer],
+            None => &self.rows[piece.row],
+        }
+    }
+}
+
 /// The mix as it is planned at the moment.
 pub struct Plan {
     pub mix: Mix,
@@ -42,6 +61,24 @@ pub struct Plan {
 impl Plan {
     fn ends(&self, part: usize) -> f64 {
         self.starts[part] + self.mix.parts[part].length_beats
+    }
+
+    /// Where a layer is heard.
+    fn layer(&self, row: usize, layer: usize) -> Option<PlacedLayer<'_>> {
+        let before = self.mix.parts[..row].iter().map(|p| p.layers.len());
+        let index = before.sum::<usize>() + layer;
+        self.mix.placed_layers(&self.starts).into_iter().nth(index)
+    }
+
+    /// First and last beat in the mix.
+    fn range(&self, piece: Piece) -> (f64, f64) {
+        match piece.layer {
+            Some(layer) => {
+                let placed = self.layer(piece.row, layer);
+                placed.map_or((0.0, 0.0), |p| (p.start, p.end))
+            }
+            None => (self.starts[piece.row], self.ends(piece.row)),
+        }
     }
 
     pub fn duration_s(&self) -> f64 {
@@ -88,7 +125,7 @@ impl Window {
 impl MixWindow {
     /// Draws all tracks into the space beside their heads and lets the mouse move
     /// and trim them.
-    pub fn lanes(&mut self, ui: &mut Ui, area: Rect, plan: &Plan, lanes: &[Lane]) {
+    pub fn lanes(&mut self, ui: &mut Ui, area: Rect, plan: &Plan, tracks: &Tracks) {
         self.area = area;
         let duration_s = plan.duration_s();
         let (from_s, span_s) = self.window.range(duration_s);
@@ -102,26 +139,33 @@ impl MixWindow {
             ui.scope_id().with("mix lanes"),
             Sense::click_and_drag(),
         );
-        self.drag(ui, &response, &view, plan, lanes);
+        self.drag(ui, &response, &view, plan, tracks);
         self.navigate(&response, span_s, duration_s);
 
         let painter = ui.painter_at(area);
         painter.rect_filled(area, 0.0, Color32::BLACK);
-        for (part, lane) in lanes.iter().enumerate() {
-            let row = lane_rect(area, part);
+        for (track, pieces) in tracks.pieces.iter().enumerate() {
+            let row = lane_rect(area, track);
             painter.rect_filled(row, 0.0, Color32::from_gray(18));
-            let selected = self.selected == Some(part);
-            draw_song(&painter, &view, row, plan, part, lane, selected);
+            let colour = COLOURS[track % COLOURS.len()];
+            for piece in pieces {
+                let selected = self.selected == Some(*piece);
+                let lane = tracks.lane(*piece);
+                draw_song(&painter, &view, row, plan, *piece, lane, (colour, selected));
+            }
         }
         draw_bars(&painter, &view, &plan.map, duration_s);
         let cursor = view.x(self.cursor_s);
         painter.vline(cursor, area.y_range(), Stroke::new(2.0, PLAYHEAD));
     }
 
-    fn drag(&mut self, ui: &Ui, response: &Response, view: &View, plan: &Plan, lanes: &[Lane]) {
+    fn drag(&mut self, ui: &Ui, response: &Response, view: &View, plan: &Plan, tracks: &Tracks) {
+        let lanes = &tracks.rows;
         let hit = |at: eframe::egui::Pos2| {
-            (0..plan.starts.len()).find_map(|part| {
-                let rect = song_rect(view, lane_rect(view.rect, part), plan, part);
+            let pieces = tracks.pieces.iter().enumerate();
+            let pieces = pieces.flat_map(|(track, all)| all.iter().map(move |p| (track, *p)));
+            let hit = |(track, piece)| {
+                let rect = song_rect(view, lane_rect(view.rect, track), plan, piece);
                 let near = rect.expand2(Vec2::new(EDGE / 2.0, 0.0));
                 if !near.contains(at) {
                     return None;
@@ -133,8 +177,12 @@ impl MixWindow {
                     x if x > rect.right() - edge => Part::End,
                     _ => Part::Middle,
                 };
-                Some((part, kind))
-            })
+                Some((piece, kind, rect.contains(at)))
+            };
+            let hits: Vec<_> = pieces.filter_map(hit).collect();
+            // At a cut the edges of both pieces are near.
+            let inside = hits.iter().find(|h| h.2).or(hits.first());
+            inside.map(|(piece, kind, _)| (*piece, *kind))
         };
         let kind = match (&self.held, response.hover_pos()) {
             (Some(held), _) => Some(held.part),
@@ -155,22 +203,28 @@ impl MixWindow {
         }
         if response.drag_started_by(PointerButton::Primary)
             && let Some(at) = ui.input(|i| i.pointer.press_origin())
-            && let Some((row, part)) = hit(at)
+            && let Some((piece, part)) = hit(at)
         {
-            self.selected = Some(row);
+            let row = piece.row;
+            self.selected = Some(piece);
             let earlier = Mix::new(plan.mix.parts[..row].to_vec());
             let maps: Vec<_> = lanes[..row].iter().map(|l| l.map).collect();
             // There is nothing before the first song, which does not move anyway.
             let map_before = earlier.tempo_map(&maps);
             let from_beat = plan.mix.parts[row].from_beat;
             self.held = Some(Held {
-                row,
+                piece,
                 part,
                 from_x: at.x,
                 from_beat: plan.map.beat_at(view.time(at.x)),
                 map: plan.map.clone(),
                 map_before: map_before.unwrap_or_else(|_| plan.map.clone()),
                 origin: plan.starts[row] + lanes[row].map.next_bar_line(from_beat) - from_beat,
+                song: piece.layer.map(|_| {
+                    let lane = tracks.lane(piece);
+                    (lane.map.clone(), lane.duration_s)
+                }),
+                places: Places::of(plan, lanes.iter().map(|lane| lane.map)),
                 before: self.rows.clone(),
             });
             // Otherwise everything would shrink and grow under the mouse.
@@ -182,11 +236,15 @@ impl MixWindow {
                 // the song moves.
                 let beats = held.map.beat_at(view.time(at.x)) - held.from_beat;
                 let maps: Vec<_> = lanes.iter().map(|l| (l.map, l.duration_s)).collect();
-                self.rows = if (at.x - held.from_x).abs() < 3.0 {
-                    held.before.clone()
+                let (rows, piece) = if (at.x - held.from_x).abs() < 3.0 {
+                    (held.before.clone(), held.piece)
+                } else if let Some((map, duration_s)) = &held.song {
+                    moved_layer(held, beats, self.snap, (map, *duration_s))
                 } else {
-                    moved(held, beats, self.snap, &maps)
+                    (moved(held, beats, self.snap, &maps), held.piece)
                 };
+                self.rows = rows;
+                self.selected = Some(piece);
             }
             if !response.dragged()
                 && let Some(held) = self.held.take()
@@ -226,9 +284,10 @@ pub fn lane_rect(area: Rect, part: usize) -> Rect {
     Rect::from_min_max(pos2(area.left(), top), pos2(area.right(), top + LANE - GAP))
 }
 
-fn song_rect(view: &View, lane: Rect, plan: &Plan, part: usize) -> Rect {
+fn song_rect(view: &View, lane: Rect, plan: &Plan, piece: Piece) -> Rect {
     let x = |beat: f64| view.x(plan.map.time_at(beat));
-    let (left, right) = (x(plan.starts[part]), x(plan.ends(part)));
+    let (start, end) = plan.range(piece);
+    let (left, right) = (x(start), x(end));
     Rect::from_min_max(pos2(left, lane.top()), pos2(right, lane.bottom()))
 }
 
@@ -237,32 +296,51 @@ fn draw_song(
     view: &View,
     row: Rect,
     plan: &Plan,
-    part: usize,
+    piece: Piece,
     lane: &Lane,
-    selected: bool,
+    (colour, selected): (Color32, bool),
 ) {
-    let rect = song_rect(view, row, plan, part);
+    let rect = song_rect(view, row, plan, piece);
     let visible = rect.intersect(view.rect);
     if !visible.is_positive() {
         return;
     }
-    let colour = COLOURS[part % COLOURS.len()];
     painter.rect_filled(rect, CornerRadius::same(4), colour.gamma_multiply(0.22));
 
     // The sound as it is heard in the mix, and above it how loud it is turned.
     let sound = row
         .shrink2(Vec2::new(0.0, 4.0))
         .with_min_y(row.top() + 20.0);
-    let shift = plan.mix.parts[part].from_beat - plan.starts[part];
-    let song_s = |x: f32| lane.map.time_at(plan.map.beat_at(view.time(x)) + shift);
+    let part = piece.row;
+    let layer = piece.layer.and_then(|layer| plan.layer(part, layer));
+    let (start, from_beat, pace, heard) = match &layer {
+        Some(placed) => {
+            let layer = placed.layer;
+            (placed.start, placed.from_beat, layer.pace, layer.stems)
+        }
+        None => {
+            let song = &plan.mix.parts[part];
+            (plan.starts[part], song.from_beat, 1.0, song.stems)
+        }
+    };
+    let song_s = |x: f32| {
+        let beat = plan.map.beat_at(view.time(x)) - start;
+        lane.map.time_at(from_beat + beat * pace)
+    };
     let has_stems = lane.loudness.has_stems();
+    let heard = if has_stems { heard } else { StemSet::ALL };
+    let audible = Stem::ALL.map(|stem| f32::from(u8::from(heard.has(stem))));
     let fades = plan.mix.stem_fades(part);
     // Of the whole song, and of every stem on top of it.
     let gains = |x: f32| {
-        let beat = plan.map.beat_at(view.time(x)) - plan.starts[part];
-        let stems = fades.each_ref().map(|fade| {
-            let fade = curve_at(fade, beat).filter(|_| has_stems);
-            fade.unwrap_or(1.0)
+        let beat = plan.map.beat_at(view.time(x));
+        if let Some(layer) = &layer {
+            return (layer.gain(beat), audible);
+        }
+        let beat = beat - start;
+        let stems = std::array::from_fn(|i| {
+            let fade = curve_at(&fades[i], beat).filter(|_| has_stems);
+            fade.unwrap_or(1.0) * audible[i]
         });
         (plan.mix.gain(part, beat, has_stems).rest, stems)
     };

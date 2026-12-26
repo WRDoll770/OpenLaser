@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use core_model::{Song, Stem, StemCurve, StemMix, StemParam, TempoMap, curve_at};
+use core_model::{Song, Stem, StemCurve, StemMix, StemParam, StemSet, TempoMap, curve_at};
 
 use crate::decode::{AudioError, Frame, Source};
 use crate::flac::FlacFile;
@@ -117,6 +117,14 @@ impl StemPlay {
 
     pub fn of(song: &Song) -> Self {
         Self::new(song.stem_mix, &song.stem_curves, song.tempo_map.as_ref())
+    }
+
+    /// The same, but the other stems are silent.
+    pub fn only(self, stems: StemSet) -> Self {
+        Self {
+            mix: self.mix.only(stems),
+            ..self
+        }
     }
 
     /// Fades the stems on top of that. Pairs of seconds and volume.

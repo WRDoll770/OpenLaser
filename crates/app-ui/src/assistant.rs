@@ -483,6 +483,23 @@ mod tests {
         let auto = session.project().songs[&auto].mix.clone().unwrap();
         assert!(auto.parts[1].overlap_beats > 0.0);
 
+        // A song that is cut and doubled, with a piece of the other one over it.
+        let over = |stems: Value| {
+            let layer = json!({"song_id": b, "at_beat": 8, "from_beat": 4, "length_beats": 8,
+                "stems": stems});
+            json!({"title": "Schnitt", "songs": [
+                {"song_id": a, "to_beat": 16, "layers": [layer]},
+                {"song_id": a, "to_beat": 16, "overlap_beats": 0}]})
+        };
+        let error = call(session, &file, "create_mix", over(json!(["other"]))).unwrap_err();
+        assert!(error.contains("stems"), "{error}");
+        let all = json!(["drums", "bass", "vocals", "other"]);
+        call(session, &file, "create_mix", over(all)).unwrap();
+        finish(session, &file);
+        let cut = session.project().songs[&id(session, "Schnitt")].clone();
+        let parts = cut.mix.unwrap().parts;
+        assert_eq!((parts.len(), parts[0].layers.len()), (2, 1));
+
         // What is done in the mix while it is rendered again is not lost.
         let shape = *session.project().shapes.keys().next().unwrap();
         let longer = json!({"song_id": mix, "transition": 1, "overlap_beats": 8});
