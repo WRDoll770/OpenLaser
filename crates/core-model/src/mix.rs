@@ -59,8 +59,8 @@ pub struct MixLayer {
     pub from_beat: f64,
     /// In beats of the mix. It may last beyond the part below.
     pub length_beats: f64,
-    /// Beats of its own song per beat of the mix. With `0.5` a song that was counted
-    /// twice as fast as it feels goes along at half its tempo.
+    /// Beats of its own song per beat of the mix. With `2.0` a song that was counted
+    /// twice as fast as it feels goes along as if it had half its tempo.
     #[serde(default = "own_speed")]
     pub pace: f64,
     #[serde(default = "unchanged")]
