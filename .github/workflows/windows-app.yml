@@ -62,7 +62,18 @@ jobs:
           $picture.Save("$env:RUNNER_TEMP/start.png")
           if ($app.MainWindowTitle -ne "OpenLaser" -or -not $app.Responding) { throw "No working window" }
           if (-not (Get-Item $env:OPENLASER_LIBRARY).Length) { throw "No library" }
+          # What Windows stays awake for, per kind. Only administrators may ask.
+          function Get-Requests($kind) {
+            $list = (powercfg /requests) -join "`n"
+            if ($LASTEXITCODE -or $list -notmatch "(?ms)^${kind}:\n(.*?)(\n\n|\z)") { throw "No list of requests: $list" }
+            $Matches[1]
+          }
+          powercfg /requests
+          if ((Get-Requests SYSTEM) -notmatch "OpenLaser\.exe") { throw "The computer may go to sleep" }
+          if ((Get-Requests DISPLAY) -match "OpenLaser\.exe") { throw "The screen may not turn off" }
           Stop-Process $app
+          $app.WaitForExit()
+          if ((Get-Requests SYSTEM) -match "OpenLaser\.exe") { throw "Keeps the computer awake after its end" }
       - uses: actions/upload-artifact@v4
         if: always()
         with:

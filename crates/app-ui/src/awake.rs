@@ -75,15 +75,26 @@ fn sleep_lock(connection: &zbus::blocking::Connection) -> zbus::Result<zbus::zva
     answer.body().deserialize()
 }
 
-/// Windows does not slow down programs that play sound, but it may still go to
-/// sleep when nobody uses the computer.
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-pub struct Awake;
+/// While this exists, Windows does not go to sleep because nobody uses the
+/// computer. It does not slow down programs that play sound anyway. The screen
+/// may still turn off and lock, and closing the lid still means sleep. Belongs
+/// to the thread that made it and ends with that thread.
+#[cfg(windows)]
+pub struct Awake {
+    /// Ends when dropped.
+    _request: Option<keepawake::KeepAwake>,
+}
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(windows)]
 impl Awake {
     pub fn new() -> Self {
-        Self
+        let request = keepawake::Builder::default().idle(true).create();
+        if let Err(error) = &request {
+            eprintln!("Der Ruhezustand lässt sich nicht verhindern: {error}");
+        }
+        Self {
+            _request: request.ok(),
+        }
     }
 }
 
@@ -159,5 +170,17 @@ mod tests {
         let (awake, _silent) = ask(|builder| builder);
         assert!(awake._lock.is_none());
         assert!(Awake::ask(Err(zbus::Error::Unsupported))._lock.is_none());
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// That Windows lists the request is checked by `windows-app.yml`, because
+    /// only administrators may see the list.
+    #[test]
+    fn windows_accepts_the_request() {
+        assert!(Awake::new()._request.is_some());
     }
 }
