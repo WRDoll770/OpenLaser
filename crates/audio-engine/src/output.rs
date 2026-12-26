@@ -130,7 +130,7 @@ fn open(
     let device = cpal::default_host()
         .default_output_device()
         .ok_or("Keine Soundkarte gefunden.")?;
-    let supported = device.default_output_config().map_err(|e| e.to_string())?;
+    let supported = device.default_output_config().map_err(|e| describe(&e))?;
     let config = supported.config();
     let rate = config.sample_rate;
     let stream = match supported.sample_format() {
@@ -142,7 +142,7 @@ fn open(
         SampleFormat::U8 => build::<u8>(&device, config, lease, epoch, signals),
         other => return Err(format!("Die Soundkarte verlangt das Format {other}.")),
     }?;
-    stream.play().map_err(|e| e.to_string())?;
+    stream.play().map_err(|e| describe(&e))?;
     Ok((stream, rate))
 }
 
@@ -180,12 +180,32 @@ fn build<T: SizedSample + FromSample<f32>>(
         // The stream carries on by itself after these.
         ErrorKind::DeviceChanged | ErrorKind::Xrun | ErrorKind::RealtimeDenied => {}
         _ => {
-            let _ = signals.send(Signal::Broken(error.to_string()));
+            let _ = signals.send(Signal::Broken(describe(&error)));
         }
     };
     device
         .build_output_stream(config, callback, on_error, None)
-        .map_err(|e| e.to_string())
+        .map_err(|e| describe(&e))
+}
+
+/// For the user, who sees it after "Kein Ton.". The sound card is tried again
+/// every second in any case.
+fn describe(error: &cpal::Error) -> String {
+    let text = match error.kind() {
+        ErrorKind::StreamInvalidated => {
+            "Das Audiogerät hat gewechselt, der Ton wird neu verbunden."
+        }
+        ErrorKind::DeviceNotAvailable => {
+            "Das Audiogerät ist nicht verfügbar. Vielleicht wurde es abgezogen."
+        }
+        ErrorKind::DeviceBusy => "Ein anderes Programm benutzt das Audiogerät gerade.",
+        ErrorKind::HostUnavailable => "Der Audiodienst des Computers läuft nicht.",
+        ErrorKind::PermissionDenied => "OpenLaser darf das Audiogerät nicht benutzen.",
+        ErrorKind::UnsupportedConfig => "Das Audiogerät unterstützt das Tonformat nicht.",
+        // Rare, and only the original says what it is about.
+        _ => return format!("Fehler am Audiogerät: {error}"),
+    };
+    text.to_owned()
 }
 
 /// Stereo goes to the first two outputs; a single output gets the mix of both.
@@ -202,5 +222,27 @@ fn write<T: SizedSample + FromSample<f32>>(out: &mut [T], channels: usize, block
                 _ => 0.0,
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn usual_problems_are_told_in_german() {
+        for kind in [
+            ErrorKind::StreamInvalidated,
+            ErrorKind::DeviceNotAvailable,
+            ErrorKind::DeviceBusy,
+            ErrorKind::HostUnavailable,
+            ErrorKind::PermissionDenied,
+            ErrorKind::UnsupportedConfig,
+        ] {
+            let text = describe(&cpal::Error::new(kind));
+            assert!(!text.contains(&kind.to_string()), "{text}");
+        }
+        let other = describe(&cpal::Error::with_message(ErrorKind::BackendError, "x17"));
+        assert!(other.contains("x17"), "{other}");
     }
 }
