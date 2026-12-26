@@ -6,6 +6,7 @@ mod assistant;
 mod audio_files;
 mod awake;
 mod cues;
+mod dimmer_lanes;
 mod drawing;
 mod file_dialog;
 mod lock;

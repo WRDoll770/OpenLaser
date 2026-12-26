@@ -551,7 +551,8 @@ impl Project {
 
     /// The mix with the present cues of one of its songs, also in place of those
     /// that were changed or deleted in the mix. Cues from other songs and those made
-    /// in the mix itself stay as they are.
+    /// in the mix itself stay as they are. The dimmers come along, from all of its
+    /// songs, except for those that were changed in the mix.
     pub fn mix_with_cues_of(&self, mix: SongId, song: SongId) -> Result<Song, ModelError> {
         const MISSING: ModelError = ModelError::NotFound("song");
         let mut result = self.songs.get(&mix).ok_or(MISSING)?.clone();
@@ -570,13 +571,26 @@ impl Project {
         let map = |part: &MixPart| self.songs.get(&part.song)?.tempo_map.as_ref();
         let maps: Option<Vec<_>> = recipe.parts.iter().map(map).collect();
         let guess = maps.and_then(|maps| recipe.tempo_map(&maps).ok());
+        let songs = recipe.parts.iter().map(|part| self.songs.get(&part.song));
+        let songs: Option<Vec<_>> = songs.collect();
+        let mut dimmers = songs.map(|songs| recipe.dimmers(&songs));
         if let (Some(grid), Some(edited)) = (result.rendered_grid(guess), &result.tempo_map) {
+            // Without one of its songs the dimmers stay as they are.
+            let is_whole = dimmers.is_some();
             let cues = Song {
                 tempo_map: Some(grid),
                 cues: new,
+                dimmers: dimmers.take().unwrap_or_default(),
                 ..Song::new("", "", 1.0)
             };
-            new = cues.with_grid(edited.clone(), true).cues;
+            let moved = cues.with_grid(edited.clone(), true);
+            new = moved.cues;
+            dimmers = is_whole.then_some(moved.dimmers);
+        }
+        if let Some(dimmers) = dimmers {
+            let old = result.clone();
+            result.dimmers = dimmers;
+            result.keep_dimmers_of(&old, |beat| beat);
         }
         keep_ids(&mut new, result.cues.iter().map(|c| (c, c.start_beat)));
         result

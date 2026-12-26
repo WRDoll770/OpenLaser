@@ -133,6 +133,8 @@ Im Projekt steht pro Interface nur `driver.id` mit freien Optionen wie `address`
 
 Ab zwei Interfaces hat die Timeline eine Spur „Alle Laser“ und je eine pro Interface. Das ist nur eine Ansicht von `Targets`: Ein Cue für zwei Laser steht in beiden Spuren. „Alle Laser“ gilt auch für Interfaces, die später dazukommen.
 
+**Dimmer** (`dimmer_lanes.rs`): Mit „Dimmer“ zeigt die Timeline unter den Cues jedes Interfaces eine Kurve für dessen Helligkeit (`Song::dimmers`, Punkte in Beats). Sie gilt für alles, was das Interface zeigt, auch für Live-Formen, aber nur solange der Song läuft. In Mixen kommen die Kurven der Songs mit: Im Übergang gilt bis zur Mitte der alte Song, danach der neue. Eine Kurve, die im Mix selbst geändert wurde, bleibt beim Neurechnen und wandert mit der Musik.
+
 **Show-Modus** (`show_mode.rs`): Nur Laden, Vorladen, Play/Pause, „Zum Anfang“, Lautstärke, Blackout und Scharfschalten. Gesperrt wird in `Session` (`try_run`, Undo, Interface-Entwürfe), nicht nur in der Oberfläche; auch der KI-Zugang kann dann nur lesen und dunkel schalten. Fertige Importe, Mixe und Analysen warten, bis der Modus endet. MIDI und Timecode laufen in eigenen Threads und merken davon nichts. Zum Verlassen muss die Maustaste 1,5 s gehalten werden. In der Zeitleiste ist der Cursor immer zu sehen: Er steht in der Mitte, oder er läuft bis zum Rand und beginnt dann wieder links.
 
 **Sperre** (`login.rs`, `lock.rs`, `sticks.rs`, `second_factor.rs`): Gibt es einen Login, ist die App nach jedem Start gesperrt und lässt sich jederzeit sperren.

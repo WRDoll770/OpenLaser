@@ -105,7 +105,7 @@ impl<'a> Computed<'a> {
 
 impl Song {
     /// `self` is a mix that was just computed, `old` the same mix from before. Takes
-    /// over the cues made or changed in the old mix itself and all that was changed
+    /// over the cues and dimmers made or changed in the old mix itself and all that was changed
     /// by hand in its grid. Changes in what is no longer played are dropped.
     ///
     /// `guess` is what the old recipe gives today. Mixes from before
@@ -142,7 +142,7 @@ impl Song {
         })
     }
 
-    /// Takes over all that was done to the cues of the old mix by hand. `place` tells
+    /// Takes over all that was done to the cues and dimmers of the old mix by hand. `place` tells
     /// where a beat of it is now.
     fn with_cues_of(mut self, old: &Song, place: impl Fn(f64) -> f64) -> Self {
         let parts = self.mix.iter().flat_map(|mix| &mix.parts);
@@ -170,6 +170,7 @@ impl Song {
         let computed = computed.filter(|cue| cue.origin.is_some_and(|o| !o.edited));
         keep_ids(&mut self.cues, computed.map(|c| (c, place(c.start_beat))));
         self.cues.extend(by_hand);
+        self.keep_dimmers_of(old, place);
         self
     }
 

@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use core_model::{
     Effects, InterfaceConfig, InterfaceId, LaserCue, ModelError, Project, Shape, SongId, TempoMap,
-    Transport,
+    Transport, curve_at,
 };
 
 use crate::paths::PathBuffer;
@@ -14,6 +14,8 @@ pub struct Show {
     tempo_map: Option<TempoMap>,
     /// Shape references are resolved up front, sorted by start.
     cues: Vec<(LaserCue, Arc<Shape>)>,
+    /// Pairs of time and brightness.
+    dimmers: Vec<(InterfaceId, Vec<(f64, f32)>)>,
 }
 
 impl Show {
@@ -35,9 +37,13 @@ impl Show {
             })
             .collect::<Result<Vec<_>, ModelError>>()?;
         cues.sort_by(|a, b| a.0.start_beat.total_cmp(&b.0.start_beat));
+        let map = song.tempo_map.as_ref();
+        let dimmers = song.dimmers.iter();
+        let dimmers = dimmers.filter_map(|d| Some((d.interface, d.in_seconds(map?))));
         Ok(Self {
             tempo_map: song.tempo_map.clone(),
             cues,
+            dimmers: dimmers.collect(),
         })
     }
 }
@@ -68,6 +74,16 @@ impl Scene {
             live: std::array::from_fn(|_| None),
             live_bpm: 120.0,
         }
+    }
+
+    /// How bright the interface is at `now_s` according to the song, from 0 to 1.
+    /// Without a running song nothing is dimmed. Allocation-free.
+    pub fn dimmer(&self, now_s: f64, id: InterfaceId) -> f32 {
+        let time_s = self.transport.song_time(now_s);
+        let mut dimmers = self.show.dimmers.iter();
+        let curve = dimmers.find(|(interface, _)| *interface == id);
+        let value = time_s.zip(curve).and_then(|(s, (_, c))| curve_at(c, s));
+        value.unwrap_or(1.0)
     }
 
     /// Collects all paths visible at `now_s`, which already includes the sync

@@ -21,6 +21,8 @@ const ROW: f32 = 26.0;
 const EDGE: f32 = 7.0;
 /// Room for the names left of the lanes.
 const NAMES: f32 = 96.0;
+/// Height of the dimmer below the cues of an interface.
+const DIMMER: f32 = 44.0;
 
 #[derive(Default)]
 pub struct CueEditor {
@@ -90,10 +92,12 @@ struct Lane {
     who: Who,
     name: String,
     height: f32,
+    /// Interface whose dimmer has the lowest part of the lane.
+    dimmer: Option<InterfaceId>,
 }
 
 impl Lanes {
-    pub fn new(interfaces: &[(InterfaceId, String)], song: &Song) -> Self {
+    pub fn new(interfaces: &[(InterfaceId, String)], song: &Song, dimmers: bool) -> Self {
         let mut cues: Vec<_> = song.cues.iter().collect();
         cues.sort_by(|a, b| a.start_beat.total_cmp(&b.start_beat));
         let shown = |lane: &Who, cue: &LaserCue| shows(*lane, cue, interfaces);
@@ -108,10 +112,17 @@ impl Lanes {
         let lanes = lanes.into_iter().map(|(who, name)| {
             let mine = cues.iter().copied().filter(|cue| shown(&who, cue));
             let rows = rows(mine).into_iter().max().unwrap_or(0) + 1;
+            let dimmer = match who {
+                Who::One(id) => Some(id),
+                Who::Everything => interfaces.first().map(|(id, _)| *id),
+                Who::All | Who::Nobody => None,
+            };
+            let dimmer = dimmer.filter(|_| dimmers);
             Lane {
                 who,
                 name: name.to_owned(),
-                height: rows as f32 * ROW + 6.0,
+                height: rows as f32 * ROW + 6.0 + dimmer.map_or(0.0, |_| DIMMER),
+                dimmer,
             }
         });
         Self(lanes.collect())
@@ -134,6 +145,17 @@ impl Lanes {
             top += lane.height;
             (lane, Rect::from_min_max(min, pos2(area.right(), top)))
         })
+    }
+
+    /// Each interface with the place of its dimmer, if they are shown.
+    pub fn dimmers(&self, area: Rect, top: f32) -> Vec<(InterfaceId, Rect)> {
+        let places = self.places(area, top);
+        let dimmers = places.filter_map(|(lane, place)| {
+            let place = place.with_min_y(place.bottom() - DIMMER);
+            // The line to the next lane stays free.
+            Some((lane.dimmer?, place.with_max_y(place.bottom() - 2.0)))
+        });
+        dimmers.collect()
     }
 
     fn at(&self, area: Rect, top: f32, y: f32) -> Option<(Who, Rect)> {
@@ -258,6 +280,7 @@ impl App {
         let selected = cues.into_iter().find(|c| Some(c.id) == self.cues.selected);
         ui.horizontal_wrapped(|ui| {
             ui.set_min_height(22.0);
+            self.dimmer_tools(ui, song);
             self.pass_on_cues(ui, song.id);
             let Some(cue) = selected else {
                 ui.weak("Laser: Formen aus der Liste in die Timeline ziehen. Klick auf einen Cue wählt ihn aus.");
@@ -888,7 +911,7 @@ mod tests {
             let mine = mine.filter(|(_, cue)| shows(lane.who, cue, &interfaces));
             mine.map(|(i, _)| i).collect::<Vec<_>>()
         };
-        let lanes = |n: usize| Lanes::new(&interfaces[..n], &song);
+        let lanes = |n: usize| Lanes::new(&interfaces[..n], &song, false);
         let content: Vec<_> = lanes(2).0.iter().map(in_lane).collect();
         assert_eq!(content, [vec![0], vec![1], vec![1], vec![2]]);
         let content: Vec<_> = lanes(1).0.iter().map(in_lane).collect();

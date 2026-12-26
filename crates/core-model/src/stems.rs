@@ -202,19 +202,22 @@ impl StemCurve {
     }
 
     pub fn validate(&self) -> Result<(), ModelError> {
-        let (least, most) = self.param.range();
-        let valid = |p: &CurvePoint| p.beat.is_finite() && (least..=most).contains(&p.value);
-        ensure(
-            self.points.iter().all(valid),
-            "stem curve",
-            "point is out of range",
-        )?;
-        ensure(
-            self.points.is_sorted_by(|a, b| a.beat <= b.beat),
-            "stem curve",
-            "points must be in order",
-        )
+        check_points(&self.points, self.param.range(), "stem curve")
     }
+}
+
+pub(crate) fn check_points(
+    points: &[CurvePoint],
+    (least, most): (f32, f32),
+    what: &'static str,
+) -> Result<(), ModelError> {
+    let valid = |p: &CurvePoint| p.beat.is_finite() && (least..=most).contains(&p.value);
+    ensure(points.iter().all(valid), what, "point is out of range")?;
+    ensure(
+        points.is_sorted_by(|a, b| a.beat <= b.beat),
+        what,
+        "points must be in order",
+    )
 }
 
 /// Value of a curve given as pairs of position and value; `None` without points.
