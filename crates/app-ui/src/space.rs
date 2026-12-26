@@ -82,18 +82,19 @@ impl V3 {
     }
 }
 
-/// Looks at `target` from a distance, like a camera on a string.
+/// Looks at `target` from a distance, like a camera on a string. Where the floor
+/// stops it, it stays there and looks further up, past the target into the sky.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct Camera {
     target: V3,
     distance: f32,
     /// Degrees to the right of the audience's middle.
     yaw: f32,
-    /// Degrees from above.
+    /// Degrees from above, negative when looking up.
     pitch: f32,
 }
 
-pub(crate) const VIEWS: [(&str, Camera); 4] = [
+pub(crate) const VIEWS: [(&str, Camera); 5] = [
     (
         "Schräg",
         Camera {
@@ -130,7 +131,20 @@ pub(crate) const VIEWS: [(&str, Camera); 4] = [
             pitch: 89.0,
         },
     ),
+    // Standing in the audience.
+    (
+        "Himmel",
+        Camera {
+            target: v3(0.0, 10.0, 2.0),
+            distance: 10.8,
+            yaw: 0.0,
+            pitch: -50.0,
+        },
+    ),
 ];
+
+/// Not quite straight up and down, where turning would only spin the picture.
+const PITCH: std::ops::RangeInclusive<f32> = -89.0..=89.0;
 
 /// The camera, ready for one picture.
 pub(crate) struct Lens {
@@ -146,25 +160,27 @@ pub(crate) struct Lens {
 impl Camera {
     pub(crate) fn lens(&self, rect: Rect) -> Lens {
         let yaw = self.yaw.to_radians();
-        // Never below the floor.
+        let back = |pitch: f32| {
+            v3(
+                yaw.sin() * pitch.cos(),
+                pitch.sin(),
+                yaw.cos() * pitch.cos(),
+            )
+        };
+        // The eye is never below the floor, but may look up from there.
         let lowest = ((0.3 - self.target.y) / self.distance)
             .clamp(-1.0, 1.0)
             .asin();
-        let pitch = self.pitch.to_radians().max(lowest);
-        let back = v3(
-            yaw.sin() * pitch.cos(),
-            pitch.sin(),
-            yaw.cos() * pitch.cos(),
-        );
+        let pitch = self.pitch.to_radians();
         Lens {
-            eye: self.target + back * self.distance,
+            eye: self.target + back(pitch.max(lowest)) * self.distance,
             right: v3(yaw.cos(), 0.0, -yaw.sin()),
             up: v3(
                 -yaw.sin() * pitch.sin(),
                 pitch.cos(),
                 -yaw.cos() * pitch.sin(),
             ),
-            forward: back * -1.0,
+            forward: back(pitch) * -1.0,
             middle: rect.center(),
             scale: rect.height() / LENS,
         }
@@ -402,11 +418,13 @@ pub(crate) struct Venue<'a> {
     pub frames: &'a BTreeMap<InterfaceId, Vec<LaserPoint>>,
     /// Clearly weaker than real light.
     pub dimmed: bool,
+    /// Names of the lasers and where the audience is.
+    pub labels: bool,
 }
 
 impl Venue<'_> {
     pub fn draw_floor(&self, painter: &Painter, lens: &Lens) {
-        draw_floor(painter, lens);
+        draw_floor(painter, lens, self.labels);
     }
 
     pub fn draw_light(&self, painter: &Painter, lens: &Lens) {
@@ -434,12 +452,17 @@ impl Venue<'_> {
     ) {
         for laser in self.lasers {
             draw_laser(painter, lens, laser, selected(laser.id));
+            if self.labels {
+                draw_name(painter, lens, laser, selected(laser.id));
+            }
         }
     }
 }
 
 pub struct Space {
     pub(crate) open: bool,
+    /// Whether anything is written in the picture.
+    pub(crate) labels: bool,
     camera: Camera,
     /// Where the picture is in the window.
     shown: Rect,
@@ -464,6 +487,7 @@ impl Default for Space {
     fn default() -> Self {
         Self {
             open: false,
+            labels: true,
             camera: VIEWS[0].1,
             shown: Rect::NOTHING,
             selected: BTreeSet::new(),
@@ -636,6 +660,9 @@ impl App {
                         self.space.camera = camera;
                     }
                 }
+                ui.separator();
+                ui.toggle_value(&mut self.space.labels, "Beschriftungen")
+                    .on_hover_text("Namen der Laser und Hinweise im Bild zeigen");
             }
         });
     }
@@ -672,6 +699,7 @@ impl App {
             lasers: &lasers,
             frames: &frames,
             dimmed: !armed,
+            labels: self.space.labels,
         };
         venue.draw_floor(&painter, &lens);
         venue.draw_light(&painter, &lens);
@@ -687,20 +715,22 @@ impl App {
         if !armed && !lasers.is_empty() {
             blackout_badge(&painter, rect);
         }
-        let hint = if locked {
-            "Ziehen: drehen · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
-        } else {
-            "Laser ziehen: verschieben · mit Umschalt: Höhe · Umschalt und Klick, oder daneben ziehen: mehrere auswählen\nSonst Ziehen: drehen · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
-        };
-        let font = FontId::proportional(11.0);
-        let place = rect.left_bottom() + vec2(8.0, -6.0);
-        painter.text(
-            place,
-            Align2::LEFT_BOTTOM,
-            hint,
-            font,
-            Color32::from_gray(120),
-        );
+        if self.space.labels {
+            let hint = if locked {
+                "Ziehen: drehen, nach oben bis in den Himmel · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
+            } else {
+                "Laser ziehen: verschieben · mit Umschalt: Höhe · Umschalt und Klick, oder daneben ziehen: mehrere auswählen\nSonst Ziehen: drehen, nach oben bis in den Himmel · Rechtsklick und Ziehen: Ausschnitt · Mausrad: Zoom"
+            };
+            let font = FontId::proportional(11.0);
+            let place = rect.left_bottom() + vec2(8.0, -6.0);
+            painter.text(
+                place,
+                Align2::LEFT_BOTTOM,
+                hint,
+                font,
+                Color32::from_gray(120),
+            );
+        }
         if lasers.is_empty() {
             let area = Rect::from_center_size(rect.center(), vec2(320.0, 60.0));
             ui.place(area, |ui: &mut Ui| {
@@ -791,7 +821,7 @@ impl App {
                 let camera = &mut self.space.camera;
                 let delta = response.drag_delta() * 0.3;
                 camera.yaw = (camera.yaw - delta.x + 180.0).rem_euclid(360.0) - 180.0;
-                camera.pitch = (camera.pitch + delta.y).clamp(-60.0, 89.0);
+                camera.pitch = (camera.pitch + delta.y).clamp(*PITCH.start(), *PITCH.end());
             }
         } else if response.dragged_by(PointerButton::Secondary) {
             let camera = &mut self.space.camera;
@@ -1047,7 +1077,7 @@ fn for_all(
     }
 }
 
-fn draw_floor(painter: &Painter, lens: &Lens) {
+fn draw_floor(painter: &Painter, lens: &Lens, labels: bool) {
     const HALF: i32 = 20;
     let edge = HALF as f32;
     let line = |a, b, color| {
@@ -1062,7 +1092,7 @@ fn draw_floor(painter: &Painter, lens: &Lens) {
         line(v3(at, 0.0, -edge), v3(at, 0.0, edge), color);
         line(v3(-edge, 0.0, at), v3(edge, 0.0, at), color);
     }
-    if let Some(at) = lens.point(v3(0.0, 0.0, edge)) {
+    if labels && let Some(at) = lens.point(v3(0.0, 0.0, edge)) {
         let font = FontId::proportional(12.0);
         painter.text(
             at,
@@ -1074,14 +1104,18 @@ fn draw_floor(painter: &Painter, lens: &Lens) {
     }
 }
 
-fn draw_laser(painter: &Painter, lens: &Lens, laser: &PlacedLaser, selected: bool) {
-    let at = V3::from(laser.position);
-    let Some(middle) = lens.point(at) else { return };
-    let color = match (selected, laser.interface) {
+fn housing_color(laser: &PlacedLaser, selected: bool) -> Color32 {
+    match (selected, laser.interface) {
         (true, _) => SELECTED,
         (false, Some(_)) => Color32::from_gray(190),
         (false, None) => Color32::from_gray(100),
-    };
+    }
+}
+
+fn draw_laser(painter: &Painter, lens: &Lens, laser: &PlacedLaser, selected: bool) {
+    let at = V3::from(laser.position);
+    let Some(middle) = lens.point(at) else { return };
+    let color = housing_color(laser, selected);
     // Shows where above the floor it is.
     let foot = v3(at.x, 0.0, at.z);
     let faint = Stroke::new(1.0, color.gamma_multiply(0.4));
@@ -1122,6 +1156,13 @@ fn draw_laser(painter: &Painter, lens: &Lens, laser: &PlacedLaser, selected: boo
         }
     }
     painter.circle_filled(middle, if selected { 4.0 } else { 3.0 }, color);
+}
+
+fn draw_name(painter: &Painter, lens: &Lens, laser: &PlacedLaser, selected: bool) {
+    let Some(middle) = lens.point(laser.position.into()) else {
+        return;
+    };
+    let color = housing_color(laser, selected);
     let text = format!(
         "{} · {} W",
         laser.name,
@@ -1182,6 +1223,27 @@ mod tests {
         let down = Lens::looking(v3(0.0, 9.0, 0.0), v3(0.0, 0.0, 0.0), 50.0, rect);
         let ahead = down.point(v3(1.0, 0.0, 1.0)).unwrap() - rect.center();
         assert!(ahead.x > 0.0 && ahead.y > 0.0, "the audience is below");
+    }
+
+    #[test]
+    fn camera_looks_up_from_the_floor() {
+        let rect = Rect::from_min_size(Pos2::ZERO, Vec2::new(800.0, 500.0));
+        for (name, mut camera) in VIEWS {
+            camera.pitch = *PITCH.end();
+            let mut before = camera.lens(rect);
+            while camera.pitch > *PITCH.start() {
+                camera.pitch -= 1.0;
+                let lens = camera.lens(rect);
+                assert!(lens.eye.y > 0.29, "{name}: {} m", lens.eye.y);
+                assert!(lens.forward.y > before.forward.y, "{name} looks up");
+                let way = lens.eye - before.eye;
+                let jump = way.dot(way).sqrt();
+                assert!(jump < camera.distance * 0.02, "{name}: {jump} m");
+                before = lens;
+            }
+            let above = before.point(before.eye + v3(0.0, 20.0, 0.0)).unwrap();
+            assert!(above.distance(rect.center()) < 20.0, "{name}: {above}");
+        }
     }
 
     #[test]
@@ -1287,6 +1349,54 @@ mod tests {
         click(&mut h, "Laser entfernen");
         assert_eq!(lasers(&h).len(), 3);
         assert_eq!(h.state().session.error, None);
+    }
+
+    #[test]
+    fn writing_in_the_picture_can_be_hidden() {
+        let mut h = harness();
+        click(&mut h, "3D");
+        click(&mut h, "Für jedes Interface einen aufstellen");
+        let written = |h: &Harness<'_, App>| {
+            let picture = h.state().space.shown;
+            let inside =
+                |shape: &&egui::epaint::ClippedShape| picture.contains_rect(shape.clip_rect);
+            let shapes = h.output().shapes.iter().filter(inside);
+            shapes
+                .filter_map(|shape| match &shape.shape {
+                    Shape::Text(text) => Some(text.galley.text().to_owned()),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let has = |all: &[String], part: &str| all.iter().any(|text| text.contains(part));
+        let before = written(&h);
+        for part in [" W", "Publikum", "Mausrad", "BLACKOUT"] {
+            assert!(has(&before, part), "{part}: {before:?}");
+        }
+        click(&mut h, "Beschriftungen");
+        let after = written(&h);
+        for part in [" W", "Publikum", "Mausrad"] {
+            assert!(!has(&after, part), "{part}: {after:?}");
+        }
+        assert!(has(&after, "BLACKOUT"), "stays: {after:?}");
+        click(&mut h, "Beschriftungen");
+        assert_eq!(written(&h), before);
+    }
+
+    #[test]
+    fn dragging_up_ends_in_the_sky() {
+        let mut h = harness();
+        click(&mut h, "3D");
+        click(&mut h, "Publikum");
+        let rect = h.state().space.shown;
+        for _ in 0..3 {
+            let (from, to) = (rect.center_bottom(), rect.center_top());
+            let inside = vec2(0.0, 40.0);
+            drag(&mut h, from - inside, to + inside, Modifiers::NONE);
+        }
+        let camera = h.state().space.camera;
+        assert_eq!(camera.pitch, *PITCH.start());
+        assert!(camera.lens(rect).forward.y > 0.99);
     }
 
     fn drag(h: &mut Harness<'_, App>, from: Pos2, to: Pos2, modifiers: Modifiers) {
@@ -1409,7 +1519,7 @@ mod tests {
         }
         click(&mut h, "Alle auswählen");
         click(&mut h, "Scharf schalten");
-        for name in ["Schräg", "Publikum", "Oben"] {
+        for name in ["Schräg", "Publikum", "Oben", "Himmel"] {
             click(&mut h, name);
             for _ in 0..20 {
                 std::thread::sleep(std::time::Duration::from_millis(16));
