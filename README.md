@@ -16,6 +16,10 @@ Nach jeder Änderung am Programm entsteht automatisch eine fertige App für Appl
 
 Selbst bauen: `scripts/build-mac-app.sh` legt `target/mac/OpenLaser.app` an.
 
+### Windows-App
+
+Ebenso entsteht eine Version für Windows 10 und 11 (64 Bit): [OpenLaser-Windows.zip](https://github.com/WRDoll770/OpenLaser/releases/download/windows/OpenLaser-Windows.zip). Zip entpacken und `OpenLaser.exe` starten, eine Installation ist nicht nötig. Das Programm ist nicht signiert. Beim ersten Start meldet Windows deshalb „Der Computer wurde durch Windows geschützt“: auf **Weitere Informationen** und dann auf **Trotzdem ausführen** klicken.
+
 ### Linux
 
 Unter Linux mit X11 wird zusätzlich `libxkbcommon-x11` gebraucht (Ubuntu: `libxkbcommon-x11-0`), zum Bauen die ALSA-Header (Ubuntu: `libasound2-dev`).
