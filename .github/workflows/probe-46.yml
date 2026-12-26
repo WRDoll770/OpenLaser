@@ -1,0 +1,26 @@
+name: Probe 46
+on:
+  push:
+    branches: [issue-46]
+permissions:
+  contents: read
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: small-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: small-${{ runner.os }}-
+      - run: cargo test --workspace --locked escape_ -- --ignored
+      - shell: bash
+        run: for i in 1 2 3 4 5 6; do cargo test --workspace --locked escape_ -- --ignored 2>&1 | grep -E "escape_|panicked|stays|come"; done
