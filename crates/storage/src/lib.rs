@@ -41,6 +41,10 @@ const MIGRATIONS: &[&str] = &[
     // Mixes also keep the grid they were rendered with. Those without it can still be
     // read, but a program that does not know it would drop it when saving.
     "",
+    // Not among the `TABLES`, because undo and backups must not touch the login.
+    "
+    CREATE TABLE login         (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
+",
 ];
 
 const TABLES: [&str; 6] = [
@@ -125,6 +129,27 @@ impl Store {
         let project = if is_new { None } else { Some(parse(&saved)?) };
         tx.commit()?;
         Ok((Self { connection, saved }, project))
+    }
+
+    /// What [`Self::save_login`] stored last.
+    pub fn login(&self) -> Result<Option<String>, StorageError> {
+        let row = self
+            .connection
+            .query_row("SELECT data FROM login", [], |row| row.get(0));
+        Ok(row.optional()?)
+    }
+
+    /// Keeps the login that protects the program, or removes it.
+    pub fn save_login(&mut self, login: Option<&str>) -> Result<(), StorageError> {
+        match login {
+            Some(data) => self.connection.execute(
+                "INSERT INTO login (id, data) VALUES (1, ?1)
+                 ON CONFLICT (id) DO UPDATE SET data = ?1",
+                [data],
+            )?,
+            None => self.connection.execute("DELETE FROM login", [])?,
+        };
+        Ok(())
     }
 
     /// Writes the differences to the last save. On error the file still holds
@@ -358,7 +383,7 @@ mod tests {
         let (_dir, path, mut project) = saved_library();
         Connection::open(&path)
             .unwrap()
-            .execute_batch("DROP TABLE lasers; PRAGMA user_version = 2;")
+            .execute_batch("DROP TABLE lasers; DROP TABLE login; PRAGMA user_version = 2;")
             .unwrap();
         project.lasers.clear();
         assert_eq!(load(&path), project);
@@ -379,6 +404,7 @@ mod tests {
             .unwrap()
             .execute_batch(
                 "UPDATE songs SET data = json_remove(data, '$.mix_grid');
+                 DROP TABLE login;
                  PRAGMA user_version = 3;",
             )
             .unwrap();
@@ -389,7 +415,30 @@ mod tests {
             Connection::open(&path)
                 .unwrap()
                 .pragma_query_value(None, "user_version", |row| row.get::<_, i64>(0));
-        assert_eq!(version.unwrap(), 4);
+        assert_eq!(version.unwrap(), MIGRATIONS.len() as i64);
+    }
+
+    #[test]
+    fn login_stays_until_it_is_removed() {
+        let (_dir, path, project) = saved_library();
+        // From before there was a login.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("DROP TABLE login; PRAGMA user_version = 4;")
+            .unwrap();
+        let mut store = Store::open(&path).unwrap().0;
+        assert_eq!(store.login().unwrap(), None);
+        for data in ["first", "second"] {
+            store.save_login(Some(data)).unwrap();
+            store.save(&Project::default()).unwrap();
+            store.save(&project).unwrap();
+        }
+        drop(store);
+        let (mut store, loaded) = Store::open(&path).unwrap();
+        assert_eq!(store.login().unwrap().as_deref(), Some("second"));
+        assert_eq!(loaded, Some(project));
+        store.save_login(None).unwrap();
+        assert_eq!(store.login().unwrap(), None);
     }
 
     #[test]

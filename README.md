@@ -30,6 +30,10 @@ Die Library `library.sqlite` liegt hier:
 
 Mit der Umgebungsvariable `OPENLASER_LIBRARY` lässt sich eine andere Datei wählen.
 
+### Sperre mit Login
+
+Unter **Sperre** legst du Benutzername und Passwort fest. Danach fragt OpenLaser nach jedem Start danach, und mit **Sperre > Jetzt sperren** lässt es sich jederzeit sperren. Eine laufende Show geht weiter, Blackout geht immer. Unter **Benutzer und Sticks** kommen weitere Benutzer, USB-Sticks zum Anmelden und 2FA dazu. Passwort vergessen: mit einem eingerichteten Stick oder dem Wiederherstellungscode neu setzen.
+
 Für die Entwicklung:
 
 ```sh
