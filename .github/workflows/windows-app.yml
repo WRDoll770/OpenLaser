@@ -1,0 +1,82 @@
+name: Windows-App
+
+# Puts a fresh program under https://github.com/WRDoll770/OpenLaser/releases/tag/windows
+# after every change of it. Windows minutes count twofold on private repositories.
+on:
+  push:
+    branches: [main]
+    paths: ["crates/**", "Cargo.*", "assets/**", ".github/workflows/windows-app.yml"]
+  pull_request:
+    paths: ["crates/app-ui/build.rs", "assets/icon.ico", ".github/workflows/windows-app.yml"]
+
+permissions:
+  contents: write
+
+# Of several merges in a row only the last one matters.
+concurrency:
+  group: windows-app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # Runs without the Visual C++ package, which many computers do not have.
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v5
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target/x86_64-pc-windows-msvc
+          key: windows-app-${{ hashFiles('Cargo.lock') }}
+          restore-keys: windows-app-
+      - run: cargo build --release --locked -p app-ui --target x86_64-pc-windows-msvc
+      - name: Pack it
+        run: |
+          New-Item -ItemType Directory -Force out | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/openlaser.exe out/OpenLaser.exe
+          Compress-Archive -Force out/OpenLaser.exe OpenLaser-Windows.zip
+      # From the zip, like everybody who downloads it.
+      - name: Start it
+        run: |
+          $ErrorActionPreference = "Stop"
+          Expand-Archive OpenLaser-Windows.zip "$env:RUNNER_TEMP/app"
+          $exe = "$env:RUNNER_TEMP/app/OpenLaser.exe"
+          if ([Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($exe)) -match "(?i)(vcruntime|msvcp)\d+\w*\.dll") {
+            throw "Needs the Visual C++ package: $($Matches[0])"
+          }
+          $env:OPENLASER_LIBRARY = "$env:RUNNER_TEMP/library.sqlite"
+          $app = Start-Process $exe -PassThru
+          Start-Sleep 20
+          $app.Refresh()
+          if ($app.HasExited) { throw "Ended by itself with code $($app.ExitCode)" }
+          "Window: '$($app.MainWindowTitle)', answers: $($app.Responding)"
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [Windows.Forms.Screen]::PrimaryScreen.Bounds
+          $picture = New-Object Drawing.Bitmap $screen.Width, $screen.Height
+          [Drawing.Graphics]::FromImage($picture).CopyFromScreen(0, 0, 0, 0, $picture.Size)
+          $picture.Save("$env:RUNNER_TEMP/start.png")
+          if ($app.MainWindowTitle -ne "OpenLaser" -or -not $app.Responding) { throw "No working window" }
+          if (-not (Get-Item $env:OPENLASER_LIBRARY).Length) { throw "No library" }
+          Stop-Process $app
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: start
+          path: ${{ runner.temp }}/start.png
+          if-no-files-found: ignore
+      - name: Publish
+        if: github.event_name == 'push'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          notes="Stand: $(git log -1 --format='%s (%h, %cd)' --date=format:'%d.%m.%Y %H:%M UTC')"
+          gh release view windows >/dev/null 2>&1 ||
+            gh release create windows --prerelease --title "Windows-App (neuester Stand)" --notes "$notes"
+          gh release upload windows OpenLaser-Windows.zip --clobber
+          gh release edit windows --notes "$notes"
