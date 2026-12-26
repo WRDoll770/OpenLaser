@@ -2,8 +2,8 @@
 //! functions of the project.
 
 use core_model::{
-    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, Mix, MixPart, Project, Shape, ShapeId,
-    Song, SongId, Targets, TempoMap, VectorPath,
+    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, MeterChange, Mix, MixPart, ModelError,
+    Project, Shape, ShapeId, Song, SongId, Targets, TempoMap, VectorPath, WarpMarker,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -36,6 +36,10 @@ pub struct MixSong {
 fn unchanged() -> f32 {
     1.0
 }
+
+/// As in the window of the app.
+const BPM: std::ops::RangeInclusive<f64> = 20.0..=400.0;
+const BEATS_PER_BAR: std::ops::RangeInclusive<u8> = 2..=7;
 
 /// A mix that is to be made or made anew.
 #[derive(Debug, PartialEq)]
@@ -168,6 +172,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "additionalProperties": false,
         },
     });
+    let cues_stay = json!({
+        "type": "boolean",
+        "description": "Usual: cues stay at their place in the music. False: they stay on their beats and move with the grid.",
+    });
     let tool = |name, description, schema, read_only| Tool {
         name,
         description,
@@ -244,6 +252,97 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "cue_id": id("From get_song_analysis"),
                 }),
                 &["song_id", "cue_id"],
+            ),
+            false,
+        ),
+        tool(
+            "edit_beat_grid",
+            "Corrects the beat grid of a song or a finished mix, as the user can do under \
+             \"Song bearbeiten\". It applies to one section: every new \"one\" begins a section \
+             that lasts until the next. Other sections keep their times. For a change of tempo in \
+             the middle, use new_one with align and bpm in one call. For a tempo that rises or \
+             falls bit by bit, use set_beat_grid. The user can undo it.",
+            object(
+                json!({
+                    "song_id": id("From list_songs"),
+                    "at_s": {
+                        "type": "number",
+                        "minimum": 0,
+                        "description": "Place in the song in seconds. The section around it is changed.",
+                    },
+                    "new_one": {
+                        "type": "boolean",
+                        "description": "Begins a new section with bar 1, beat 1 at the beat next to at_s. Everything before it stays.",
+                    },
+                    "remove_one": {
+                        "type": "boolean",
+                        "description": "Takes the new one of this section away again. Not together with anything else.",
+                    },
+                    "one_here": {
+                        "type": "boolean",
+                        "description": "The beat next to at_s becomes beat 1 of the bars of the whole section.",
+                    },
+                    "align": {
+                        "type": "boolean",
+                        "description": "Moves the grid of the section so that a beat, or its new one, lies exactly at at_s.",
+                    },
+                    "bpm": {
+                        "type": "number",
+                        "minimum": BPM.start(),
+                        "maximum": BPM.end(),
+                        "description": "One steady tempo for the section. Its first beat stays where it is.",
+                    },
+                    "tempo_times": {
+                        "enum": [0.5, 2],
+                        "description": "Counts half as fast or twice as fast.",
+                    },
+                    "beats_per_bar": {"type": "integer", "minimum": 2, "maximum": 7},
+                    "cues_stay": cues_stay,
+                }),
+                &["song_id", "at_s"],
+            ),
+            false,
+        ),
+        tool(
+            "set_beat_grid",
+            "Replaces the whole beat grid of a song or a finished mix. The form is the one of \
+             get_song_analysis, so take its answer and change what is wrong. The user can undo it.",
+            object(
+                json!({
+                    "song_id": id("From list_songs"),
+                    "tempo": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Which beat is heard when, in rising order. The tempo in between is steady, so a tempo that rises needs a line for every beat or every bar.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "beat": {"type": "number"},
+                                "time_s": {"type": "number"},
+                                "bpm_after": {
+                                    "type": "number",
+                                    "description": "Only counts in the last line, where it is needed.",
+                                },
+                            },
+                            "required": ["beat", "time_s"],
+                        },
+                    },
+                    "bars": {
+                        "type": "array",
+                        "minItems": 1,
+                        "description": "Where bars are counted anew. Without this they stay on their beats.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "from_beat": {"type": "number"},
+                                "beats_per_bar": {"type": "integer", "minimum": 2, "maximum": 7},
+                            },
+                            "required": ["from_beat", "beats_per_bar"],
+                        },
+                    },
+                    "cues_stay": cues_stay,
+                }),
+                &["song_id", "tempo"],
             ),
             false,
         ),
@@ -535,6 +634,54 @@ struct Light {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct GridEdit {
+    song_id: SongId,
+    at_s: f64,
+    #[serde(default)]
+    new_one: bool,
+    #[serde(default)]
+    remove_one: bool,
+    #[serde(default)]
+    one_here: bool,
+    #[serde(default)]
+    align: bool,
+    bpm: Option<f64>,
+    tempo_times: Option<f64>,
+    beats_per_bar: Option<u8>,
+    #[serde(default = "yes")]
+    cues_stay: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NewGrid {
+    song_id: SongId,
+    tempo: Vec<TempoLine>,
+    bars: Option<Vec<BarLine>>,
+    #[serde(default = "yes")]
+    cues_stay: bool,
+}
+
+/// Lines from [`song_details`] can be given back as they are.
+#[derive(Deserialize)]
+struct TempoLine {
+    beat: f64,
+    time_s: f64,
+    bpm_after: Option<f64>,
+}
+
+#[derive(Deserialize)]
+struct BarLine {
+    from_beat: f64,
+    beats_per_bar: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Search {
     query: Option<String>,
     folder: Option<String>,
@@ -629,6 +776,8 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
             let command = song(project, song_id)?.command_without_cue(cue);
             Step::Edit(command, json!({"removed": cue_id}))
         }
+        "edit_beat_grid" => edit_grid(project, &read(arguments)?)?,
+        "set_beat_grid" => set_grid(project, read(arguments)?)?,
         "find_audio_files" => {
             let Search { query, folder } = read(arguments)?;
             let query = query.unwrap_or_default();
@@ -807,6 +956,147 @@ fn modify_transition(project: &Project, change: &Transition) -> Result<Step, Str
     })
 }
 
+fn edit_grid(project: &Project, edit: &GridEdit) -> Result<Step, String> {
+    let song = song(project, edit.song_id)?;
+    let map = song.tempo_map.as_ref().ok_or(NO_GRID)?;
+    if !(0.0..=song.duration_s).contains(&edit.at_s) {
+        return Err(format!("the song ends after {} s", song.duration_s));
+    }
+    let changes = edit.new_one
+        || edit.one_here
+        || edit.align
+        || edit.bpm.is_some()
+        || edit.tempo_times.is_some()
+        || edit.beats_per_bar.is_some();
+    let new = if edit.remove_one {
+        if changes {
+            return Err("remove_one goes without other changes".into());
+        }
+        match map.section_at(edit.at_s) {
+            0 => return Err("there is no new one before this place".into()),
+            section => map.without_section(section),
+        }
+    } else if changes {
+        grid_with(map, edit)?
+    } else {
+        return Err("nothing to change was given".into());
+    };
+    let new = new.map_err(|e| e.to_string())?;
+    Ok(put_grid(song, new, edit.cues_stay))
+}
+
+/// `Err` outside if the wish itself makes no sense.
+fn grid_with(map: &TempoMap, edit: &GridEdit) -> Result<Result<TempoMap, ModelError>, String> {
+    if edit.bpm.is_some_and(|bpm| !BPM.contains(&bpm)) {
+        return Err(format!("bpm goes from {} to {}", BPM.start(), BPM.end()));
+    }
+    if edit.tempo_times.is_some_and(|t| t != 0.5 && t != 2.0) {
+        return Err("tempo_times is 0.5 or 2".into());
+    }
+    check_bars(edit.beats_per_bar)?;
+    let (map, section) = if edit.new_one {
+        let map = map.with_new_one(edit.at_s);
+        let map = map.map_err(|e| format!("{e}; for the first bars there is one_here"))?;
+        let beat = map.time_at(map.beat_at(edit.at_s).round());
+        let section = map.section_at(beat);
+        (map, section)
+    } else {
+        (map.clone(), map.section_at(edit.at_s))
+    };
+    Ok(map.with_section(section, |old| {
+        let mut new = old.clone();
+        if let Some(beats) = edit.beats_per_bar {
+            new = new.with_bars_of(beats)?;
+        }
+        if let Some(factor) = edit.tempo_times {
+            new = new.with_tempo_times(factor)?;
+        }
+        if edit.bpm.is_some() {
+            new = new.steady(edit.bpm)?;
+        }
+        if edit.align {
+            let beat = if edit.new_one {
+                new.meters()[0].beat
+            } else {
+                new.beat_at(edit.at_s).round()
+            };
+            new = new.moved(edit.at_s - new.time_at(beat))?;
+        }
+        if edit.one_here && !edit.new_one {
+            new = new.with_one_at(edit.at_s)?;
+        }
+        Ok(new)
+    }))
+}
+
+fn check_bars(beats: Option<u8>) -> Result<(), String> {
+    if beats.is_some_and(|beats| !BEATS_PER_BAR.contains(&beats)) {
+        return Err("beats_per_bar goes from 2 to 7".into());
+    }
+    Ok(())
+}
+
+fn set_grid(project: &Project, grid: NewGrid) -> Result<Step, String> {
+    let song = song(project, grid.song_id)?;
+    let last = grid.tempo.last().ok_or("tempo is empty")?;
+    let bpm = last.bpm_after.ok_or("the last line needs bpm_after")?;
+    let markers = grid.tempo.iter().map(|line| WarpMarker {
+        beat: line.beat,
+        time_s: line.time_s,
+    });
+    let meters = match (&grid.bars, &song.tempo_map) {
+        (Some(bars), _) => {
+            let meter = |line: &BarLine| {
+                let beats = line.beats_per_bar as u8;
+                if f64::from(beats) != line.beats_per_bar {
+                    return Err("beats_per_bar has to be a whole number".into());
+                }
+                check_bars(Some(beats))?;
+                Ok(MeterChange {
+                    beat: line.from_beat,
+                    numerator: beats,
+                    denominator: 4,
+                })
+            };
+            bars.iter().map(meter).collect::<Result<_, String>>()?
+        }
+        (None, Some(map)) => map.meters().to_vec(),
+        (None, None) => return Err("this song has no bars yet, bars is needed".into()),
+    };
+    let map = TempoMap::new(markers.collect(), bpm, meters).map_err(|e| e.to_string())?;
+    let bpms = map.markers().iter().map(|m| map.bpm_at(m.time_s));
+    if let Some(wrong) = bpms.into_iter().find(|bpm| !BPM.contains(bpm)) {
+        let (least, most) = (BPM.start(), BPM.end());
+        return Err(format!(
+            "between two lines the tempo is {wrong:.1} bpm, possible are {least} to {most}"
+        ));
+    }
+    Ok(put_grid(song, map, grid.cues_stay))
+}
+
+fn put_grid(song: &Song, map: TempoMap, cues_stay: bool) -> Step {
+    let answer = json!({"song_id": song.id, "bars": bar_lines(&map)});
+    let song = song.with_grid(map, cues_stay);
+    Step::Edit(Command::PutSong(Box::new(song)), answer)
+}
+
+const NO_GRID: &str = "this song has no tempo map yet";
+
+/// Where bars are counted anew, and the tempo there.
+fn bar_lines(map: &TempoMap) -> Value {
+    let line = |m: &MeterChange| {
+        let time_s = map.time_at(m.beat);
+        json!({
+            "from_beat": m.beat,
+            "time_s": time_s,
+            "bpm": map.bpm_at(time_s + 1e-6),
+            "beats_per_bar": m.beats_per_bar(),
+            "signature": format!("{}/{}", m.numerator, m.denominator),
+        })
+    };
+    map.meters().iter().map(line).collect()
+}
+
 fn song_line(song: &Song) -> Value {
     json!({
         "id": song.id,
@@ -839,20 +1129,12 @@ fn cue_line(cue: &LaserCue) -> Value {
 fn song_details(project: &Project, song: &Song) -> Value {
     let mut answer = song_line(song);
     if let Some(map) = &song.tempo_map {
-        let bars = map.meters().iter();
-        let bars = bars.map(|m| {
-            json!({
-                "from_beat": m.beat,
-                "beats_per_bar": m.beats_per_bar(),
-                "signature": format!("{}/{}", m.numerator, m.denominator),
-            })
-        });
         // The tempo between two markers is constant.
         let markers = map.markers().iter();
         let tempo = markers.map(
             |m| json!({"beat": m.beat, "time_s": m.time_s, "bpm_after": map.bpm_at(m.time_s)}),
         );
-        answer["bars"] = bars.collect();
+        answer["bars"] = bar_lines(map);
         answer["tempo"] = tempo.collect();
         answer["last_beat"] = json!(map.beat_at(song.duration_s));
     }
@@ -1072,6 +1354,107 @@ pub(crate) mod tests {
         assert!(step(0, 8.0).is_err());
         assert!(step(2, 8.0).is_err());
         assert!(step(1, 1e6).is_err(), "longer than the songs");
+    }
+
+    #[test]
+    fn beat_grid_is_corrected_in_sections() {
+        let mut h = project();
+        let song = song_id(&h, "A");
+        let shape = h.project().shapes.keys().next().copied().unwrap();
+        let cue = json!({"song_id": song, "shape_id": shape, "start_beat": 100, "length_beats": 4});
+        call(&mut h, "add_laser_cue", cue).unwrap();
+        let grid = |h: &History| h.project().songs[&song].tempo_map.clone().unwrap();
+        let edit = |h: &mut History, arguments: Value| {
+            let mut arguments = arguments;
+            arguments["song_id"] = json!(song);
+            call(h, "edit_beat_grid", arguments)
+        };
+        // The one of the song, and another tempo from its first beat on.
+        let one = json!({"at_s": 1.223, "one_here": true, "align": true});
+        edit(&mut h, one).unwrap();
+        let bar = grid(&h).bar_at(grid(&h).beat_at(1.223) + 1e-6).unwrap();
+        assert!(bar.beat_in_bar < 1e-3);
+        assert!((grid(&h).bpm_at(2.0) - 120.0).abs() < 1e-6);
+        let before = grid(&h);
+
+        // From 30.1 s on everything is new, before that nothing is.
+        let new = json!({"at_s": 30.1, "new_one": true, "align": true, "bpm": 180});
+        let answer = edit(&mut h, new).unwrap();
+        assert!((answer["bars"][1]["time_s"].as_f64().unwrap() - 30.1).abs() < 1e-6);
+        let map = grid(&h);
+        assert!((map.bpm_at(31.0) - 180.0).abs() < 1e-6);
+        assert!((map.time_at(map.meters()[1].beat) - 30.1).abs() < 1e-6);
+        for time_s in [1.3, 10.0, 28.0] {
+            assert!((map.beat_at(time_s) - before.beat_at(time_s)).abs() < 1e-6);
+        }
+        // The cue is still heard at the same time.
+        let cue = &h.project().songs[&song].cues[0];
+        assert!((map.time_at(cue.start_beat) - 50.0).abs() < 1e-6);
+        edit(
+            &mut h,
+            json!({"at_s": 40, "tempo_times": 0.5, "beats_per_bar": 3}),
+        )
+        .unwrap();
+        assert!((grid(&h).bpm_at(40.0) - 90.0).abs() < 1e-6);
+        assert_eq!(grid(&h).meters()[1].numerator, 3);
+        edit(&mut h, json!({"at_s": 40, "remove_one": true})).unwrap();
+        assert_eq!(grid(&h).meters().len(), 1);
+
+        for wrong in [
+            json!({"at_s": 10}),
+            json!({"at_s": 10, "remove_one": true}),
+            json!({"at_s": 10, "remove_one": true, "bpm": 100}),
+            json!({"at_s": 0.1, "new_one": true}),
+            json!({"at_s": 100, "bpm": 100}),
+            json!({"at_s": 10, "bpm": 1000}),
+            json!({"at_s": 10, "tempo_times": 3}),
+            json!({"at_s": 10, "beats_per_bar": 9}),
+        ] {
+            assert!(edit(&mut h, wrong.clone()).is_err(), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn whole_beat_grid_is_given_back_changed() {
+        let mut h = project();
+        let song = song_id(&h, "A");
+        let own = call(&mut h, "get_song_analysis", json!({"song_id": song})).unwrap();
+        let before = h.project().songs[&song].tempo_map.clone();
+        let same = json!({"song_id": song, "tempo": own["tempo"], "bars": own["bars"]});
+        call(&mut h, "set_beat_grid", same).unwrap();
+        assert_eq!(h.project().songs[&song].tempo_map, before);
+
+        // The tempo rises from 123 to 180 over 32 beats.
+        let mut time_s = 20.0;
+        let mut tempo = vec![json!({"beat": 0, "time_s": time_s - 41.0 * 60.0 / 123.0})];
+        for beat in 0..=32 {
+            let bpm = 123.0 + 57.0 * f64::from(beat) / 32.0;
+            tempo.push(json!({"beat": 41 + beat, "time_s": time_s, "bpm_after": bpm}));
+            time_s += 60.0 / bpm;
+        }
+        let bars =
+            json!([{"from_beat": 0, "beats_per_bar": 4}, {"from_beat": 41, "beats_per_bar": 4}]);
+        let new = json!({"song_id": song, "tempo": tempo, "bars": bars});
+        call(&mut h, "set_beat_grid", new).unwrap();
+        let map = h.project().songs[&song].tempo_map.clone().unwrap();
+        assert!((map.bpm_at(10.0) - 123.0).abs() < 1e-6);
+        assert!((map.bpm_at(50.0) - 180.0).abs() < 1e-6);
+        assert!((map.beat_at(20.0) - 41.0).abs() < 1e-6);
+        assert_eq!(map.meters()[1].beat, 41.0);
+
+        let wrong = [
+            json!([]),
+            json!([{"beat": 0, "time_s": 0}]),
+            json!([{"beat": 0, "time_s": 0}, {"beat": 1, "time_s": 0, "bpm_after": 120}]),
+            json!([{"beat": 0, "time_s": 0}, {"beat": 1, "time_s": 60, "bpm_after": 120}]),
+        ];
+        for tempo in wrong {
+            let new = json!({"song_id": song, "tempo": tempo});
+            assert!(call(&mut h, "set_beat_grid", new).is_err());
+        }
+        let bars = json!([{"from_beat": 0, "beats_per_bar": 300}]);
+        let new = json!({"song_id": song, "tempo": own["tempo"], "bars": bars});
+        assert!(call(&mut h, "set_beat_grid", new).is_err());
     }
 
     #[test]

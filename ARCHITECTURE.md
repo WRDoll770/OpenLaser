@@ -74,8 +74,13 @@ Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songpositi
 - `plan` macht aus einem Aufruf einen `Step`. Änderungen laufen als `Command` durch die `History`, Undo geht also immer. Live gezeigte Formen gehen nach höchstens 30 s von selbst aus, das überwacht der Show-Thread.
 - **Audiodateien:** `find_audio_files` sucht nur auf diesem Computer und nennt nur Dateien, die sich importieren lassen. Die Suche läuft in einem eigenen Thread, weil langsame Platten oder eine Rückfrage von macOS sonst das Fenster anhalten würden. Heruntergeladen wird nichts.
 - **Mixe:** `create_mix` und `edit_mix` ergeben ein `Arrangement`. `mix_orders.rs` wartet, bis alle Songs analysiert sind, ergänzt offene Schnitte und Übergänge wie der Mix-Editor und rechnet den Mix im Hintergrund. `get_progress` zeigt den Stand und was fehlgeschlagen ist.
+- **Beatgrid:** `edit_beat_grid` ändert einen Abschnitt wie die Leiste „Song bearbeiten“: neue Eins, Eins, Tempo, Taktart, Raster genau auf eine Zeit. `set_beat_grid` ersetzt das ganze Raster als Liste aus Beat und Zeit, auch für Tempo, das nach und nach steigt.
 - **Szenen:** Der Assistent legt Interfaces an (immer simuliert), stellt Laser auf, dreht sie oder richtet sie auf einen Punkt, mit `place_lasers` viele in einem Undo-Schritt. Treiber und Sicherheitseinstellungen kann er nicht ändern. `view_scene` gibt ihm die 3D-Ansicht als PNG zurück, auch mit frei gewählter Kamera, damit er sein Ergebnis mit einem Foto vergleichen kann. Formen, die er dafür angibt (`looks`), rechnet `still_frame` samt Safety-Guard aus, ohne dass etwas an ein Gerät geht. `raster.rs` zeichnet das Bild in einem eigenen Thread ohne Grafikkarte, also auch bei minimiertem Fenster.
 - Es gibt kein Werkzeug zum Scharfschalten. Ein Backup kann den Zugang nicht einschalten.
+
+### Bedienungshilfen
+
+egui meldet Bildschirmlesern und Programmen, die das Fenster bedienen, auch Elemente, die aus einer Liste herausgescrollt sind, und zwar an ihrer verdeckten Stelle. Ein Klick auf die Leiste „Song bearbeiten“ konnte so eine Form treffen und zeigen. `accessibility.rs` kürzt deshalb jedes Element auf das, was zu sehen ist. Mausklicks waren nie betroffen.
 
 ### Sync-Offset pro Interface
 

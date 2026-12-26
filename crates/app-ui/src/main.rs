@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod accessibility;
 mod analysis;
 mod assistant;
 mod audio_files;
@@ -84,7 +85,8 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "OpenLaser",
         options,
-        Box::new(|_| {
+        Box::new(|context| {
+            context.egui_ctx.add_plugin(accessibility::OnlyVisible);
             let mut session = open_session();
             session.go_live();
             Ok(Box::new(ui::App::new(session)))
