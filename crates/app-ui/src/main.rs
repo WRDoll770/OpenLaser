@@ -61,10 +61,16 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1280.0, 800.0])
+        .with_min_inner_size([900.0, 560.0]);
+    if cfg!(target_os = "macos") {
+        // Empty keeps the icon of the app bundle in the Dock. Without this, eframe
+        // puts its own logo there.
+        viewport = viewport.with_icon(egui::IconData::default());
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1280.0, 800.0])
-            .with_min_inner_size([900.0, 560.0]),
+        viewport,
         ..Default::default()
     };
     let _awake = awake::Awake::new();
