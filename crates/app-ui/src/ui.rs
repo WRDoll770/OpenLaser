@@ -14,6 +14,7 @@ use storage::BACKUP_EXTENSION;
 use crate::cues::CueEditor;
 use crate::drawing::Drawing;
 use crate::file_dialog::{FileDialog, Question};
+use crate::lock::LockWindow;
 use crate::midi::MidiWindow;
 use crate::mixes::MixWindow;
 use crate::preview;
@@ -48,6 +49,7 @@ pub struct App {
     pub(crate) timecode: TimecodeWindow,
     pub(crate) space: Space,
     pub(crate) show_mode: ShowMode,
+    pub(crate) lock: LockWindow,
 }
 
 impl App {
@@ -71,6 +73,7 @@ impl App {
             timecode: TimecodeWindow::default(),
             space: Space::default(),
             show_mode: ShowMode::default(),
+            lock: LockWindow::default(),
         }
     }
 
@@ -78,19 +81,24 @@ impl App {
     /// is locked. Nothing is drawn then, so none of it may be left to `show`.
     fn work(&mut self, ctx: &egui::Context) {
         self.session.poll();
+        self.stay_open_while_locked(ctx);
         ctx.request_repaint_after(Duration::from_millis(16));
     }
 
     pub fn show(&mut self, ui: &mut Ui) {
+        let shut = self.session.lock().is_locked();
         let locked = self.session.show_mode();
-        if !locked {
+        if !locked && !shut {
             self.take_files(ui);
         }
         self.keyboard(ui);
         let top = Panel::top("top").show(ui, |ui| self.top_bar(ui));
         let mut bottom = top.response.rect.bottom();
         // In a line of its own: in the top bar there is no room for long texts.
-        if let Some(error) = self.session.error.clone() {
+        // Locked, it waits: it may name songs, and somebody else could close it.
+        if !self.session.lock().is_locked()
+            && let Some(error) = self.session.error.clone()
+        {
             let line = Panel::top("error").show(ui, |ui| self.error_line(ui, &error));
             bottom = line.response.rect.bottom();
         }
@@ -99,6 +107,11 @@ impl App {
             Panel::top("unsaved").show(ui, |ui| {
                 ui.colored_label(ui.visuals().warn_fg_color, text);
             });
+        }
+        // Not `shut`: whoever locks it with a button must not see the rest again.
+        if self.session.lock().is_locked() {
+            self.lock_screen(ui);
+            return;
         }
         // Leaving it with a button in the top bar still draws it once more.
         if locked {
@@ -134,6 +147,7 @@ impl App {
         self.stem_window(ui, bottom);
         self.timecode_window(ui, bottom);
         self.assistant_window(ui, bottom);
+        self.login_window(ui, bottom);
 
         // An edit ends when mouse and keyboard let go of the control.
         let ctx = ui.ctx();
@@ -186,7 +200,7 @@ impl App {
         if blackout {
             self.session.control().rig.engine.blackout();
         }
-        if typing || self.session.show_mode() {
+        if typing || self.session.show_mode() || self.session.lock().is_locked() {
             return;
         }
         // Redo first: the plain shortcut would also match with Shift held.
@@ -211,6 +225,7 @@ impl App {
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
         ui.horizontal_wrapped(|ui| {
+            let shut = self.session.lock().is_locked();
             let armed = self.session.control().rig.engine.is_armed();
             let button = |text: &str, fill| {
                 Button::new(
@@ -229,9 +244,10 @@ impl App {
             {
                 self.session.control().rig.engine.blackout();
             }
-            if ui
-                .add_enabled(!armed, button("Scharf schalten", GREEN))
-                .clicked()
+            if !shut
+                && ui
+                    .add_enabled(!armed, button("Scharf schalten", GREEN))
+                    .clicked()
             {
                 self.session.control().rig.engine.arm();
             }
@@ -242,8 +258,13 @@ impl App {
                 ui.label(RichText::new("Laser aus").size(18.0));
             }
             ui.separator();
+            if shut {
+                ui.label(RichText::new("Gesperrt").size(18.0));
+                return;
+            }
             if self.session.show_mode() {
                 self.leave_button(ui);
+                self.lock_button(ui);
             } else {
                 self.show_mode_button(ui);
                 if ui.button("Rückgängig").clicked() {
@@ -257,6 +278,7 @@ impl App {
                 self.timecode_button(ui);
                 self.library_menu(ui);
                 self.assistant_button(ui);
+                self.lock_button(ui);
             }
         });
         ui.add_space(4.0);
@@ -786,10 +808,11 @@ pub(crate) mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
 
     use super::*;
+    use crate::login::Login;
 
     impl App {
         /// One turn of a visible window, in the order of eframe.
-        fn frame(&mut self, ui: &mut Ui) {
+        pub(crate) fn frame(&mut self, ui: &mut Ui) {
             self.work(ui.ctx());
             self.show(ui);
         }
@@ -855,10 +878,22 @@ pub(crate) mod tests {
         h.set_size(Vec2::new(900.0, 560.0));
         h.state_mut().session.error = Some("Ein langer Fehler. ".repeat(20));
         h.run_steps(3);
-        for label in ["Verstanden", "KI-Zugang", "Library"] {
+        for label in ["Verstanden", "KI-Zugang", "Library", "Sperre"] {
             let place = h.get_by_label(label).rect();
             assert!(place.right() <= 900.0, "{label}: {place}");
         }
+        // Nobody but the user gets to read it or to close it.
+        let (login, _) = Login::new("Erika", "geheim").unwrap();
+        let session = &mut h.state_mut().session;
+        session.with_lock(|lock| {
+            lock.set_login(Some(login));
+            lock.lock();
+        });
+        h.run_steps(3);
+        assert!(h.query_by_label("Verstanden").is_none());
+        let session = &mut h.state_mut().session;
+        session.with_lock(|lock| lock.unlock("Erika".into()));
+        h.run_steps(3);
         click(&mut h, "Verstanden");
         assert_eq!(h.state().session.error, None);
     }

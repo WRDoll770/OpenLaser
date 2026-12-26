@@ -128,6 +128,16 @@ Ab zwei Interfaces hat die Timeline eine Spur „Alle Laser“ und je eine pro I
 
 **Show-Modus** (`show_mode.rs`): Nur Laden, Vorladen, Play/Pause, „Zum Anfang“, Lautstärke, Blackout und Scharfschalten. Gesperrt wird in `Session` (`try_run`, Undo, Interface-Entwürfe), nicht nur in der Oberfläche; auch der KI-Zugang kann dann nur lesen und dunkel schalten. Fertige Importe, Mixe und Analysen warten, bis der Modus endet. MIDI und Timecode laufen in eigenen Threads und merken davon nichts. Zum Verlassen muss die Maustaste 1,5 s gehalten werden. In der Zeitleiste ist der Cursor immer zu sehen: Er steht in der Mitte, oder er läuft bis zum Rand und beginnt dann wieder links.
 
+**Sperre** (`login.rs`, `lock.rs`, `sticks.rs`, `second_factor.rs`): Gibt es einen Login, ist die App nach jedem Start gesperrt und lässt sich jederzeit sperren.
+
+- Gesperrt gehen nur Blackout und Anmelden, auch für den KI-Zugang; er bekommt dann nicht einmal Auskunft. Musik, Laser, MIDI, Timecode und Arbeiten im Hintergrund laufen weiter. Scharf schalten geht erst wieder nach dem Anmelden. Solange ein Song läuft oder die Laser scharf sind, lässt sich das Fenster gesperrt nicht schließen. Beenden über das Betriebssystem verhindert das nicht.
+- Mehrere Benutzer, alle mit denselben Rechten. Angemeldet wird mit Passwort, auf Wunsch zusätzlich mit einem Code vom Handy (TOTP), oder mit einem Stick. Der Stick braucht weder Passwort noch Handy.
+- Passwort vergessen: Jeder eingerichtete Stick und der Wiederherstellungscode setzen jedes Passwort neu. Der Code ist danach verbraucht, es gibt einen neuen. Ein als verloren gemeldeter Stick bleibt für immer ungültig.
+- Auf den Stick kommt nur eine Datei mit einem zufälligen Schlüssel. Wer sie kopiert, hat einen zweiten Stick.
+- Ab dem dritten Fehler in Folge kostet jeder weitere Wartezeit, 30 s bis 5 min. Sie beginnt nach einem Neustart von vorn. Passwort und Code zählen getrennt.
+- Gespeichert sind Argon2-Hashes, nur das Geheimnis für den Handy-Code liegt lesbar in der Library, weil daraus gerechnet wird. Der Login hat eine eigene Tabelle außerhalb des Projekts: Undo und Backup fassen ihn nicht an.
+- Die Sperre schützt das Bedienen, nicht die Dateien. Wer am Computer selbst Zugriff auf die Library hat, kann sie austauschen oder mit einem Datenbankprogramm ändern. Sind Passwörter, Sticks und Code alle weg, hilft nur eine neue Library mit einem eingespielten Backup.
+
 Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewertet. So kann die Leertaste nie „Scharf schalten“ auslösen.
 
 ## Datenmodell
@@ -152,7 +162,7 @@ Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewert
 
 ### Speicherung
 
-SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `lasers`, `midi_bindings`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Jede Änderung wird sofort im Hintergrund gespeichert, nur die Unterschiede und in einer Transaktion. Nach einem Absturz gilt der alte oder der neue Stand, nie eine Mischung. Beim Laden läuft alles durch dieselben Prüfungen wie eine Bearbeitung.
+SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `lasers`, `midi_bindings`, dazu `login`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Jede Änderung wird sofort im Hintergrund gespeichert, nur die Unterschiede und in einer Transaktion. Nach einem Absturz gilt der alte oder der neue Stand, nie eine Mischung. Beim Laden läuft alles durch dieselben Prüfungen wie eine Bearbeitung.
 
 Eine beschädigte, fremde oder zu neue Datei wird nicht angefasst: Das Programm startet dann ohne Speichern und zeigt den Grund an. Ein zweites Fenster kann dieselbe Library nicht öffnen. `MIGRATIONS` bringt ältere Dateien auf den neuen Stand.
 

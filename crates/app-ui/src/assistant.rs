@@ -70,6 +70,11 @@ impl Session {
         {
             let result = plan(self.project(), &call.tool, call.arguments);
             let result = match result {
+                // Neither the answer nor the error may tell anything.
+                Ok(Step::Blackout) => self.carry_out(Step::Blackout),
+                _ if self.lock().is_locked() => {
+                    Err("The app is locked. Only blackout works until the user logs in.".into())
+                }
                 Ok(Step::FindFiles { query, folder }) if !self.show_mode() => {
                     let folder = folder.map(|f| audio_files::absolute(&f)).transpose();
                     match folder {
@@ -270,6 +275,7 @@ mod tests {
     use show_control::Trigger;
 
     use super::*;
+    use crate::login::Login;
     use crate::timeline::tests::write_clicks;
 
     /// Calls like the go-between does, while the app goes on.
@@ -339,6 +345,42 @@ mod tests {
         assert!(!file.exists());
         assert!(call(&mut session, &file, "create_shape", new).is_err());
         assert!(!named(&session));
+    }
+
+    #[test]
+    fn locked_app_only_goes_dark_for_an_assistant() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let file = address_file(&library);
+        let mut session = Session::open(&library);
+        session.execute(Command::AllowAssistant(true));
+        session.poll();
+        let shapes = call(&mut session, &file, "list_shapes", json!({})).unwrap();
+        let shape = shapes["shapes"][0]["id"].clone();
+        let (login, _) = Login::new("Erika", "geheim").unwrap();
+        session.with_lock(|lock| {
+            lock.set_login(Some(login));
+            lock.lock();
+        });
+        session.control().rig.engine.arm();
+        for (tool, arguments) in [
+            ("list_shapes", json!({})),
+            ("list_songs", json!({})),
+            ("get_progress", json!({})),
+            ("find_audio_files", json!({"query": ""})),
+            (
+                "trigger_live_shape",
+                json!({"shape_id": shape, "seconds": 1}),
+            ),
+            ("no such tool", json!({})),
+        ] {
+            let error = call(&mut session, &file, tool, arguments).unwrap_err();
+            assert!(error.contains("locked"), "{tool}: {error}");
+        }
+        call(&mut session, &file, "blackout", json!({})).unwrap();
+        assert!(!session.control().rig.engine.is_armed());
+        session.with_lock(|lock| lock.unlock("Erika".into()));
+        assert!(call(&mut session, &file, "list_shapes", json!({})).is_ok());
     }
 
     fn finish(session: &mut Session, file: &Path) -> Value {

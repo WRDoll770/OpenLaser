@@ -14,18 +14,25 @@ workspace = true
 
 [dependencies]
 analysis-offline = { version = "0.1.0", path = "../analysis-offline" }
+argon2 = "0.6.0"
 audio-engine = { version = "0.1.0", path = "../audio-engine" }
 core-model = { version = "0.1.0", path = "../core-model" }
 directories = "6.0.0"
 eframe = "0.38.1"
+getrandom = "0.4.4"
 mcp-server = { path = "../mcp-server" }
+serde = { version = "1.0.230", features = ["derive"] }
 serde_json = "1"
 laser-engine = { version = "0.1.0", path = "../laser-engine" }
 midi-sync = { version = "0.1.0", path = "../midi-sync" }
 show-control = { version = "0.1.0", path = "../show-control" }
 stem-separation = { path = "../stem-separation" }
 storage = { version = "0.1.0", path = "../storage" }
+sysinfo = { version = "0.40.5", default-features = false, features = ["disk"] }
 unicode-normalization = "0.1.25"
+hmac = "0.13.0"
+sha1 = "0.11.0"
+qrcodegen = "1.8.0"
 
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 pollster = "1.0.3"

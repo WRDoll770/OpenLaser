@@ -24,6 +24,7 @@ use storage::{
 
 use crate::analysis::{Analyzer, Done, Job, Loudness};
 use crate::assistant::Assistant;
+use crate::login::{Lock, Login};
 use crate::mix_orders::MixOrder;
 use crate::separation::{Separation, StemFolder};
 use crate::stage::{Control, DRAWING_SLOT, SharedControl, ShowThread};
@@ -151,6 +152,9 @@ pub struct Session {
     show_mode: bool,
     /// Tempo found again during a show, applied after it.
     postponed: Vec<Done>,
+    /// Keeps strangers out. Not part of the project, so that neither undo nor a
+    /// backup can change it.
+    lock: Lock,
 }
 
 /// How the files of rendered mixes end.
@@ -206,10 +210,11 @@ impl Session {
     /// not possible the program still works, only without saving.
     pub fn open(library: &Path) -> Self {
         match open_library(library) {
-            Ok((autosave, project)) => {
+            Ok((autosave, project, login)) => {
                 let is_new = project.is_none();
                 let mut session = Self::with_project(project.unwrap_or_else(starter_project));
                 session.autosave = Some(autosave);
+                session.lock = Lock::new(login);
                 session.assistant = Assistant::new(library);
                 session.audio_dir = library.parent().map(|dir| dir.join("Songs"));
                 if is_new {
@@ -270,6 +275,7 @@ impl Session {
             save_failed: None,
             show_mode: false,
             postponed: Vec::new(),
+            lock: Lock::default(),
         };
         session.project_changed();
         session
@@ -673,7 +679,35 @@ impl Session {
         self.importing.iter().any(|f| f == file)
     }
 
-    /// Takes in whatever happened in the background. Call it in every frame.
+    pub fn lock(&self) -> &Lock {
+        &self.lock
+    }
+
+    /// Whatever changes the login goes through here, so that it is saved. While the
+    /// program is locked, the window and the assistant accept nothing but blackout.
+    /// Music, MIDI, timecode and work in the background go on.
+    pub fn with_lock<T>(&mut self, change: impl FnOnce(&mut Lock) -> T) -> T {
+        let before = self.lock.login().cloned();
+        let result = change(&mut self.lock);
+        if self.lock.login() != before.as_ref()
+            && let Some(autosave) = &self.autosave
+        {
+            let login = self.lock.login().map(serde_json::to_string).transpose();
+            let saved = login
+                .map_err(StorageError::from)
+                .and_then(|login| autosave.save_login(login));
+            if let Err(error) = saved {
+                self.save_failed = Some(error.to_string());
+            }
+        }
+        result
+    }
+
+    /// Without a library the login would be gone after a restart.
+    pub fn can_keep_login(&self) -> bool {
+        self.autosave.is_some()
+    }
+
     pub fn show_mode(&self) -> bool {
         self.show_mode
     }
@@ -691,6 +725,7 @@ impl Session {
         }
     }
 
+    /// Takes in whatever happened in the background. Call it in every frame.
     pub fn poll(&mut self) {
         // What becomes ready during a show waits, because it changes the library.
         if !self.show_mode {
@@ -1131,9 +1166,12 @@ impl Drop for Session {
     }
 }
 
-fn open_library(path: &Path) -> Result<(Autosave, Option<Project>), StorageError> {
+fn open_library(path: &Path) -> Result<(Autosave, Option<Project>, Option<Login>), StorageError> {
     let (store, project) = Store::open(path)?;
-    Ok((Autosave::start(store)?, project))
+    // Unreadable, it must not simply count as "no login".
+    let login = store.login()?.map(|data| serde_json::from_str(&data));
+    let login = login.transpose()?;
+    Ok((Autosave::start(store)?, project, login))
 }
 
 fn starter_project() -> Project {
