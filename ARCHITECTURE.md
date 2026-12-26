@@ -114,6 +114,8 @@ Die Oberfläche zeigt genau die Bilder, die den Safety-Guard verlassen haben. Be
 - `PlacedLaser` beschreibt, wo ein Laser steht: Position in Metern, Ausrichtung, Watt, Ablenkwinkel und das Interface, an dem er hängt. Mehrere Laser an einem Interface zeigen dasselbe. Wird das Interface entfernt, bleibt der Laser stehen und ist dunkel.
 - `app-ui/src/space.rs` zeichnet daraus die Strahlen, mit denselben Bildern wie die flache Vorschau, also nach dem Safety-Guard. Ruhende Spiegel ergeben helle Strahlen, schnelle Bewegungen dünne Flächen. Die Watt bestimmen nur, wie hell ein Laser neben den anderen aussieht.
 - Mehrere ausgewählte Laser ändern sich gemeinsam um denselben Betrag und behalten so ihre Unterschiede. Am Ende eines Bereichs hält die ganze Gruppe an.
+- Die Kamera kreist um einen Punkt. Am Boden bleibt sie stehen und neigt sich dort weiter nach oben, bis fast senkrecht in den Himmel.
+- „Beschriftungen“ blendet alles Geschriebene im Bild aus. Nur der Hinweis auf den Blackout bleibt immer stehen.
 - Nichts davon ändert die Ausgabe. Die Ansicht ist auch keine Berechnung von Schutzabständen.
 - Koordinaten aus Sicht des Publikums: x nach rechts, y nach oben, z zum Publikum hin. Rechts im Bild des Lasers ist deshalb links für das Publikum.
 
