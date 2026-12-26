@@ -577,6 +577,7 @@ impl Session {
             id: edits.unwrap_or_else(SongId::new),
             analysis: AnalysisState::Ready,
             cues: mix.cues(&parts),
+            dimmers: mix.dimmers(&parts),
             tempo_map: Some(map.clone()),
             mix: Some(mix.clone()),
             mix_grid: Some(map.clone()),

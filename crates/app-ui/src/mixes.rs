@@ -750,7 +750,11 @@ impl App {
                     chosen = vec![*id];
                 }
             }
-        });
+        })
+        .response
+        .on_hover_text(
+            "Auch die Dimmer-Kurven der Songs. Was im Mix selbst am Dimmer geändert wurde, bleibt.",
+        );
         if chosen.is_empty() {
             return;
         }

@@ -6,7 +6,9 @@ use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read};
 use std::path::{Path, PathBuf};
 
-use core_model::{Command, History, InterfaceId, Project, Shape, ShapeId, Song, SongId, Targets};
+use core_model::{
+    Command, DimmerCurve, History, InterfaceId, Project, Shape, ShapeId, Song, SongId, Targets,
+};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use zip::result::ZipError;
@@ -64,7 +66,7 @@ pub struct SongPackage {
     version: u32,
     pub song: Song,
     shapes: Vec<Shape>,
-    /// Names of the interfaces that cues are limited to.
+    /// Names of the interfaces that cues are limited to and that are dimmed.
     interfaces: BTreeMap<InterfaceId, String>,
 }
 
@@ -278,6 +280,16 @@ impl SongPackage {
                 *ids = ids.iter().filter_map(find).collect();
             }
         }
+        let mut dimmers: Vec<DimmerCurve> = Vec::new();
+        for mut curve in self.song.dimmers {
+            if let Some(id) = find(&curve.interface)
+                && dimmers.iter().all(|c| c.interface != id)
+            {
+                curve.interface = id;
+                dimmers.push(curve);
+            }
+        }
+        self.song.dimmers = dimmers;
         commands.push(Command::PutSong(Box::new(self.song)));
         Command::Batch(commands)
     }
@@ -323,7 +335,9 @@ fn whole_file(
 
 #[cfg(test)]
 mod tests {
-    use core_model::{Geometry, InterfaceConfig, LaserCue, Point, TempoMap, VectorPath};
+    use core_model::{
+        CurvePoint, Geometry, InterfaceConfig, LaserCue, Point, TempoMap, VectorPath,
+    };
 
     use super::*;
 
@@ -346,6 +360,11 @@ mod tests {
         let mut cue = LaserCue::new(shape.id, 4.0, 4.0);
         cue.targets = Targets::Only(vec![laser.id]);
         song.cues = vec![cue];
+        let half = CurvePoint {
+            beat: 2.0,
+            value: 0.5,
+        };
+        let song = song.with_dimmer(laser.id, vec![half]);
         let id = song.id;
         let mut project = Project {
             shapes: [shape, unused].map(|s| (s.id, s)).into(),
@@ -386,6 +405,9 @@ mod tests {
         assert_eq!(after.tempo_map, before.tempo_map);
         assert_eq!(after.cues[0].start_beat, 4.0);
         assert_eq!(after.cues[0].targets, Targets::Only(vec![laser.id]));
+        let own = before.dimmers[0].interface;
+        assert_eq!(after.dimmer_of(laser.id), before.dimmer_of(own));
+        assert_eq!((after.dimmers.len(), before.dimmer_of(own).len()), (1, 1));
         assert_eq!(other.shapes.len(), 1, "only what the song uses");
         assert_eq!(fs::read(&after.audio_file).unwrap(), b"not really music");
         let name = after.audio_file.file_name().unwrap().to_str().unwrap();

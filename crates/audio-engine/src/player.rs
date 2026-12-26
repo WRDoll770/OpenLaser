@@ -184,7 +184,7 @@ impl AudioPlayer {
         self.send(Command::Playing(false));
         // At once, so that the new song's cues never run at the old position.
         self.events
-            .extend(self.tracker.stop().map(PlayerEvent::Transport));
+            .extend(self.tracker.stop(0.0).map(PlayerEvent::Transport));
         let same = |deck: &Deck| deck.song == song && deck.sound == sound;
         if self.next.as_ref().is_some_and(same) {
             self.current = self.next.take();
@@ -476,8 +476,8 @@ impl AudioPlayer {
             }
             OutputEvent::Lost { reason } => {
                 self.has_sound_card = false;
-                self.events
-                    .extend(self.tracker.stop().map(PlayerEvent::Transport));
+                let stopped = self.tracker.stop(self.position_s);
+                self.events.extend(stopped.map(PlayerEvent::Transport));
                 self.events.push(PlayerEvent::SoundCardLost(reason));
             }
         }

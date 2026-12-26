@@ -150,8 +150,10 @@ impl App {
         let interfaces = self.interfaces();
         let locked = self.session.show_mode();
         self.timeline.follow(status.position_s, locked);
-        let more = 32.0 * interfaces.len().saturating_sub(1).min(4) as f32;
-        Panel::bottom((id, interfaces.len()))
+        let dimmers = self.dimmers.open && song.tempo_map.is_some();
+        let more = 32.0 * interfaces.len().saturating_sub(1).min(4) as f32
+            + if dimmers { 44.0 } else { 0.0 } * interfaces.len().min(3) as f32;
+        Panel::bottom((id, interfaces.len(), dimmers))
             .resizable(true)
             .default_size(height + more)
             .size_range(range)
@@ -169,7 +171,7 @@ impl App {
                 let playing = status.state == DeckState::Playing;
                 // The cues have their own place below the sound.
                 let (whole, _) = ui.allocate_exact_size(ui.available_size(), Sense::hover());
-                let lanes_of_cues = Lanes::new(&interfaces, &song);
+                let lanes_of_cues = Lanes::new(&interfaces, &song, dimmers);
                 let names = map.as_ref().map_or(0.0, |_| lanes_of_cues.names_width());
                 let (names, all) = whole.split_left_right_at_x(whole.left() + names);
                 let lane = map.as_ref().map_or(0.0, |_| lanes_of_cues.height());
@@ -197,7 +199,10 @@ impl App {
                 }
                 let top = self.scroll_lanes(&cues, &lanes_of_cues);
                 if let Some(map) = &map {
-                    self.cue_lane(ui, &cues, (&lanes_of_cues, top), &view, &song, map);
+                    let place = (&lanes_of_cues, top);
+                    if !self.edit_dimmers(ui, &cues, place, &view, &song, map) {
+                        self.cue_lane(ui, &cues, place, &view, &song, map);
+                    }
                     let area = sound.union(cues.clone());
                     let place = (&lanes_of_cues, lane, top);
                     self.drop_shape(ui, &area, place, &view, &song, map);
@@ -229,6 +234,8 @@ impl App {
                     let place = (&lanes_of_cues, lane, top);
                     let names = Rect::from_x_y_ranges(names.x_range(), lane.y_range());
                     self.draw_cues(&everything, place, names, &view, &song, map);
+                    let mouse = cues.hover_pos().filter(|_| !locked);
+                    self.draw_dimmers(&painter, place, &view, &song, map, mouse);
                 }
                 let playhead = view.x(status.position_s);
                 painter.vline(playhead, all.y_range(), Stroke::new(2.0, PLAYHEAD));
@@ -485,6 +492,7 @@ impl App {
         }
         self.timeline.held = None;
         self.stem_lanes.let_go();
+        self.commit_dimmer();
         if let Some(map) = self.timeline.draft.take()
             && let Some(song) = self.timeline.song
             && self.session.project().songs.contains_key(&song)
@@ -502,8 +510,12 @@ impl App {
         wheel_zooms: bool,
     ) {
         let rect = response.rect;
-        let holding =
-            self.timeline.held.is_some() || self.cues.is_holding() || self.stem_lanes.is_holding();
+        let holding = self.timeline.held.is_some()
+            || self.cues.is_holding()
+            || self.stem_lanes.is_holding()
+            || self.dimmers.is_holding();
+        // There a double click makes a point.
+        let curves = self.stem_lanes.open || self.dimmers.open;
         let timeline = &mut self.timeline;
         let mut from_s = timeline.left_s(position_s);
         let mut moved = false;
@@ -544,7 +556,7 @@ impl App {
         if moved {
             let centre = from_s + timeline.span_s / 2.0;
             timeline.centre_s = Some(centre.clamp(0.0, duration_s));
-        } else if playing && !self.stem_lanes.open && response.double_clicked() {
+        } else if playing && !curves && response.double_clicked() {
             timeline.centre_s = None;
         }
     }

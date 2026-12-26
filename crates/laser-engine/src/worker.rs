@@ -171,9 +171,9 @@ impl Worker {
             self.counters.simplified_frames.fetch_add(1, Relaxed);
         }
         self.rehearsal.follow(&self.guard);
-        // Until songs can say otherwise.
+        let dimmer = self.scene.dimmer(show_s, self.config.id);
         for guard in [&mut self.guard, &mut self.rehearsal] {
-            guard.set_dimmer(1.0);
+            guard.set_dimmer(dimmer);
         }
         let (frame, fault) = self.guard.check(raw, &self.config, !armed, start_s);
         if fault {
@@ -239,8 +239,8 @@ impl Drop for Worker {
 #[cfg(test)]
 mod tests {
     use core_model::{
-        Color, Command, Geometry, History, InterfaceId, LaserCue, Point, Shape, Song, Targets,
-        TempoMap, VectorPath,
+        Color, Command, CurvePoint, Geometry, History, InterfaceId, LaserCue, Point, Shape, Song,
+        Targets, TempoMap, VectorPath,
     };
     use rtrb::{Producer, RingBuffer};
 
@@ -327,6 +327,10 @@ mod tests {
 
     /// 120 bpm, one cue from beat 2 to 4, i.e. from 1.0 s to 2.0 s.
     fn show(targets: Targets) -> Arc<Show> {
+        show_with(targets, |song| song)
+    }
+
+    fn show_with(targets: Targets, change: impl FnOnce(Song) -> Song) -> Arc<Show> {
         let shape = circle();
         let mut song = Song::new("song", "song.wav", 10.0);
         song.tempo_map = Some(TempoMap::constant(120.0, 0.0).unwrap());
@@ -336,7 +340,9 @@ mod tests {
         let id = song.id;
         let mut history = History::default();
         history.execute(Command::PutShape(shape)).unwrap();
-        history.execute(Command::PutSong(Box::new(song))).unwrap();
+        history
+            .execute(Command::PutSong(Box::new(change(song))))
+            .unwrap();
         Arc::new(Show::for_song(history.project(), id).unwrap())
     }
 
@@ -385,6 +391,73 @@ mod tests {
             start(&mut rig, &show(targets));
             rig.run_until(2.0);
             assert_eq!(rig.lit_span().is_some(), expected);
+        }
+    }
+
+    #[test]
+    fn song_dims_each_interface_on_its_own() {
+        // From dark to full between 1 s and 2 s, the time of the cue.
+        let point = |beat, value| CurvePoint { beat, value };
+        let config = InterfaceConfig::new("i");
+        let brightest = |dimmed: InterfaceId, offset_ms: f32| {
+            let points = vec![point(2.0, 0.0), point(4.0, 1.0)];
+            let show = show_with(Targets::All, |song| song.with_dimmer(dimmed, points));
+            let mut config = config.clone();
+            config.sync_offset_ms = offset_ms;
+            let mut rig = Rig::new(config);
+            start(&mut rig, &show);
+            rig.run_until(3.0);
+            assert_eq!(rig.counters.snapshot().safety_faults, 0);
+            let frames = rig.device.frames();
+            move |at_s: f64| {
+                let at_s = at_s + f64::from(offset_ms) / 1000.0;
+                let frame = frames.iter().rfind(|f| f.start_s <= at_s).unwrap();
+                let levels = frame.points.iter().map(|p| p.color.level());
+                levels.fold(0.0, f32::max)
+            }
+        };
+        let full = brightest(InterfaceId::new(), 0.0)(1.5);
+        assert!(full > 0.0);
+        for offset_ms in [0.0, 300.0] {
+            let level = brightest(config.id, offset_ms);
+            for share in [0.1, 0.5, 0.9] {
+                let part = f64::from(level(1.0 + share) / full);
+                assert!((part - share).abs() < 0.04, "{offset_ms} {share}: {part}");
+            }
+        }
+    }
+
+    #[test]
+    fn dimmer_holds_while_the_song_is_paused() {
+        let config = InterfaceConfig::new("i");
+        // From dark to full between 1 s and 2 s.
+        let points = [(2.0, 0.0), (4.0, 1.0)].map(|(beat, value)| CurvePoint { beat, value });
+        let dimmed = |song: Song| song.with_dimmer(config.id, points.into());
+        let level = |show: Arc<Show>, song_s: f64| {
+            let mut rig = Rig::new(config.clone());
+            rig.tx.push(Message::Show(show)).unwrap();
+            let paused = Transport {
+                song_s,
+                ..Transport::default()
+            };
+            rig.tx.push(Message::Transport(paused)).unwrap();
+            let live = LiveShape {
+                shape: Arc::new(circle()),
+                effects: core_model::Effects::default(),
+                on_s: 0.0,
+                off_s: None,
+            };
+            rig.tx.push(Message::LiveOn(0, live)).unwrap();
+            rig.run_until(0.3);
+            let frames = rig.device.frames();
+            let levels = frames.last().unwrap().points.iter();
+            levels.map(|p| p.color.level()).fold(0.0, f32::max)
+        };
+        let full = level(show(Targets::All), 1.25);
+        assert!(full > 0.0);
+        for (song_s, share) in [(0.0, 0.0), (1.25, 0.25), (3.0, 1.0)] {
+            let part = level(show_with(Targets::All, dimmed), song_s) / full;
+            assert!((part - share).abs() < 0.01, "{song_s}: {part}");
         }
     }
 

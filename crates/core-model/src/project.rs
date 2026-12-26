@@ -126,6 +126,9 @@ impl Project {
                 if tempo_map.is_none() && !song.cues.is_empty() {
                     return Err(in_use("tempo map", "a cue"));
                 }
+                if tempo_map.is_none() && !song.dimmers.is_empty() {
+                    return Err(in_use("tempo map", "a dimmer curve"));
+                }
                 Command::SetTempoMap {
                     song: id,
                     tempo_map: std::mem::replace(&mut song.tempo_map, tempo_map),

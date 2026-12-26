@@ -49,6 +49,8 @@ const MIGRATIONS: &[&str] = &[
     "",
     // Mixes have layers, and parts of which only some stems are heard.
     "",
+    // Songs have dimmer curves. Without them the lasers would be brighter.
+    "",
     // A program that does not know these zones would send light into them.
     "
     CREATE TABLE room_zones    (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
@@ -311,8 +313,8 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
 #[cfg(test)]
 mod tests {
     use core_model::{
-        Color, Geometry, InterfaceConfig, LaserCue, MidiBinding, MidiSettings, PlacedLaser, Point,
-        RoomZone, SafetyZone, Shape, ShowAction, Song, TempoMap, VectorPath,
+        Color, CurvePoint, Geometry, InterfaceConfig, LaserCue, MidiBinding, MidiSettings,
+        PlacedLaser, Point, RoomZone, SafetyZone, Shape, ShowAction, Song, TempoMap, VectorPath,
     };
     use tempfile::TempDir;
 
@@ -333,6 +335,8 @@ mod tests {
         song.tempo_map = Some(TempoMap::constant(127.999_999_999_9, 0.1 + 0.2).unwrap());
         song.cues = vec![LaserCue::new(shape.id, 1.0 / 3.0, 2.0 / 7.0)];
         let mut interface = InterfaceConfig::new("Links");
+        let (beat, value) = (0.1 + 0.2, 1.0 / 3.0);
+        let song = song.with_dimmer(interface.id, vec![CurvePoint { beat, value }]);
         interface.sync_offset_ms = -123.4;
         interface
             .driver
