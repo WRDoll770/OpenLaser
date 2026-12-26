@@ -23,3 +23,13 @@ opt-level = 3
 
 [profile.dev.package.blake2]
 opt-level = 3
+
+# Mixing with another tempo would be slower than the music.
+[profile.dev.package.audio-engine]
+opt-level = 2
+
+[profile.dev.package.realfft]
+opt-level = 3
+
+[profile.dev.package.rustfft]
+opt-level = 3

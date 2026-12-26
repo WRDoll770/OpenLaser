@@ -8,11 +8,16 @@ use crate::{
 /// Several songs played into each other. The result is a [`Song`] of its own,
 /// which keeps this recipe so that it can be changed later.
 ///
-/// Every song keeps its own tempo. During a transition the tempo glides from one
-/// to the other, so the beats of both stay together.
-#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+/// Every song keeps its own tempo unless [`MixPart::speed`] says otherwise. During a
+/// transition the tempo glides from one to the other, so the beats of both stay
+/// together.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Mix {
     pub parts: Vec<MixPart>,
+    /// Songs keep their key at another speed. Otherwise they get higher and lower
+    /// like a record.
+    #[serde(default = "yes")]
+    pub keep_key: bool,
 }
 
 /// Positions are beats of the song itself.
@@ -27,6 +32,9 @@ pub struct MixPart {
     /// `1.0` = as in the song.
     #[serde(default = "unchanged")]
     pub volume: f32,
+    /// `1.0` = as fast as the song.
+    #[serde(default = "own_speed")]
+    pub speed: f64,
     /// In the transition from the part before, the stems change over one after the
     /// other. Songs without stems fade as usual.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -37,6 +45,14 @@ fn unchanged() -> f32 {
     1.0
 }
 
+fn own_speed() -> f64 {
+    1.0
+}
+
+fn yes() -> bool {
+    true
+}
+
 /// Volume of a part, separately for the bass and for everything above it.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PartGain {
@@ -45,6 +61,13 @@ pub struct PartGain {
 }
 
 impl Mix {
+    pub fn new(parts: Vec<MixPart>) -> Self {
+        Self {
+            parts,
+            keep_key: true,
+        }
+    }
+
     /// Whole songs one after the other with the same length of transition, on bar
     /// lines throughout. All songs need a tempo map.
     pub fn of_whole_songs(songs: &[&Song], overlap_bars: u32) -> Result<Self, ModelError> {
@@ -67,11 +90,12 @@ impl Mix {
                 length_beats,
                 overlap_beats: 0.0,
                 volume: 1.0,
+                speed: 1.0,
                 by_stems: false,
             })
         };
         let parts: Result<Vec<_>, ModelError> = songs.iter().enumerate().map(part).collect();
-        let mut mix = Self { parts: parts? };
+        let mut mix = Self::new(parts?);
         for (i, song) in songs.iter().enumerate().skip(1) {
             let meter = |map: &TempoMap| map.meter_at(mix.parts[i].from_beat);
             let bar = song.tempo_map.as_ref().map(meter);
@@ -100,6 +124,10 @@ impl Mix {
             check(
                 (0.0..=MixPart::MAX_VOLUME).contains(&part.volume),
                 "volume is out of range",
+            )?;
+            check(
+                MixPart::SPEEDS.contains(&part.speed),
+                "speed is out of range",
             )?;
         }
         for i in 0..self.parts.len() {
@@ -227,7 +255,8 @@ impl Mix {
 
         let seconds = |part: usize, from: f64, to: f64| {
             let shift = self.parts[part].from_beat - starts[part];
-            maps[part].time_at(to + shift) - maps[part].time_at(from + shift)
+            let length = maps[part].time_at(to + shift) - maps[part].time_at(from + shift);
+            length / self.parts[part].speed
         };
         let mut time_s = 0.0;
         let mut markers = Vec::with_capacity(corners.len());
@@ -319,6 +348,8 @@ impl Mix {
 impl MixPart {
     /// Louder songs would only be squeezed by the limiter.
     pub const MAX_VOLUME: f32 = 2.0;
+    /// Beyond that hardly anything is left of a song.
+    pub const SPEEDS: std::ops::RangeInclusive<f64> = 0.5..=2.0;
 
     /// The cues of the song in a mix where this part begins at `start`.
     fn cues(&self, song: &Song, start: f64) -> Vec<LaserCue> {
@@ -473,6 +504,25 @@ mod tests {
     }
 
     #[test]
+    fn songs_play_at_the_chosen_tempo() {
+        let (a, b) = (song(120.0), song(180.0));
+        let songs = [&a, &b];
+        let mut mix = Mix::of_whole_songs(&songs, 4).unwrap();
+        let start = mix.starts(&maps(&songs))[1];
+        mix.parts[1].speed = 120.0 / 180.0;
+        let map = mix.tempo_map(&maps(&songs)).unwrap();
+        // The beats stay, only the time between them changes.
+        assert_eq!(mix.starts(&maps(&songs))[1], start);
+        for time_s in [10.0, map.time_at(start + 5.0), map.time_at(start + 50.0)] {
+            assert!((map.bpm_at(time_s) - 120.0).abs() < 1e-6);
+        }
+        for wrong in [0.0, 3.0, f64::NAN] {
+            mix.parts[1].speed = wrong;
+            assert!(mix.validate().is_err());
+        }
+    }
+
+    #[test]
     fn stems_change_over_one_after_the_other() {
         let songs = [song(120.0), song(120.0), song(120.0)];
         let mut mix = Mix::of_whole_songs(&songs.each_ref(), 4).unwrap();
@@ -508,7 +558,10 @@ mod tests {
         let text = serde_json::to_string(&mix).unwrap();
         assert_eq!(serde_json::from_str::<Mix>(&text).unwrap(), mix);
         let old = text.replace(",\"by_stems\":true", "");
-        assert!(!serde_json::from_str::<Mix>(&old).unwrap().parts[1].by_stems);
+        let old = old.replace(",\"speed\":1.0", "");
+        let old: Mix = serde_json::from_str(&old.replace(",\"keep_key\":true", "")).unwrap();
+        assert!(!old.parts[1].by_stems && old.keep_key);
+        assert_eq!(old.parts[1].speed, 1.0);
     }
 
     #[test]
@@ -619,6 +672,7 @@ mod tests {
             length_beats,
             overlap_beats,
             volume: 1.0,
+            speed: 1.0,
             by_stems: false,
         }
     }
@@ -668,7 +722,7 @@ mod tests {
         // The second song starts at 52, the third one at 100. The middle at 106 lies
         // within a bar of the third song, which begins its next one at 108.
         let counted = [(0.0, 4.0), (58.0, 3.0), (108.0, 4.0)];
-        assert_eq!(counts(&Mix { parts }, &songs), counted);
+        assert_eq!(counts(&Mix::new(parts), &songs), counted);
     }
 
     #[test]
@@ -678,7 +732,7 @@ mod tests {
         let songs = [&a, &b];
         // From 30 on the bars of the first song begin at 29, 33, ...
         let parts = vec![part(&a, 30.0, 70.0, 0.0), part(&b, 2.0, 80.0, 16.0)];
-        let mix = Mix { parts };
+        let mix = Mix::new(parts);
         let starts = mix.starts(&maps(&songs));
         assert_eq!(starts, [2.0, 56.0]);
         // The middle of the transition is beat 92 of the first song and 10 of the
@@ -697,7 +751,7 @@ mod tests {
         let parts = vec![part(&a, 0.0, 64.0, 0.0), part(&b, 0.0, 64.0, 15.75)];
         // The second song starts at 48.25.
         let expected = [(0.0, 4.0), (90.0, 4.0)];
-        assert_eq!(counts(&Mix { parts }, &songs), expected);
+        assert_eq!(counts(&Mix::new(parts), &songs), expected);
     }
 
     #[test]
@@ -706,13 +760,13 @@ mod tests {
         let songs = [&a, &b];
         for overlap in [0.0, 15.0, 15.75, 16.0] {
             let parts = vec![part(&a, 0.0, 64.0, 0.0), part(&b, 0.0, 64.0, overlap)];
-            assert_eq!(counts(&Mix { parts }, &songs), [(0.0, 4.0)]);
+            assert_eq!(counts(&Mix::new(parts), &songs), [(0.0, 4.0)]);
         }
         // With a new one before it, a song brings its own bar lines along.
         let a = with_ones(120.0, &[21.0]);
         let parts = vec![part(&a, 0.0, 64.0, 0.0), part(&b, 0.0, 64.0, 16.0)];
         let expected = [(0.0, 4.0), (21.0, 4.0), (56.0, 4.0)];
-        assert_eq!(counts(&Mix { parts }, &[&a, &b]), expected);
+        assert_eq!(counts(&Mix::new(parts), &[&a, &b]), expected);
     }
 
     #[test]
@@ -763,6 +817,6 @@ mod tests {
         let mut none = song(120.0);
         none.tempo_map = None;
         assert!(Mix::of_whole_songs(&[&none], 4).is_err());
-        assert!(Mix::default().validate().is_err());
+        assert!(Mix::new(Vec::new()).validate().is_err());
     }
 }

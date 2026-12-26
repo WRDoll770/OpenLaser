@@ -12,6 +12,7 @@ workspace = true
 core-model = { path = "../core-model" }
 cpal = "0.18.2"
 flacenc = { version = "0.5.1", default-features = false }
+realfft = "3.5.1"
 rtrb = "0.4.1"
 rubato = "5.1.1"
 symphonia = { version = "0.6.1", default-features = false, features = ["wav", "flac", "mp3", "aac", "isomp4", "pcm", "ogg", "vorbis", "aiff"] }

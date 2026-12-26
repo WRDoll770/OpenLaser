@@ -513,6 +513,7 @@ dependencies = [
  "core-model",
  "cpal",
  "flacenc",
+ "realfft",
  "rtrb",
  "rubato",
  "symphonia",

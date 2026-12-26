@@ -52,13 +52,14 @@ impl Session {
         if !order.is_new && !self.project().songs.contains_key(&order.song) {
             return Err("the mix has been removed".into());
         }
-        let (mix, map) = self.arrange(&order.songs)?;
+        let (mix, map) = self.arrange(&order)?;
         self.render_mix(order.title, mix, map, Some(order.song));
         Ok(())
     }
 
     /// Works out what was left open.
-    fn arrange(&self, parts: &[MixSong]) -> Result<(Mix, TempoMap), String> {
+    fn arrange(&self, order: &Arrangement) -> Result<(Mix, TempoMap), String> {
+        let parts = &order.songs;
         let lane = |part: &MixSong| {
             let song = self.project().songs.get(&part.song_id);
             let song = song.ok_or("a song of the mix has been removed")?;
@@ -106,6 +107,7 @@ impl Session {
             parts: parts
                 .map(|(i, (row, lane))| row.part(lane.map, i == 0))
                 .collect(),
+            keep_key: order.keep_key,
         };
         mix.validate().map_err(|e| e.to_string())?;
         let maps: Vec<_> = lanes.iter().map(|lane| lane.map).collect();
@@ -166,6 +168,7 @@ fn row(song: &Song, part: &MixSong, map: &TempoMap) -> Result<Row, String> {
         from,
         to: to.min(end),
         volume: (part.volume * 100.0).round() as i64,
+        speed: part.speed,
         ..whole
     })
 }

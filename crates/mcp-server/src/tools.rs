@@ -29,11 +29,18 @@ pub struct MixSong {
     /// `1.0` = as in the song.
     #[serde(default = "unchanged")]
     pub volume: f32,
+    /// `1.0` = as fast as the song.
+    #[serde(default = "own_speed")]
+    pub speed: f64,
     /// `None`: if both songs have stems.
     pub by_stems: Option<bool>,
 }
 
 fn unchanged() -> f32 {
+    1.0
+}
+
+fn own_speed() -> f64 {
     1.0
 }
 
@@ -49,6 +56,7 @@ pub struct Arrangement {
     pub is_new: bool,
     pub title: String,
     pub songs: Vec<MixSong>,
+    pub keep_key: bool,
 }
 
 /// What the app has to do for a call.
@@ -163,6 +171,12 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "maximum": MixPart::MAX_VOLUME,
                     "description": "1 is as in the song.",
                 },
+                "speed": {
+                    "type": "number",
+                    "minimum": MixPart::SPEEDS.start(),
+                    "maximum": MixPart::SPEEDS.end(),
+                    "description": "Changes the tempo: the wanted bpm divided by the bpm of the song. 1 is its own.",
+                },
                 "by_stems": {
                     "type": "boolean",
                     "description": "Drums, bass and vocals change over one after the other, if both songs are separated.",
@@ -171,6 +185,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "required": ["song_id"],
             "additionalProperties": false,
         },
+    });
+    let keep_key = json!({
+        "type": "boolean",
+        "description": "Usual: songs keep their key at another speed. False: they get higher or lower like a record. Only together with songs.",
     });
     let cues_stay = json!({
         "type": "boolean",
@@ -394,9 +412,10 @@ pub(crate) fn tools() -> Vec<Tool> {
             "create_mix",
             "Makes a mix out of songs with matched beats, as a new song of the library. Songs may \
              still be being analyzed. It is rendered in the background, one mix at a time; \
-             get_progress tells how far it is. Songs keep their tempo and their laser cues.",
+             get_progress tells how far it is. Songs keep their laser cues, and their tempo unless \
+             speed says otherwise. One song alone at another speed is possible as well.",
             object(
-                json!({"title": {"type": "string"}, "songs": mix_songs}),
+                json!({"title": {"type": "string"}, "songs": mix_songs, "keep_key": keep_key}),
                 &["title", "songs"],
             ),
             false,
@@ -412,6 +431,7 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "song_id": id("The mix, from list_songs"),
                     "title": {"type": "string"},
                     "songs": mix_songs,
+                    "keep_key": keep_key,
                 }),
                 &["song_id"],
             ),
@@ -698,6 +718,8 @@ struct Files {
 struct NewMix {
     title: String,
     songs: Vec<MixSong>,
+    #[serde(default = "yes")]
+    keep_key: bool,
 }
 
 #[derive(Deserialize)]
@@ -706,6 +728,7 @@ struct ChangedMix {
     song_id: SongId,
     title: Option<String>,
     songs: Option<Vec<MixSong>>,
+    keep_key: Option<bool>,
 }
 
 /// Works out what a call means. The error text is for the assistant.
@@ -795,23 +818,30 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
             Step::Progress
         }
         "create_mix" => {
-            let NewMix { title, songs } = read(arguments)?;
-            arrange(project, None, &title, songs)?
+            let NewMix {
+                title,
+                songs,
+                keep_key,
+            } = read(arguments)?;
+            arrange(project, None, &title, songs, keep_key)?
         }
         "edit_mix" => {
             let ChangedMix {
                 song_id,
                 title,
                 songs,
+                keep_key,
             } = read(arguments)?;
             let old = song(project, song_id)?;
-            if old.mix.is_none() {
-                return Err("this song is not a mix".into());
-            }
+            let recipe = old.mix.as_ref().ok_or("this song is not a mix")?;
             match (title, songs) {
                 (title, Some(songs)) => {
                     let title = title.unwrap_or_else(|| old.title.clone());
-                    arrange(project, Some(song_id), &title, songs)?
+                    let keep_key = keep_key.unwrap_or(recipe.keep_key);
+                    arrange(project, Some(song_id), &title, songs, keep_key)?
+                }
+                (_, None) if keep_key.is_some() => {
+                    return Err("keep_key is only possible together with songs".into());
                 }
                 (Some(new), None) => {
                     let title = clean_title(&new)?;
@@ -911,6 +941,7 @@ fn arrange(
     edits: Option<SongId>,
     given: &str,
     songs: Vec<MixSong>,
+    keep_key: bool,
 ) -> Result<Step, String> {
     if songs.is_empty() {
         return Err("a mix needs at least one song".into());
@@ -926,12 +957,19 @@ fn arrange(
                 MixPart::MAX_VOLUME
             ));
         }
+        if !MixPart::SPEEDS.contains(&part.speed) {
+            let (least, most) = (MixPart::SPEEDS.start(), MixPart::SPEEDS.end());
+            return Err(format!(
+                "speed goes from {least} to {most}, 1 is as the song"
+            ));
+        }
     }
     Ok(Step::Arrange(Arrangement {
         song: edits.unwrap_or_else(SongId::new),
         is_new: edits.is_none(),
         title: clean_title(given)?,
         songs,
+        keep_key,
     }))
 }
 
@@ -1149,9 +1187,11 @@ fn song_details(project: &Project, song: &Song) -> Value {
                 "to_beat": p.from_beat + p.length_beats,
                 "overlap_beats": p.overlap_beats,
                 "volume": p.volume,
+                "speed": p.speed,
                 "by_stems": p.by_stems,
             })
         };
+        answer["keep_key"] = json!(mix.keep_key);
         answer["parts"] = mix.parts.iter().map(part).collect();
     }
     answer
@@ -1469,6 +1509,7 @@ pub(crate) mod tests {
         assert_eq!(new.title, "Neu");
         assert_eq!((new.songs[0].song_id, new.songs[1].song_id), (b, a));
         assert_eq!(new.songs[1].overlap_beats, None);
+        assert!(new.keep_key && new.songs[1].speed == 1.0);
 
         // The parts can be given back as they were read.
         let details = call(&mut h, "get_song_analysis", json!({"song_id": m})).unwrap();
@@ -1482,6 +1523,18 @@ pub(crate) mod tests {
         };
         assert!(!edit.is_new && edit.song == m && edit.title == "M");
         assert_eq!(edit.songs[1].overlap_beats, Some(16.0));
+
+        // Another tempo, once with the key and once like a record.
+        let slower = json!([{"song_id": a, "speed": 0.8}]);
+        let edit = json!({"song_id": m, "songs": slower, "keep_key": false});
+        let Ok(Step::Arrange(edit)) = plan(h.project(), "edit_mix", edit) else {
+            panic!("no mix");
+        };
+        assert!(!edit.keep_key && edit.songs[0].speed == 0.8);
+        let wrong = json!({"title": "X", "songs": [{"song_id": a, "speed": 5}]});
+        assert!(plan(h.project(), "create_mix", wrong).is_err());
+        let wrong = json!({"song_id": m, "keep_key": false});
+        assert!(plan(h.project(), "edit_mix", wrong).is_err());
 
         let renamed = json!({"song_id": m, "title": "Abend"});
         call(&mut h, "edit_mix", renamed).unwrap();

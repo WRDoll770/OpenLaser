@@ -13,6 +13,7 @@ use core_model::{Mix, PartGain, TempoMap};
 use crate::decode::{AudioError, Frame};
 use crate::sinc::Sinc;
 use crate::stems::{LayerSource, Layers, Mixer, Sound, StemFiles, StemPlay};
+use crate::stretch::{Course, Stretcher, nearest};
 
 /// Sample rate of rendered mixes, the one of nearly all music.
 const RATE: u32 = 44_100;
@@ -158,64 +159,63 @@ impl MixReader {
             tempo_map.beat_at(frame / f64::from(RATE))
         };
         let (from, to) = (beat_at(self.block), beat_at(self.block + 1));
+        let start = (self.block * BLOCK) as i64;
+        // Frame of the song that is heard at a frame of the mix.
+        let course = |part: usize| {
+            move |frame: i64| {
+                let beat = tempo_map.beat_at(frame as f64 / f64::from(RATE));
+                let beat = beat - starts[part] + mix.parts[part].from_beat;
+                inputs[part].tempo_map.time_at(beat) * f64::from(RATE)
+            }
+        };
         while starts.get(self.next).is_some_and(|start| *start < to) {
             let part = self.next;
             self.next += 1;
             if ends[part] <= from {
                 continue; // Over before the place where the playback began.
             }
-            let input = &inputs[part];
-            let beat = from - starts[part] + mix.parts[part].from_beat;
-            let position = input.tempo_map.time_at(beat) * f64::from(RATE);
-            self.voices.push(Voice::open(part, mix, input, position)?);
+            let course = course(part);
+            // A little more, because blocks do not begin where songs do.
+            let end = tempo_map.time_at(ends[part]) * f64::from(RATE);
+            let stretch = mix.keep_key && changes_speed(&course, start, end as i64);
+            let voice = Voice::open(part, mix, &inputs[part], start, &course, stretch)?;
+            self.voices.push(voice);
         }
         self.voices.retain(|voice| ends[voice.part] > from);
         let mut out = [[0.0; 2]; BLOCK];
         for voice in &mut self.voices {
             let part = voice.part;
-            let has_stems = voice.stems.is_some();
-            let state = |beat: f64| {
+            let has_stems = voice.song.stems.is_some();
+            let gain = |beat: f64| {
                 let into = beat - starts[part];
-                let source = into + mix.parts[part].from_beat;
-                let frame = inputs[part].tempo_map.time_at(source) * f64::from(RATE);
-                let inside = into >= -1e-9 && beat <= ends[part] + 1e-9;
-                let silent = PartGain {
-                    bass: 0.0,
-                    rest: 0.0,
-                };
-                (
-                    frame,
-                    if inside {
-                        mix.gain(part, into, has_stems)
-                    } else {
-                        silent
-                    },
-                )
+                if into >= -1e-9 && beat <= ends[part] + 1e-9 {
+                    mix.gain(part, into, has_stems)
+                } else {
+                    PartGain {
+                        bass: 0.0,
+                        rest: 0.0,
+                    }
+                }
             };
-            voice.add(&self.sinc, state(from), state(to), &mut out)?;
+            let gains = (gain(from), gain(to));
+            voice.add(&self.sinc, start, &course(part), gains, &mut out)?;
         }
         Ok(out)
     }
 }
 
-/// A song while it is heard in the mix. Reads the file bit by bit.
-struct Voice {
-    part: usize,
+/// Reads the file of a song bit by bit and mixes its stems, if it has any.
+struct SongReader {
     source: LayerSource,
-    /// How the stems are mixed, if the song has any.
     stems: Option<(StemPlay, Mixer)>,
     chunk: Vec<Layers>,
-    more: bool,
-    samples: Vec<Frame>,
-    /// Frame of the song at the start of `samples`.
-    first: i64,
-    bass: LowPass,
+    /// Frame of the song that comes next.
+    next: u64,
 }
 
-impl Voice {
-    fn open(part: usize, mix: &Mix, input: &MixInput, position: f64) -> Result<Self, AudioError> {
-        // Some sound before, for the filters to settle.
-        let first = (position.floor() as i64 - 4096).max(0);
+impl SongReader {
+    /// `first`: frame to begin with.
+    fn open(part: usize, mix: &Mix, input: &MixInput, first: i64) -> Result<Self, AudioError> {
         let sound = Sound::Song {
             file: input.file.clone(),
             stems: input.stems.as_ref().map(|(files, _)| files.clone()),
@@ -233,60 +233,156 @@ impl Voice {
             (play, mixer)
         });
         Ok(Self {
-            part,
             source,
             stems,
             chunk: Vec::new(),
-            more: true,
-            samples: Vec::new(),
-            first,
+            next: first as u64,
+        })
+    }
+
+    /// Appends the next piece. `false` once there is nothing more to come.
+    fn read(&mut self, out: &mut Vec<Frame>) -> Result<bool, AudioError> {
+        self.chunk.clear();
+        let more = self.source.read(&mut self.chunk)?;
+        let start = self.next;
+        self.next += self.chunk.len() as u64;
+        let layers = (start..).zip(self.chunk.drain(..));
+        match &mut self.stems {
+            Some((play, mixer)) => {
+                out.extend(layers.map(|(frame, layers)| mixer.run(play, frame, layers)));
+            }
+            None => out.extend(layers.map(|(_, layers)| layers[0])),
+        }
+        Ok(more)
+    }
+}
+
+/// A song while it is heard in the mix.
+struct Voice {
+    part: usize,
+    song: SongReader,
+    speed: Speed,
+    bass: LowPass,
+}
+
+/// How a song gets to the speed of the mix.
+enum Speed {
+    /// Like a record, which changes the key as well.
+    Record {
+        samples: Vec<Frame>,
+        /// Frame of the song at the start of `samples`.
+        first: i64,
+        more: bool,
+        /// Added to every place.
+        shift: f64,
+    },
+    KeepKey(Box<Stretcher>),
+}
+
+impl Voice {
+    /// `start`: frame of the mix from which on it is heard.
+    fn open(
+        part: usize,
+        mix: &Mix,
+        input: &MixInput,
+        start: i64,
+        course: &Course,
+        stretch: bool,
+    ) -> Result<Self, AudioError> {
+        let (first, speed) = if stretch {
+            let stretcher = Stretcher::new(start, course);
+            let first = Stretcher::first_needed(start, course);
+            (first, Speed::KeepKey(Box::new(stretcher)))
+        } else {
+            // Between two samples the song would lose a little of its brilliance.
+            let shift = if mix.keep_key {
+                nearest(course(start)) as f64 - course(start)
+            } else {
+                0.0
+            };
+            // Some sound before, for the filters to settle.
+            let first = (course(start).floor() as i64 - 4096).max(0);
+            let speed = Speed::Record {
+                samples: Vec::new(),
+                first,
+                more: true,
+                shift,
+            };
+            (first, speed)
+        };
+        Ok(Self {
+            part,
+            song: SongReader::open(part, mix, input, first)?,
+            speed,
             bass: LowPass::new(180.0),
         })
     }
 
-    /// Adds one block. Both states are the frame of the song and its volume.
+    /// Adds the block that begins at a frame of the mix. The volume goes from one
+    /// value to the other.
     fn add(
         &mut self,
         sinc: &Sinc,
-        from: (f64, PartGain),
-        to: (f64, PartGain),
+        start: i64,
+        course: &Course,
+        (from, to): (PartGain, PartGain),
         out: &mut [Frame; BLOCK],
     ) -> Result<(), AudioError> {
-        let needed = to.0.ceil() as i64 + Sinc::TAPS as i64 - self.first;
-        while self.more && (self.samples.len() as i64) < needed {
-            self.chunk.clear();
-            self.more = self.source.read(&mut self.chunk)?;
-            let start = self.first as u64 + self.samples.len() as u64;
-            let layers = (start..).zip(self.chunk.drain(..));
-            match &mut self.stems {
-                Some((play, mixer)) => self
-                    .samples
-                    .extend(layers.map(|(frame, layers)| mixer.run(play, frame, layers))),
-                None => self.samples.extend(layers.map(|(_, layers)| layers[0])),
+        let mut sound = [Frame::default(); BLOCK];
+        let song = &mut self.song;
+        match &mut self.speed {
+            Speed::KeepKey(stretcher) => {
+                stretcher.fill(course, &mut |out| song.read(out), &mut sound)?;
+            }
+            Speed::Record {
+                samples,
+                first,
+                more,
+                shift,
+            } => {
+                let end = start + BLOCK as i64;
+                let (from, to) = (course(start) + *shift, course(end) + *shift);
+                let needed = to.ceil() as i64 + Sinc::TAPS as i64 - *first;
+                while *more && (samples.len() as i64) < needed {
+                    *more = song.read(samples)?;
+                }
+                for (i, sound) in sound.iter_mut().enumerate() {
+                    let share = i as f64 / BLOCK as f64;
+                    let position = from + (to - from) * share - *first as f64;
+                    *sound = sinc.at(samples, position);
+                }
+                // Dropping in large pieces is cheaper than after every block.
+                let done = (to.floor() as i64 - Sinc::TAPS as i64 - *first).max(0) as usize;
+                if done > 1 << 16 {
+                    let done = done.min(samples.len());
+                    samples.drain(..done);
+                    *first += done as i64;
+                }
             }
         }
-        for (i, out) in out.iter_mut().enumerate() {
-            let share = i as f64 / BLOCK as f64;
-            let position = from.0 + (to.0 - from.0) * share - self.first as f64;
-            let sound = sinc.at(&self.samples, position);
+        for (i, (out, sound)) in out.iter_mut().zip(sound).enumerate() {
+            let share = i as f32 / BLOCK as f32;
             let low = self.bass.run(sound);
-            let mixed = |a: f32, b: f32| a + (b - a) * share as f32;
-            let bass = mixed(from.1.bass, to.1.bass);
-            let rest = mixed(from.1.rest, to.1.rest);
+            let bass = from.bass + (to.bass - from.bass) * share;
+            let rest = from.rest + (to.rest - from.rest) * share;
             for side in 0..2 {
                 // Exactly the original while both are at full volume.
                 out[side] += sound[side] * rest + low[side] * (bass - rest);
             }
         }
-        // Dropping in large pieces is cheaper than after every block.
-        let done = (to.0.floor() as i64 - Sinc::TAPS as i64 - self.first).max(0) as usize;
-        if done > 1 << 16 {
-            let done = done.min(self.samples.len());
-            self.samples.drain(..done);
-            self.first += done as i64;
-        }
         Ok(())
     }
+}
+
+/// Whether a song is heard at any other speed than its own between two frames of
+/// the mix.
+fn changes_speed(course: &Course, from: i64, to: i64) -> bool {
+    const STEP: usize = 4096;
+    (from..to).step_by(STEP).any(|i| {
+        let end = (i + STEP as i64).min(to);
+        let gone = course(end) - course(i);
+        (gone - (end - i) as f64).abs() > 0.01
+    })
 }
 
 /// Second-order Butterworth filter.
@@ -496,7 +592,7 @@ mod tests {
             while live.len() < 200_000 && source.read(&mut live).unwrap() {}
             let first = (start_s * f64::from(RATE)).round() as usize;
             for (a, b) in live.iter().zip(&frames[first..]).skip(500) {
-                assert!((a[0] - b[0]).abs() < 0.001, "{a:?} {b:?}");
+                assert!((a[0] - b[0]).abs() < 0.001, "{start_s}: {a:?} {b:?}");
             }
         }
         let mut live = Vec::new();
