@@ -81,6 +81,7 @@ impl App {
     /// is locked. Nothing is drawn then, so none of it may be left to `show`.
     fn work(&mut self, ctx: &egui::Context) {
         self.session.poll();
+        self.follow_sticks();
         self.stay_open_while_locked(ctx);
         ctx.request_repaint_after(Duration::from_millis(16));
     }
@@ -113,6 +114,7 @@ impl App {
             self.lock_screen(ui);
             return;
         }
+        self.unplugged_question(ui, bottom);
         // Leaving it with a button in the top bar still draws it once more.
         if locked {
             self.show_mode(ui);

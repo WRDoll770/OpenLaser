@@ -65,6 +65,14 @@ pub struct LockWindow {
     asking: Option<Final>,
     message: Option<String>,
     pub(crate) sticks: Sticks,
+    /// Id of the stick that somebody logged in with.
+    logged_in_with: Option<String>,
+    /// That stick is gone, and nobody has said yet what this means.
+    unplugged: bool,
+    /// Ids of sticks that do not log in by themselves until they have been out.
+    held_back: Vec<String>,
+    /// Locked by hand. Whatever is still plugged in then is to be held back.
+    hold_back: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -188,7 +196,103 @@ impl App {
         // Otherwise a note played while it is locked would be assigned.
         self.learn(None);
         self.lock.close();
+        self.lock.logged_in_with = None;
+        self.lock.unplugged = false;
+        self.lock.hold_back = true;
+        self.lock.sticks.look_again();
         self.session.with_lock(|lock| lock.lock());
+    }
+
+    /// A stick logs in by itself when it is plugged in. When it is pulled out, only
+    /// a question comes up: the port may be broken.
+    pub(crate) fn follow_sticks(&mut self) {
+        let lock = &mut self.lock;
+        let Some(login) = self.session.lock().login() else {
+            lock.logged_in_with = None;
+            return;
+        };
+        let valid = |id: &String| login.sticks().iter().any(|s| s.id == *id && !s.is_lost());
+        lock.logged_in_with.take_if(|id| !valid(id));
+        let locked = self.session.lock().is_locked();
+        let needed = if locked {
+            login.sticks().iter().any(|s| !s.is_lost())
+        } else {
+            lock.logged_in_with.is_some()
+        };
+        if !needed {
+            return;
+        }
+        let plugged = lock.sticks.plugged().to_vec();
+        if !lock.sticks.has_looked() {
+            return;
+        }
+        if !locked {
+            let id = lock.logged_in_with.as_ref();
+            lock.unplugged = id.is_some_and(|id| !lock.sticks.holds(id));
+            return;
+        }
+        if std::mem::take(&mut lock.hold_back) {
+            let keys = plugged.iter().flat_map(|p| &p.keys);
+            lock.held_back = keys.map(|key| key.id.clone()).collect();
+        }
+        let sticks = &lock.sticks;
+        lock.held_back.retain(|id| sticks.holds(id));
+        // Whoever forgot the password wants to use the stick for a new one.
+        if !matches!(lock.page, Page::Enter) {
+            return;
+        }
+        for stick in plugged {
+            let Some(known) = login.stick_of(&stick.keys).filter(|s| !s.is_lost()) else {
+                continue;
+            };
+            let id = known.id.clone();
+            if lock.held_back.contains(&id) {
+                continue;
+            }
+            match login.check_keys(&stick.keys) {
+                Ok(user) => return self.entered(user, Some(id)),
+                Err(error) => {
+                    // Not again and again.
+                    lock.held_back.push(id);
+                    lock.message = Some(error);
+                }
+            }
+        }
+    }
+
+    /// Stands in nobody's way: the show, blackout and all other controls go on.
+    /// Without an answer everything stays as it is.
+    pub(crate) fn unplugged_question(&mut self, ui: &Ui, top: f32) {
+        let lock = &self.lock;
+        let Some(id) = lock.logged_in_with.as_ref().filter(|_| lock.unplugged) else {
+            return;
+        };
+        let login = self.session.lock().login();
+        let stick = login.and_then(|l| l.sticks().iter().find(|s| s.id == *id));
+        let name = stick.map(|s| s.name.clone()).unwrap_or_default();
+        let (mut leave, mut stay) = (false, false);
+        egui::Window::new("Stick ausgesteckt")
+            .collapsible(false)
+            .resizable(false)
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_TOP, [0.0, top + 10.0])
+            .show(ui.ctx(), |ui| {
+                ui.label(format!(
+                    "„{name}“ ist nicht mehr eingesteckt. Abmelden und sperren?"
+                ));
+                ui.weak("Die Show läuft in jedem Fall weiter.");
+                ui.horizontal(|ui| {
+                    leave = ui.button("Ja, abmelden").clicked();
+                    stay = ui.button("Nein, angemeldet bleiben").clicked();
+                });
+            });
+        if leave {
+            self.lock_now();
+        } else if stay {
+            // A loose contact must not ask over and over.
+            self.lock.logged_in_with = None;
+            self.lock.unplugged = false;
+        }
     }
 
     /// Closing the window would end the show.
@@ -309,9 +413,11 @@ impl App {
     }
 
     /// Whoever got this far is known.
-    fn entered(&mut self, user: String) {
+    fn entered(&mut self, user: String, stick: Option<String>) {
         if self.session.lock().is_locked() {
             self.lock.close();
+            self.lock.logged_in_with = stick;
+            self.lock.unplugged = false;
             self.session.with_lock(|lock| lock.unlock(user));
         } else {
             self.lock.go(Page::Manage);
@@ -343,7 +449,7 @@ impl App {
                 .session
                 .with_lock(|lock| lock.check_password(&user, &password, &digits, now_s()))
             {
-                Ok(user) => return self.entered(user),
+                Ok(user) => return self.entered(user, None),
                 Err(error) => self.lock.message = Some(error),
             }
         }
@@ -353,7 +459,12 @@ impl App {
         ui.separator();
         if let Some(stick) = self.stick_buttons(ui, "Mit Stick anmelden") {
             match self.check_stick(&stick) {
-                Ok(user) => return self.entered(user),
+                Ok(user) => {
+                    let login = self.session.lock().login();
+                    let known = login.and_then(|l| l.stick_of(&stick.keys));
+                    let id = known.map(|s| s.id.clone());
+                    return self.entered(user, id);
+                }
                 Err(error) => self.lock.message = Some(error),
             }
         }
@@ -1014,7 +1125,8 @@ mod tests {
     fn plug_into(h: &mut Harness<'_, App>) -> Arc<Mutex<Vec<(String, PathBuf)>>> {
         let slot: Arc<Mutex<Vec<(String, PathBuf)>>> = Arc::default();
         let drives = slot.clone();
-        h.state_mut().lock.sticks = Sticks::with(Arc::new(move || drives.lock().unwrap().clone()));
+        h.state_mut().lock.sticks =
+            Sticks::with(Arc::new(move || Some(drives.lock().unwrap().clone())));
         slot
     }
 
@@ -1093,9 +1205,132 @@ mod tests {
         );
         assert!(h.query_by_label("Mit Stick anmelden: Reserve").is_none());
         *slot.lock().unwrap() = vec![blue];
-        shows(&mut h, "Mit Stick anmelden: BLAU");
-        click(&mut h, "Mit Stick anmelden: BLAU");
+        wait(&mut h, |app| !app.session.lock().is_locked());
+        assert_eq!(h.state().session.lock().user(), Some("Erika"));
+    }
+
+    /// Long enough for several searches.
+    fn let_it_look(h: &mut Harness<'_, App>) {
+        for _ in 0..35 {
+            std::thread::sleep(Duration::from_millis(100));
+            h.step();
+        }
+    }
+
+    #[test]
+    fn stick_logs_in_by_itself_and_asks_before_it_logs_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let mut h = open(&library);
+        let slot = plug_into(&mut h);
+        set_up(&mut h);
+        let folder = dir.path().join("BLAU");
+        std::fs::create_dir(&folder).unwrap();
+        let blue = vec![("BLAU".to_owned(), folder)];
+        *slot.lock().unwrap() = blue.clone();
+        let_it_look(&mut h);
+        click(&mut h, "„BLAU“ einrichten");
+        let sticks = |app: &App| app.session.lock().login().unwrap().sticks().len();
+        wait(&mut h, |app| sticks(app) == 1);
+
+        // Locked by hand it stays locked, also right after setting up the stick.
+        lock_it(&mut h);
+        let_it_look(&mut h);
+        assert!(locked(&h));
+        slot.lock().unwrap().clear();
+        let_it_look(&mut h);
+        *slot.lock().unwrap() = blue.clone();
+        wait(&mut h, |app| !app.session.lock().is_locked());
+        assert_eq!(h.state().session.lock().user(), Some("Erika"));
+
+        let question = "Nein, angemeldet bleiben";
+        let_it_look(&mut h);
+        assert!(h.query_by_label(question).is_none());
+        // Pulled out for a moment: the question goes away by itself.
+        click(&mut h, "Scharf schalten");
+        slot.lock().unwrap().clear();
+        wait(&mut h, |app| app.lock.unplugged);
+        h.run_steps(2);
+        assert!(h.query_by_label(question).is_some());
+        *slot.lock().unwrap() = blue.clone();
+        wait(&mut h, |app| !app.lock.unplugged);
+        h.run_steps(2);
+        assert!(h.query_by_label(question).is_none());
+
+        // Without an answer nothing happens, and blackout goes as ever.
+        slot.lock().unwrap().clear();
+        wait(&mut h, |app| app.lock.unplugged);
+        let_it_look(&mut h);
+        let armed = |h: &Harness<'_, App>| h.state().session.control().rig.engine.is_armed();
+        assert!(!locked(&h) && armed(&h));
+        h.key_press(Key::Escape);
+        h.run_steps(2);
+        assert!(!locked(&h) && !armed(&h));
+        assert!(h.query_by_label(question).is_some());
+        click(&mut h, "Scharf schalten");
+        click(&mut h, "Blackout");
+        assert!(!armed(&h));
+
+        // Also in show mode.
+        click(&mut h, "Show-Modus");
+        click(&mut h, question);
+        let_it_look(&mut h);
         assert!(!locked(&h));
+        assert!(h.query_by_label(question).is_none());
+        h.state_mut().session.set_show_mode(false);
+        h.run_steps(2);
+
+        // Yes locks. Plugged in again, it opens.
+        lock_it(&mut h);
+        let_it_look(&mut h);
+        *slot.lock().unwrap() = blue.clone();
+        wait(&mut h, |app| !app.session.lock().is_locked());
+        slot.lock().unwrap().clear();
+        wait(&mut h, |app| app.lock.unplugged);
+        h.run_steps(2);
+        click(&mut h, "Ja, abmelden");
+        assert!(locked(&h));
+        let_it_look(&mut h);
+        *slot.lock().unwrap() = blue.clone();
+        wait(&mut h, |app| !app.session.lock().is_locked());
+
+        // Plugged in already when the program starts.
+        drop(h);
+        let mut h = open(&library);
+        assert!(locked(&h));
+        *plug_into(&mut h).lock().unwrap() = blue;
+        wait(&mut h, |app| !app.session.lock().is_locked());
+        drop(h);
+
+        // After a password no stick is missed.
+        let mut h = open(&library);
+        let slot = plug_into(&mut h);
+        log_in(&mut h, "Erika", "geheim", "Entsperren");
+        slot.lock().unwrap().clear();
+        let_it_look(&mut h);
+        assert!(!locked(&h) && !h.state().lock.unplugged);
+    }
+
+    #[test]
+    fn forged_stick_does_not_log_in() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = open(&dir.path().join("library.sqlite"));
+        let slot = plug_into(&mut h);
+        let (mut login, _) = Login::new("Erika", "geheim").unwrap();
+        let mut key = crate::login::Key::new().unwrap();
+        login.add_stick("BLAU", "Erika", &key).unwrap();
+        h.state_mut().session.with_lock(|lock| {
+            lock.set_login(Some(login));
+            lock.lock();
+        });
+        key.secret = crate::login::Key::new().unwrap().secret;
+        crate::sticks::write_key(dir.path(), &key).unwrap();
+        slot.lock()
+            .unwrap()
+            .push(("BLAU".into(), dir.path().into()));
+        wait(&mut h, |app| app.lock.message.is_some());
+        let_it_look(&mut h);
+        assert!(locked(&h));
     }
 
     #[test]
@@ -1195,6 +1430,12 @@ mod tests {
         save(&mut h, "4-stick.png");
         click(&mut h, "2FA einschalten");
         save(&mut h, "5-2fa.png");
+        h.state_mut().lock.close();
+        let login = h.state().session.lock().login().unwrap();
+        let id = login.sticks()[0].id.clone();
+        h.state_mut().lock.logged_in_with = Some(id);
+        slot.lock().unwrap().clear();
+        save(&mut h, "8-ausgesteckt.png");
         lock_it(&mut h);
         save(&mut h, "6-gesperrt.png");
         click(&mut h, "Passwort vergessen");

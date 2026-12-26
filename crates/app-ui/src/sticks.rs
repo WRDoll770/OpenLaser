@@ -26,8 +26,9 @@ pub struct Plugged {
     pub keys: Vec<Key>,
 }
 
-/// Names and folders of the drives that can be taken out.
-type Drives = Arc<dyn Fn() -> Vec<(String, PathBuf)> + Send + Sync>;
+/// Names and folders of the drives that can be taken out. `None` if the system
+/// does not say, which is not the same as no drive.
+type Drives = Arc<dyn Fn() -> Option<Vec<(String, PathBuf)>> + Send + Sync>;
 
 /// Looks and writes in threads of its own: sticks are slow, and macOS may ask
 /// the user for permission first.
@@ -35,7 +36,10 @@ pub struct Sticks {
     drives: Drives,
     search: Option<Receiver<Vec<Plugged>>>,
     searched: Option<Instant>,
-    plugged: Vec<Plugged>,
+    /// `None` until the first search is done.
+    plugged: Option<Vec<Plugged>>,
+    /// Found by the search before.
+    earlier: Vec<Plugged>,
     /// The stick that is being set up.
     writing: Option<Writing>,
 }
@@ -58,7 +62,8 @@ impl Sticks {
             drives,
             search: None,
             searched: None,
-            plugged: Vec::new(),
+            plugged: None,
+            earlier: Vec::new(),
             writing: None,
         }
     }
@@ -67,7 +72,7 @@ impl Sticks {
     pub fn plugged(&mut self) -> &[Plugged] {
         match self.search.as_ref().map(Receiver::try_recv) {
             Some(Ok(plugged)) => {
-                self.plugged = plugged;
+                self.earlier = self.plugged.replace(plugged).unwrap_or_default();
                 self.search = None;
             }
             Some(Err(TryRecvError::Empty)) => {}
@@ -78,7 +83,9 @@ impl Sticks {
                 self.search = Some(result);
                 let drives = self.drives.clone();
                 std::thread::spawn(move || {
-                    let plugged = drives().into_iter().map(|(name, folder)| Plugged {
+                    // Without an answer the last one stays.
+                    let Some(drives) = drives() else { return };
+                    let plugged = drives.into_iter().map(|(name, folder)| Plugged {
                         keys: read_keys(&folder),
                         name,
                         folder,
@@ -89,7 +96,27 @@ impl Sticks {
             }
             None => {}
         }
-        &self.plugged
+        self.plugged.as_deref().unwrap_or_default()
+    }
+
+    /// Whether there has been a search since the last [`Self::look_again`].
+    pub fn has_looked(&self) -> bool {
+        self.plugged.is_some()
+    }
+
+    /// Forgets what was found. The next search starts at once.
+    pub fn look_again(&mut self) {
+        self.search = None;
+        self.searched = None;
+        self.plugged = None;
+        self.earlier.clear();
+    }
+
+    /// Whether the stick with this key is plugged in. A single search that misses
+    /// it does not count, because sticks can be slow to answer.
+    pub fn holds(&self, id: &str) -> bool {
+        let both = self.plugged.iter().flatten().chain(&self.earlier);
+        both.flat_map(|p| &p.keys).any(|key| key.id == id)
     }
 
     /// Puts a new key on a stick.
@@ -123,11 +150,8 @@ impl Sticks {
     }
 }
 
-fn removable_drives() -> Vec<(String, PathBuf)> {
-    // It is asked again in a second. Until then there simply is no stick.
-    let Ok(disks) = sysinfo::Disks::new_with_refreshed_list() else {
-        return Vec::new();
-    };
+fn removable_drives() -> Option<Vec<(String, PathBuf)>> {
+    let disks = sysinfo::Disks::new_with_refreshed_list().ok()?;
     let removable = disks.iter().filter(|disk| {
         // The system itself may run from a stick.
         disk.is_removable() && disk.mount_point() != Path::new("/")
@@ -145,10 +169,10 @@ fn removable_drives() -> Vec<(String, PathBuf)> {
         .collect();
     drives.sort();
     drives.dedup();
-    drives
+    Some(drives)
 }
 
-fn write_key(folder: &Path, key: &Key) -> std::io::Result<()> {
+pub(crate) fn write_key(folder: &Path, key: &Key) -> std::io::Result<()> {
     let path = folder.join(format!("{PREFIX}{}{ENDING}", key.id));
     // Never in the place of an existing file.
     let mut file = OpenOptions::new()
@@ -228,7 +252,7 @@ mod tests {
     /// Asks the real system, which must neither fail nor list its own disk.
     #[test]
     fn system_disk_is_no_stick() {
-        let drives = removable_drives();
+        let drives = removable_drives().unwrap();
         assert!(drives.iter().all(|(_, folder)| folder != Path::new("/")));
     }
 }
