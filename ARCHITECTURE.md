@@ -74,6 +74,7 @@ Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songpositi
 - `plan` macht aus einem Aufruf einen `Step`. Änderungen laufen als `Command` durch die `History`, Undo geht also immer. Live gezeigte Formen gehen nach höchstens 30 s von selbst aus, das überwacht der Show-Thread.
 - **Audiodateien:** `find_audio_files` sucht nur auf diesem Computer und nennt nur Dateien, die sich importieren lassen. Die Suche läuft in einem eigenen Thread, weil langsame Platten oder eine Rückfrage von macOS sonst das Fenster anhalten würden. Heruntergeladen wird nichts.
 - **Mixe:** `create_mix` und `edit_mix` ergeben ein `Arrangement`. `mix_orders.rs` wartet, bis alle Songs analysiert sind, ergänzt offene Schnitte und Übergänge wie der Mix-Editor und rechnet den Mix im Hintergrund. `get_progress` zeigt den Stand und was fehlgeschlagen ist.
+- **Beatgrid:** `edit_beat_grid` ändert einen Abschnitt wie die Leiste „Song bearbeiten“: neue Eins, Eins, Tempo, Taktart, Raster genau auf eine Zeit. `set_beat_grid` ersetzt das ganze Raster als Liste aus Beat und Zeit, auch für Tempo, das nach und nach steigt.
 - Es gibt kein Werkzeug zum Scharfschalten. Ein Backup kann den Zugang nicht einschalten.
 
 ### Sync-Offset pro Interface
