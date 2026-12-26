@@ -78,5 +78,6 @@ jobs:
           notes="Stand: $(git log -1 --format='%s (%h, %cd)' --date=format:'%d.%m.%Y %H:%M UTC')"
           gh release view windows >/dev/null 2>&1 ||
             gh release create windows --prerelease --title "Windows-App (neuester Stand)" --notes "$notes"
-          gh release upload windows OpenLaser-Windows.zip --clobber
+          cp "$RUNNER_TEMP/start.png" Startbild.png
+          gh release upload windows OpenLaser-Windows.zip Startbild.png --clobber
           gh release edit windows --notes "$notes"
