@@ -4,6 +4,7 @@
 //! Everything that changes a project goes through [`Command`] so that undo/redo
 //! covers the UI, MIDI and the MCP server alike.
 
+mod blocked;
 mod control;
 mod cue;
 mod dimmer;
@@ -23,6 +24,7 @@ mod tempo;
 mod timecode;
 mod transport;
 
+pub use blocked::BlockedArea;
 pub use control::{MidiBinding, MidiSettings, SendTimecode, ShowAction};
 pub use cue::{CueNote, CueOrigin, LaserCue, RemovedCue, Targets};
 pub use dimmer::DimmerCurve;

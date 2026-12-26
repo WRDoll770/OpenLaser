@@ -11,9 +11,9 @@ use audio_engine::{
     AudioError, DeckState, MixInput, MixSound, PlayerStatus, StemFiles, StemPlay, probe, render_mix,
 };
 use core_model::{
-    AnalysisState, Color, Command, Effects, Geometry, History, InterfaceConfig, InterfaceId, Lfo,
-    Mix, ModelError, Param, Point, Project, Shape, ShapeId, ShowAction, Song, SongId, Strobe,
-    Targets, TempoMap, VectorPath, Waveform,
+    AnalysisState, BlockedArea, Color, Command, Effects, Geometry, History, InterfaceConfig,
+    InterfaceId, Lfo, Mix, ModelError, Param, Point, Project, Shape, ShapeId, ShowAction, Song,
+    SongId, Strobe, Targets, TempoMap, VectorPath, Waveform,
 };
 use laser_engine::{DriverRegistry, EngineError};
 use show_control::Trigger;
@@ -1147,10 +1147,11 @@ impl Session {
                     .open(&config.driver)
                     .map_err(EngineError::from)
                     .and_then(|device| {
-                        self.control()
-                            .rig
-                            .engine
-                            .add_interface(config.clone(), device)
+                        self.control().rig.engine.add_interface(
+                            config.clone(),
+                            BlockedArea::default(),
+                            device,
+                        )
                     }),
             };
             if result.is_ok() {
