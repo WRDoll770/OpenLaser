@@ -30,6 +30,7 @@ pub enum View {
     Audience,
     Side,
     Top,
+    Sky,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
@@ -324,8 +325,8 @@ pub(crate) fn tools() -> Vec<Tool> {
             object(
                 json!({
                     "view": {
-                        "enum": ["angled", "audience", "side", "top"],
-                        "description": "Without this and camera: angled.",
+                        "enum": ["angled", "audience", "side", "top", "sky"],
+                        "description": "Without this and camera: angled. Sky looks up from the audience.",
                     },
                     "camera": {
                         "type": "object",

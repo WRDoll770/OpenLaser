@@ -101,6 +101,7 @@ Szene → Effekte → Geometrie-Korrektur → PointOptimizer → SafetyGuard →
   - Zonen begrenzen die Helligkeit, auch für Linien, die eine Zone nur zwischen zwei Punkten kreuzen.
   - `BlockedArea` ist ein Raster aus 256 × 256 Feldern, das unabhängig von den Zonen der Einstellungen ganz dunkel bleibt. Die Prüfung dauert immer gleich lang, egal aus wie vielen Zonen es entstanden ist.
   - Kein Fleck bekommt mehr als `max_spot_exposure` der Bilddauer an Licht. Das dimmt stehende Strahlen.
+  - Der Dimmer der Show wirkt erst nach diesen Grenzen und macht nur dunkler. Davor bliebe ein stehender Strahl bei 50 % gleich hell, weil ihn die Grenze ohnehin kürzt.
 - **Farbverzögerung:** Galvos sind träger als Laserdioden. Der Guard prüft jede Farbe dort, wo sie erscheinen soll, und verzögert sie erst danach. Zonen gelten zusätzlich am angesteuerten Ort, falls die Verzögerung falsch eingestellt ist.
 - **`SafeFrame`** kann nur der Guard erzeugen, und Treiber nehmen nichts anderes an.
 - **Start im Dunkeln:** Licht gibt es erst nach `arm()`. Pause schaltet die Song-Cues dunkel, damit kein Strahl stehen bleibt.
@@ -114,6 +115,8 @@ Die Oberfläche zeigt genau die Bilder, die den Safety-Guard verlassen haben. Be
 - `PlacedLaser` beschreibt, wo ein Laser steht: Position in Metern, Ausrichtung, Watt, Ablenkwinkel und das Interface, an dem er hängt. Mehrere Laser an einem Interface zeigen dasselbe. Wird das Interface entfernt, bleibt der Laser stehen und ist dunkel.
 - `app-ui/src/space.rs` zeichnet daraus die Strahlen, mit denselben Bildern wie die flache Vorschau, also nach dem Safety-Guard. Ruhende Spiegel ergeben helle Strahlen, schnelle Bewegungen dünne Flächen. Die Watt bestimmen nur, wie hell ein Laser neben den anderen aussieht.
 - Mehrere ausgewählte Laser ändern sich gemeinsam um denselben Betrag und behalten so ihre Unterschiede. Am Ende eines Bereichs hält die ganze Gruppe an.
+- Die Kamera kreist um einen Punkt. Am Boden bleibt sie stehen und neigt sich dort weiter nach oben, bis fast senkrecht in den Himmel.
+- „Beschriftungen“ blendet alles Geschriebene im Bild aus. Nur der Hinweis auf den Blackout bleibt immer stehen.
 - Nichts davon ändert die Ausgabe. Die Ansicht ist auch keine Berechnung von Schutzabständen.
 - Koordinaten aus Sicht des Publikums: x nach rechts, y nach oben, z zum Publikum hin. Rechts im Bild des Lasers ist deshalb links für das Publikum.
 

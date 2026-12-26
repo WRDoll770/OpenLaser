@@ -74,6 +74,7 @@ fn draw(
                 View::Audience => 1,
                 View::Side => 2,
                 View::Top => 3,
+                View::Sky => 4,
             };
             VIEWS[index].1.lens(rect)
         }
@@ -82,6 +83,7 @@ fn draw(
         lasers,
         frames,
         dimmed: false,
+        labels: order.labels,
     };
     let pixels = raster::paint(order.width, order.height, |painter| {
         if order.labels {

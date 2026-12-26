@@ -46,6 +46,8 @@ pub(crate) struct SafetyGuard {
     last: Point,
     /// Dark whatever the settings of the interface say.
     blocked: Arc<BlockedArea>,
+    /// See [`Self::set_dimmer`].
+    dimmer: f32,
 }
 
 impl SafetyGuard {
@@ -57,6 +59,7 @@ impl SafetyGuard {
             pending: DelayLine::new(Color::BLACK),
             last: Point::default(),
             blocked,
+            dimmer: 1.0,
         }
     }
 
@@ -109,6 +112,7 @@ impl SafetyGuard {
                 self.limit_master(config.safety.max_intensity);
                 self.limit_zones(config);
                 self.limit_exposure(config.safety.max_spot_exposure);
+                self.dim();
                 self.delay_colors(config);
             }
             self.last = self.points[self.points.len() - 1].pos;
@@ -158,6 +162,26 @@ impl SafetyGuard {
         let blocked = self.blocked.clone();
         if !blocked.is_empty() {
             self.limit_where(0.0, |from, to| blocked.crosses(from, to));
+        }
+    }
+
+    /// Share of the light that the show lets through, from the next frame on. What
+    /// is not a number is dark, and above 1 nothing gets brighter.
+    pub fn set_dimmer(&mut self, dimmer: f32) {
+        self.dimmer = if dimmer.is_nan() {
+            0.0
+        } else {
+            dimmer.clamp(0.0, 1.0)
+        };
+    }
+
+    /// Behind the limits. In front of them half the light would still be cut to the
+    /// same limit, and a standing beam would look as bright as before.
+    fn dim(&mut self) {
+        if self.dimmer < 1.0 {
+            for p in &mut self.points {
+                p.color = p.color.scaled(self.dimmer);
+            }
         }
     }
 
@@ -305,6 +329,33 @@ mod tests {
             let mean: f32 =
                 frame.points().iter().map(|p| p.color.level()).sum::<f32>() / count as f32;
             assert!(mean <= 0.1001, "{count} points: {mean}");
+        }
+    }
+
+    #[test]
+    fn dimmer_works_on_standing_beams_and_never_adds_light() {
+        let mut c = config();
+        c.safety.max_spot_exposure = 0.1;
+        c.safety.max_intensity = 0.5;
+        let level = |raw: &[LaserPoint], dimmer: f32| {
+            let mut guard = SafetyGuard::new(Arc::default());
+            guard.set_dimmer(dimmer);
+            let (frame, fault) = guard.check(raw, &c, false, 0.0);
+            assert!(!fault);
+            let levels = frame.points().iter().map(|p| p.color.level());
+            levels.fold(0.0, f32::max)
+        };
+        // One is held down by the limit for spots, the other by the one for all.
+        for raw in [vec![lit(0.0, 0.0); 100], line()] {
+            let full = level(&raw, 1.0);
+            assert!(full > 0.0);
+            for dimmer in [0.0, 0.25, 0.8] {
+                assert!((level(&raw, dimmer) - full * dimmer).abs() < 1e-6);
+            }
+            assert_eq!(level(&raw, 7.0), full);
+            for dark in [-1.0, f32::NAN, f32::NEG_INFINITY] {
+                assert_eq!(level(&raw, dark), 0.0);
+            }
         }
     }
 
