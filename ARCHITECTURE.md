@@ -77,6 +77,10 @@ Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songpositi
 - **Beatgrid:** `edit_beat_grid` ändert einen Abschnitt wie die Leiste „Song bearbeiten“: neue Eins, Eins, Tempo, Taktart, Raster genau auf eine Zeit. `set_beat_grid` ersetzt das ganze Raster als Liste aus Beat und Zeit, auch für Tempo, das nach und nach steigt.
 - Es gibt kein Werkzeug zum Scharfschalten. Ein Backup kann den Zugang nicht einschalten.
 
+### Bedienungshilfen
+
+egui meldet Bildschirmlesern und Programmen, die das Fenster bedienen, auch Elemente, die aus einer Liste herausgescrollt sind, und zwar an ihrer verdeckten Stelle. Ein Klick auf die Leiste „Song bearbeiten“ konnte so eine Form treffen und zeigen. `accessibility.rs` kürzt deshalb jedes Element auf das, was zu sehen ist. Mausklicks waren nie betroffen.
+
 ### Sync-Offset pro Interface
 
 `sync_offset_ms` reicht von -500 bis +500. Positiv heißt, dieser Laser kommt später. Der Thread zeichnet einfach den Showzeitpunkt `jetzt - offset`. Bei Cues geht das in beide Richtungen, weil die Zukunft bekannt ist. Live-Eingaben lassen sich nur verzögern: Ein negativer Offset wirkt dort nicht.
