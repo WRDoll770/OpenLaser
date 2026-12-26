@@ -16,3 +16,10 @@ all = { level = "deny", priority = -1 }
 
 [profile.release]
 lto = "thin"
+
+# Without this, every password takes seconds in tests and debug builds.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

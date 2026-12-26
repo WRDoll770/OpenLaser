@@ -66,6 +66,7 @@ cat >"$app/Contents/Info.plist" <<PLIST
     <key>NSDesktopFolderUsageDescription</key><string>OpenLaser sucht hier nach Songs, die du importieren möchtest.</string>
     <key>NSDocumentsFolderUsageDescription</key><string>OpenLaser sucht hier nach Songs, die du importieren möchtest.</string>
     <key>NSDownloadsFolderUsageDescription</key><string>OpenLaser sucht hier nach Songs, die du importieren möchtest.</string>
+    <key>NSRemovableVolumesUsageDescription</key><string>OpenLaser richtet hier Wiederherstellungssticks ein und erkennt sie, wenn du das Passwort vergessen hast. Songs lassen sich ebenso von hier importieren.</string>
 </dict>
 </plist>
 PLIST
