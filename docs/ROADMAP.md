@@ -31,6 +31,7 @@ Alle vier Phasen sind umgesetzt. Was noch offen ist, steht in den [GitHub-Issues
 - [x] Stem-Spuren mit Mute, Solo, Lautstärke und Filter
 - [x] Automation der Stem-Spuren: Kurven für Lautstärke und Filter
 - [x] Mixes als neue Songs, vorgerendert
+- [x] Library geteilt in Songs und Mixe, Mixe als Teile anderer Mixe
 - [x] Cue-Vererbung vom Song in ausgewählte Mixes
 - [x] Backup der ganzen Library
 

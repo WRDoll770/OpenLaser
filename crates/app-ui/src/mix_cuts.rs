@@ -5,6 +5,7 @@ use eframe::egui::{Button, Context, Event, Key, Modifiers, Ui};
 
 use crate::mix_lanes::{Plan, fits};
 use crate::mixes::{Bars, Held, Part, Row, Snap, song_end};
+use crate::player::shelf_name;
 use crate::ui::App;
 
 /// Beats closer than this are the same.
@@ -518,34 +519,31 @@ impl App {
     /// Offers a song to be laid over the mix from the red line on.
     pub(crate) fn lay_song(&mut self, ui: &mut Ui, plan: &Plan) {
         const BARS: f64 = 8.0;
-        let songs = self.session.project().songs.values();
-        let songs = songs.filter(|s| s.mix.is_none());
-        let mut songs: Vec<_> = songs
-            .filter_map(|s| Some((s, s.tempo_map.as_ref()?)))
-            .collect();
-        songs.sort_by(|a, b| a.0.title.cmp(&b.0.title));
         let mut chosen = None;
         let hint = "Legt 8 Takte eines Songs ab der roten Linie über den Mix. Ist er in Stems \
                     getrennt, zuerst nur die Melodie.";
         ui.menu_button("+ Song darüberlegen", |ui| {
-            for (song, map) in songs {
-                if ui.button(&song.title).clicked() {
-                    let bar = map.meters()[0].beats_per_bar();
-                    let has_stems = self.session.stems_of(song).is_some();
-                    chosen = Some(MixLayer {
-                        song: song.id,
-                        at_beat: 0.0,
-                        from_beat: map.meters()[0].beat,
-                        length_beats: (BARS * bar).min(song_end(song.duration_s, map)),
-                        pace: 1.0,
-                        volume: 1.0,
-                        stems: if has_stems {
-                            vec![core_model::Stem::Other].into()
-                        } else {
-                            StemSet::ALL
-                        },
-                        fade_beats: 0.0,
-                    });
+            for (shelf, songs) in self.mixable() {
+                ui.weak(shelf_name(shelf));
+                for (song, map) in songs {
+                    if ui.button(&song.title).clicked() {
+                        let bar = map.meters()[0].beats_per_bar();
+                        let has_stems = self.session.stems_of(song).is_some();
+                        chosen = Some(MixLayer {
+                            song: song.id,
+                            at_beat: 0.0,
+                            from_beat: map.meters()[0].beat,
+                            length_beats: (BARS * bar).min(song_end(song.duration_s, map)),
+                            pace: 1.0,
+                            volume: 1.0,
+                            stems: if has_stems {
+                                vec![core_model::Stem::Other].into()
+                            } else {
+                                StemSet::ALL
+                            },
+                            fade_beats: 0.0,
+                        });
+                    }
                 }
             }
         })

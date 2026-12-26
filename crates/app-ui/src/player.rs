@@ -1,15 +1,34 @@
 //! Song list and player bar.
 
 use audio_engine::{DeckState, PlayerStatus, PreloadState};
-use core_model::{Command, ShowAction, SongId};
+use core_model::{Command, Shelf, ShowAction, Song, SongId};
 use eframe::egui::{
-    Align, Button, Layout, Response, RichText, Role, Shape, Slider, Stroke, Ui, Vec2, WidgetInfo,
+    Align, Button, CollapsingHeader, Layout, Response, RichText, Role, Shape, Slider, Stroke, Ui,
+    Vec2, WidgetInfo,
 };
 
 use storage::{PACKAGE_EXTENSION, file_name};
 
 use crate::file_dialog::Question;
 use crate::ui::App;
+
+/// What was chosen for a song in the list.
+enum Wish {
+    Edit,
+    Export,
+    Tempo,
+    EditMix,
+    Move(Shelf),
+    Separate,
+    Remove,
+}
+
+pub(crate) fn shelf_name(shelf: Shelf) -> &'static str {
+    match shelf {
+        Shelf::Songs => "Songs",
+        Shelf::Mixes => "Mixe",
+    }
+}
 
 /// The fonts have no pencil, so it is drawn.
 fn pencil(ui: &mut Ui, title: &str, selected: bool) -> Response {
@@ -66,83 +85,7 @@ impl App {
     }
 
     pub(crate) fn songs(&mut self, ui: &mut Ui) {
-        ui.heading("Songs");
-        let mut songs: Vec<_> = self
-            .session
-            .project()
-            .songs
-            .values()
-            .map(|s| (s.title.clone(), s.id, s.mix.is_some()))
-            .collect();
-        songs.sort();
-        let status = self.player_status();
-        let (mut remove, mut export, mut edit, mut separate) = (None, None, None, None);
-        let (mut edit_song, mut tempo) = (None, None);
-        for (title, id, is_mix) in songs {
-            // From the right, so that the title gets exactly what is left.
-            let row = Vec2::new(ui.available_width(), 28.0);
-            ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
-                self.preload_button(ui, id, &status, 28.0);
-                if pencil(ui, &title, self.is_editing(id)).clicked() {
-                    edit_song = Some(id);
-                }
-                let song = Button::new(&title)
-                    .selected(status.song == Some(id))
-                    .truncate();
-                let response = ui
-                    .add_sized(ui.available_size(), song)
-                    .on_hover_text(format!(
-                        "{title}\nKlick: laden. Rechtsklick: Bearbeiten, Stems, Export, Entfernen."
-                    ));
-                if response.clicked() {
-                    self.session.act(&ShowAction::Load { song: id });
-                }
-                response.context_menu(|ui| {
-                    if ui.button("Song bearbeiten").clicked() {
-                        edit_song = Some(id);
-                    }
-                    let button = Button::new("Exportieren mit Audio und Cues");
-                    if ui.add_enabled(!self.export.0.is_open(), button).clicked() {
-                        export = Some((id, title.clone()));
-                    }
-                    if !is_mix && ui.button("Mit anderem Tempo ausgeben").clicked() {
-                        tempo = Some(id);
-                    }
-                    if is_mix && ui.button("Mix bearbeiten").clicked() {
-                        edit = Some(id);
-                    }
-                    if ui.button("In Stems trennen").clicked() {
-                        separate = Some(id);
-                    }
-                    if ui.button("Aus der Library entfernen").clicked() {
-                        remove = Some(id);
-                    }
-                });
-            });
-        }
-        if let Some(id) = remove {
-            self.session.execute(Command::RemoveSong(id));
-        }
-        if let Some(id) = separate {
-            self.separate(id);
-        }
-        if let Some(id) = edit_song {
-            self.edit_song(id);
-        }
-        if let Some(id) = tempo {
-            self.change_tempo(id);
-        }
-        if let Some(id) = edit {
-            self.edit_mix(id);
-        }
-        if let Some((id, title)) = export {
-            let name = format!("{}.{}", file_name(&title), PACKAGE_EXTENSION);
-            self.export.1 = Some(id);
-            self.export.0.save(Question::ExportSong, &name);
-        }
-        if self.session.exporting() > 0 {
-            ui.weak("Song wird exportiert");
-        }
+        self.shelf(ui, Shelf::Songs);
         match self.session.importing() {
             0 => {}
             1 => drop(ui.weak("1 Datei wird gelesen")),
@@ -158,11 +101,8 @@ impl App {
             1 => drop(ui.weak("1 Song wird in Stems getrennt")),
             n => drop(ui.weak(format!("{n} Songs werden in Stems getrennt"))),
         }
-        if self.session.mix_progress().is_some() {
-            ui.weak("Mix wird gerechnet");
-        }
-        if !self.session.project().songs.is_empty() && ui.button("+ Mix erstellen").clicked() {
-            self.new_mix();
+        if self.session.exporting() > 0 {
+            ui.weak("Song wird exportiert");
         }
         let import = Button::new("+ Songs importieren");
         if ui
@@ -172,6 +112,125 @@ impl App {
         {
             self.files.open(Question::ImportSongs);
         }
+        ui.add_space(12.0);
+        self.shelf(ui, Shelf::Mixes);
+        if self.session.mix_progress().is_some() {
+            ui.weak("Mix wird gerechnet");
+        }
+        if !self.session.project().songs.is_empty() && ui.button("+ Mix erstellen").clicked() {
+            self.new_mix();
+        }
+    }
+
+    /// One part of the library. It can be folded up, as the other one may be long.
+    fn shelf(&mut self, ui: &mut Ui, shelf: Shelf) {
+        let songs = self.titles(shelf);
+        let text = format!("{} ({})", shelf_name(shelf), songs.len());
+        CollapsingHeader::new(RichText::new(text).heading())
+            .id_salt(shelf)
+            .default_open(true)
+            .show_unindented(ui, |ui| {
+                if songs.is_empty() && shelf == Shelf::Mixes {
+                    ui.weak("Noch keine Mixe");
+                }
+                let status = self.player_status();
+                for (id, title) in &songs {
+                    if let Some(wish) = self.song_row(ui, shelf, (*id, title), &status) {
+                        self.fulfil(wish, *id, title);
+                    }
+                }
+            });
+    }
+
+    /// What is on a shelf, by title.
+    pub(crate) fn titles(&self, shelf: Shelf) -> Vec<(SongId, String)> {
+        let songs = self.session.project().on_shelf(shelf).into_iter();
+        songs.map(|s| (s.id, s.title.clone())).collect()
+    }
+
+    fn fulfil(&mut self, wish: Wish, id: SongId, title: &str) {
+        match wish {
+            Wish::Edit => self.edit_song(id),
+            Wish::Export => {
+                let name = format!("{}.{}", file_name(title), PACKAGE_EXTENSION);
+                self.export.1 = Some(id);
+                self.export.0.save(Question::ExportSong, &name);
+            }
+            Wish::Tempo => self.change_tempo(id),
+            Wish::EditMix => self.edit_mix(id),
+            Wish::Move(shelf) => {
+                if let Some(song) = self.session.project().songs.get(&id) {
+                    let song = Song {
+                        shelf: Some(shelf),
+                        ..song.clone()
+                    };
+                    self.session.execute(Command::PutSong(Box::new(song)));
+                }
+            }
+            Wish::Separate => self.separate(id),
+            Wish::Remove => self.session.execute(Command::RemoveSong(id)),
+        }
+    }
+
+    fn song_row(
+        &mut self,
+        ui: &mut Ui,
+        shelf: Shelf,
+        (id, title): (SongId, &str),
+        status: &PlayerStatus,
+    ) -> Option<Wish> {
+        let song = self.session.project().songs.get(&id);
+        let is_mix = song.is_some_and(|s| s.mix.is_some());
+        let mut wish = None;
+        // From the right, so that the title gets exactly what is left.
+        let row = Vec2::new(ui.available_width(), 28.0);
+        ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
+            self.preload_button(ui, id, status, 28.0);
+            if pencil(ui, title, self.is_editing(id)).clicked() {
+                wish = Some(Wish::Edit);
+            }
+            let song = Button::new(title)
+                .selected(status.song == Some(id))
+                .truncate();
+            let response = ui
+                .add_sized(ui.available_size(), song)
+                .on_hover_text(format!(
+                    "{title}\nKlick: laden. Rechtsklick: Bearbeiten, Verschieben, Stems, \
+                     Export, Entfernen."
+                ));
+            if response.clicked() {
+                self.session.act(&ShowAction::Load { song: id });
+            }
+            response.context_menu(|ui| {
+                if ui.button("Song bearbeiten").clicked() {
+                    wish = Some(Wish::Edit);
+                }
+                let button = Button::new("Exportieren mit Audio und Cues");
+                if ui.add_enabled(!self.export.0.is_open(), button).clicked() {
+                    wish = Some(Wish::Export);
+                }
+                if !is_mix && ui.button("Mit anderem Tempo ausgeben").clicked() {
+                    wish = Some(Wish::Tempo);
+                }
+                if is_mix && ui.button("Mix bearbeiten").clicked() {
+                    wish = Some(Wish::EditMix);
+                }
+                let (text, other) = match shelf {
+                    Shelf::Songs => ("Zu den Mixen verschieben", Shelf::Mixes),
+                    Shelf::Mixes => ("Zu den Songs verschieben", Shelf::Songs),
+                };
+                if ui.button(text).clicked() {
+                    wish = Some(Wish::Move(other));
+                }
+                if ui.button("In Stems trennen").clicked() {
+                    wish = Some(Wish::Separate);
+                }
+                if ui.button("Aus der Library entfernen").clicked() {
+                    wish = Some(Wish::Remove);
+                }
+            });
+        });
+        wish
     }
 
     pub(crate) fn preload_button(

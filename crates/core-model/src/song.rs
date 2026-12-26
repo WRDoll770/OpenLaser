@@ -17,6 +17,18 @@ pub enum AnalysisState {
     Failed(String),
 }
 
+/// The two parts of the library. Entries of both can be played and mixed alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Shelf {
+    Songs,
+    Mixes,
+}
+
+impl Shelf {
+    pub const ALL: [Self; 2] = [Self::Songs, Self::Mixes];
+}
+
 /// A playable library entry. A finished mix is stored as a song as well.
 ///
 /// Neither state blocks playback: a song without analysis simply plays as audio
@@ -53,6 +65,9 @@ pub struct Song {
     /// was changed by hand.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mix_grid: Option<TempoMap>,
+    /// Where the user has put it. Otherwise see [`crate::Project::shelf_of`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf: Option<Shelf>,
     /// Timecode at which the song begins, when another device sets the pace.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timecode_start_s: Option<f64>,
@@ -74,6 +89,7 @@ impl Song {
             removed_cues: Vec::new(),
             mix: None,
             mix_grid: None,
+            shelf: None,
             timecode_start_s: None,
         }
     }
