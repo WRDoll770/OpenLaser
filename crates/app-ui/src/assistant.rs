@@ -217,7 +217,7 @@ impl App {
         }
         ui.label(
             "Ein Assistent wie Claude kann dann Songs und Cues lesen, Formen erstellen, Cues \
-             setzen und Mixe erstellen und ändern. Er kann auch nach Audiodateien auf diesem \
+             setzen, Beatgrids ändern und Mixe erstellen und ändern. Er kann auch nach Audiodateien auf diesem \
              Computer suchen und sie importieren. Alles lässt sich rückgängig machen. Laser \
              scharf schalten kann er nicht.",
         );
