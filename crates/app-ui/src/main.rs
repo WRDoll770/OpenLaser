@@ -48,6 +48,16 @@ fn open_session() -> session::Session {
     }
 }
 
+/// Without one, eframe shows its own logo.
+fn icon() -> egui::IconData {
+    if cfg!(target_os = "macos") {
+        // Empty keeps the icon of the app bundle in the Dock.
+        return egui::IconData::default();
+    }
+    let png = include_bytes!("../../../assets/icon.png");
+    eframe::icon_data::from_png_bytes(png).unwrap_or_default()
+}
+
 fn main() -> eframe::Result {
     // Started by an AI assistant: no window, only a go-between to the running app.
     if std::env::args_os()
@@ -61,16 +71,11 @@ fn main() -> eframe::Result {
         }
         return Ok(());
     }
-    let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1280.0, 800.0])
-        .with_min_inner_size([900.0, 560.0]);
-    if cfg!(target_os = "macos") {
-        // Empty keeps the icon of the app bundle in the Dock. Without this, eframe
-        // puts its own logo there.
-        viewport = viewport.with_icon(egui::IconData::default());
-    }
     let options = eframe::NativeOptions {
-        viewport,
+        viewport: egui::ViewportBuilder::default()
+            .with_inner_size([1280.0, 800.0])
+            .with_min_inner_size([900.0, 560.0])
+            .with_icon(icon()),
         ..Default::default()
     };
     let _awake = awake::Awake::new();
