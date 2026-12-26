@@ -12,6 +12,7 @@ use eframe::egui::{
 use storage::BACKUP_EXTENSION;
 
 use crate::cues::CueEditor;
+use crate::dimmer_lanes::DimmerLanes;
 use crate::drawing::Drawing;
 use crate::file_dialog::{FileDialog, Question};
 use crate::lock::LockWindow;
@@ -43,6 +44,7 @@ pub struct App {
     pub(crate) midi: MidiWindow,
     pub(crate) timeline: Timeline,
     pub(crate) cues: CueEditor,
+    pub(crate) dimmers: DimmerLanes,
     pub(crate) mixes: MixWindow,
     pub(crate) stems: StemWindow,
     pub(crate) stem_lanes: StemLanes,
@@ -67,6 +69,7 @@ impl App {
             midi: MidiWindow::default(),
             timeline: Timeline::default(),
             cues: CueEditor::default(),
+            dimmers: DimmerLanes::default(),
             mixes: MixWindow::default(),
             stems: StemWindow::default(),
             stem_lanes: StemLanes::default(),

@@ -7,6 +7,7 @@
 mod blocked;
 mod control;
 mod cue;
+mod dimmer;
 mod effects;
 mod geometry;
 mod ids;
@@ -26,6 +27,7 @@ mod transport;
 pub use blocked::BlockedArea;
 pub use control::{MidiBinding, MidiSettings, SendTimecode, ShowAction};
 pub use cue::{CueNote, CueOrigin, LaserCue, RemovedCue, Targets};
+pub use dimmer::DimmerCurve;
 pub use effects::{Effects, Lfo, Param, ResolvedEffects, Strobe, Waveform};
 pub use geometry::{Color, Geometry, Point, Shape, VectorPath};
 pub use ids::{CueId, InterfaceId, LaserId, ShapeId, SongId};

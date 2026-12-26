@@ -14,7 +14,7 @@ use crate::timeline::View;
 use crate::ui::App;
 
 /// How close to a point the mouse has to be to take hold of it.
-const GRIP: f32 = 9.0;
+pub const GRIP: f32 = 9.0;
 const GAP: f32 = 2.0;
 /// Bar numbers have the uppermost part of the timeline to themselves.
 const NUMBERS: f32 = 16.0;
@@ -60,7 +60,7 @@ pub fn lane(area: Rect, n: usize) -> Rect {
 }
 
 /// Place of a point on the screen.
-fn place(view: &View, lane: Rect, map: &TempoMap, param: StemParam, point: CurvePoint) -> Pos2 {
+pub fn place(view: &View, lane: Rect, map: &TempoMap, param: StemParam, point: CurvePoint) -> Pos2 {
     let (least, most) = param.range();
     let y = remap_clamp(
         point.value,
@@ -71,11 +71,11 @@ fn place(view: &View, lane: Rect, map: &TempoMap, param: StemParam, point: Curve
 }
 
 /// Points at the very edge still have to be seen.
-fn inner(lane: Rect) -> Rect {
+pub fn inner(lane: Rect) -> Rect {
     lane.shrink2(Vec2::new(0.0, 5.0))
 }
 
-fn value(lane: Rect, param: StemParam, y: f32) -> f32 {
+pub fn value(lane: Rect, param: StemParam, y: f32) -> f32 {
     let (least, most) = param.range();
     let value = remap_clamp(y, inner(lane).bottom()..=inner(lane).top(), least..=most);
     // The middle of the filter and the ends have to be easy to hit.
@@ -97,6 +97,44 @@ fn points(edit: &mut StemEdit, stem: Stem, param: StemParam) -> &mut Vec<CurvePo
         edit.curves.len() - 1
     });
     &mut edit.curves[at].points
+}
+
+/// Draws a curve, given as pairs of time and value, with its points. Returns the
+/// line across the whole lane.
+pub fn draw_curve(
+    painter: &Painter,
+    lane: Rect,
+    view: &View,
+    param: StemParam,
+    points: &[(f64, f32)],
+) -> Vec<Pos2> {
+    let (least, most) = param.range();
+    let y = |value: f32| {
+        let part = (value - least) / (most - least);
+        lerp(inner(lane).bottom()..=inner(lane).top(), part)
+    };
+    let at = |x: f32| curve_at(points, view.time(x)).unwrap_or(param.neutral());
+    let mut line = vec![pos2(lane.left(), y(at(lane.left())))];
+    for (time_s, value) in points {
+        let x = view.x(*time_s);
+        if lane.x_range().contains(x) {
+            line.push(pos2(x, y(*value)));
+        }
+    }
+    line.push(pos2(lane.right(), y(at(lane.right()))));
+    let strength = if points.is_empty() { 70 } else { 230 };
+    let stroke = Stroke::new(1.5, Color32::from_white_alpha(strength));
+    painter.line(line.clone(), stroke);
+    for (time_s, value) in points {
+        let centre = pos2(view.x(*time_s), y(*value));
+        painter.circle(
+            centre,
+            4.0,
+            Color32::WHITE,
+            Stroke::new(1.0, Color32::BLACK),
+        );
+    }
+    line
 }
 
 impl App {
@@ -235,32 +273,7 @@ impl App {
                 x += 1.0;
             }
             // The curve lies over the sound, with its points.
-            let (least, most) = param.range();
-            let y = |value: f32| {
-                let part = (value - least) / (most - least);
-                lerp(inner(lane).bottom()..=inner(lane).top(), part)
-            };
-            let at = |x: f32| curve_at(&shown, view.time(x)).unwrap_or(param.neutral());
-            let mut line = vec![pos2(lane.left(), y(at(lane.left())))];
-            for (time_s, value) in &shown {
-                let x = view.x(*time_s);
-                if lane.x_range().contains(x) {
-                    line.push(pos2(x, y(*value)));
-                }
-            }
-            line.push(pos2(lane.right(), y(at(lane.right()))));
-            let strength = if shown.is_empty() { 70 } else { 230 };
-            let stroke = Stroke::new(1.5, Color32::from_white_alpha(strength));
-            painter.line(line, stroke);
-            for (time_s, value) in &shown {
-                let centre = pos2(view.x(*time_s), y(*value));
-                painter.circle(
-                    centre,
-                    4.0,
-                    Color32::WHITE,
-                    Stroke::new(1.0, Color32::BLACK),
-                );
-            }
+            draw_curve(painter, lane, view, param, &shown);
             let font = FontId::proportional(12.0);
             let corner = lane.min + Vec2::new(5.0, 2.0);
             painter.text(corner, Align2::LEFT_TOP, name(stem), font, Color32::WHITE);

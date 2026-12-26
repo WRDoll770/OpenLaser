@@ -3,8 +3,8 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Command, CueId, LaserCue, Mix, ModelError, RemovedCue, SongId, StemCurve, StemMix, TempoMap,
-    ensure,
+    Command, CueId, DimmerCurve, LaserCue, Mix, ModelError, RemovedCue, SongId, StemCurve, StemMix,
+    TempoMap, ensure,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -55,6 +55,9 @@ pub struct Song {
     pub tempo_map: Option<TempoMap>,
     #[serde(default)]
     pub cues: Vec<LaserCue>,
+    /// At most one for each interface.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dimmers: Vec<DimmerCurve>,
     /// Cues of its songs that a mix does not take over any more.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed_cues: Vec<RemovedCue>,
@@ -86,6 +89,7 @@ impl Song {
             stem_curves: Vec::new(),
             tempo_map: None,
             cues: Vec::new(),
+            dimmers: Vec::new(),
             removed_cues: Vec::new(),
             mix: None,
             mix_grid: None,
@@ -94,7 +98,7 @@ impl Song {
         }
     }
 
-    /// Another beat grid. With `hold`, cues and stem curves stay where they are in
+    /// Another beat grid. With `hold`, cues and curves stay where they are in
     /// the music. Otherwise they stay on their beats and move with the grid.
     pub fn with_grid(&self, map: TempoMap, hold: bool) -> Self {
         let mut song = self.clone();
@@ -134,7 +138,9 @@ impl Song {
                 }
             }
         }
-        for point in song.stem_curves.iter_mut().flat_map(|c| &mut c.points) {
+        let stems = song.stem_curves.iter_mut().flat_map(|c| &mut c.points);
+        let dimmers = song.dimmers.iter_mut().flat_map(|c| &mut c.points);
+        for point in stems.chain(dimmers) {
             point.beat = moved(point.beat);
         }
         for cue in &mut song.removed_cues {
@@ -177,6 +183,12 @@ impl Song {
             "stem curves need a tempo map",
         )?;
         self.stem_curves.iter().try_for_each(StemCurve::validate)?;
+        ensure(
+            self.dimmers.is_empty() || self.tempo_map.is_some(),
+            "song",
+            "dimmer curves need a tempo map",
+        )?;
+        crate::dimmer::validate(&self.dimmers)?;
         ensure(
             self.timecode_start_s
                 .is_none_or(|s| (0.0..=24.0 * 3600.0).contains(&s)),

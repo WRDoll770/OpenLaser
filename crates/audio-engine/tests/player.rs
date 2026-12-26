@@ -283,11 +283,15 @@ fn survives_losing_the_sound_card() {
     let song = SongId::new();
     rig.load(song, &path);
     rig.player.play();
-    rig.render(4 * 8000);
+    for _ in 0..40 {
+        rig.render(800);
+    }
 
     rig.output.unplug();
     rig.wait_for(|e| matches!(e, PlayerEvent::SoundCardLost(_)));
     assert!(!rig.transport.playing, "lasers stand still");
+    let stands_at = rig.transport.song_s;
+    assert!((3.8..4.1).contains(&stands_at), "{stands_at}");
     // Even wild clicking meanwhile leaves the right state behind.
     for _ in 0..100 {
         rig.player.toggle_play();

@@ -2,9 +2,9 @@
 //! functions of the project.
 
 use core_model::{
-    Command, CueId, CueNote, Effects, InterfaceId, LaserCue, MeterChange, Mix, MixLayer, MixPart,
-    ModelError, Project, Shape, ShapeId, Song, SongId, StemSet, Targets, TempoMap, VectorPath,
-    WarpMarker,
+    Command, CueId, CueNote, CurvePoint, Effects, InterfaceId, LaserCue, MeterChange, Mix,
+    MixLayer, MixPart, ModelError, Project, Shape, ShapeId, Song, SongId, StemSet, Targets,
+    TempoMap, VectorPath, WarpMarker,
 };
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -285,7 +285,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         ),
         tool(
             "get_song_analysis",
-            "Tempo, bars and laser cues of one song, and the parts if it is a mix.",
+            "Tempo, bars, laser cues and dimmers of one song, and the parts if it is a mix.",
             object(json!({"song_id": id("From list_songs")}), &["song_id"]),
             true,
         ),
@@ -346,6 +346,39 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "cue_id": id("From get_song_analysis"),
                 }),
                 &["song_id", "cue_id"],
+            ),
+            false,
+        ),
+        tool(
+            "set_dimmer",
+            "Sets how bright one interface is in the course of a song, or of a finished mix. It \
+             applies to all that the interface shows, and holds while the song is paused. points is the whole \
+             curve and replaces the old one, which get_song_analysis tells under dimmers.",
+            object(
+                json!({
+                    "song_id": id("From list_songs"),
+                    "interface_id": id("From list_interfaces"),
+                    "points": {
+                        "type": "array",
+                        "description": "In rising order, with straight lines in between. In front \
+                            of the first and behind the last it stays as it is there. Two points \
+                            on the same beat make a jump. An empty list means full brightness.",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "beat": {"type": "number", "description": BEATS},
+                                "value": {
+                                    "type": "number",
+                                    "minimum": 0,
+                                    "maximum": 1,
+                                    "description": "0 is dark, 1 is full brightness.",
+                                },
+                            },
+                            "required": ["beat", "value"],
+                        },
+                    },
+                }),
+                &["song_id", "interface_id", "points"],
             ),
             false,
         ),
@@ -705,6 +738,14 @@ struct ChangedCue {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct NewDimmer {
+    song_id: SongId,
+    interface_id: InterfaceId,
+    points: Vec<CurvePoint>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct OfCue {
     song_id: SongId,
     cue_id: CueId,
@@ -874,6 +915,17 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
             let cue = cue(project, song_id, cue_id)?.id;
             let command = song(project, song_id)?.command_without_cue(cue);
             Step::Edit(command, json!({"removed": cue_id}))
+        }
+        "set_dimmer" => {
+            let new: NewDimmer = read(arguments)?;
+            let song = song(project, new.song_id)?;
+            targets(project, Some(vec![new.interface_id]))?;
+            if song.tempo_map.is_none() {
+                return Err(NO_GRID.into());
+            }
+            let answer = json!({"interface_id": new.interface_id, "points": new.points});
+            let song = song.with_dimmer(new.interface_id, new.points);
+            Step::Edit(Command::PutSong(Box::new(song)), answer)
         }
         "edit_beat_grid" => edit_grid(project, &read(arguments)?)?,
         "set_beat_grid" => set_grid(project, read(arguments)?)?,
@@ -1264,6 +1316,9 @@ fn song_details(project: &Project, song: &Song) -> Value {
         answer["last_beat"] = json!(map.beat_at(song.duration_s));
     }
     answer["cues"] = song.cues.iter().map(cue_line).collect();
+    let dimmers = song.dimmers.iter().filter(|c| !c.points.is_empty());
+    let dimmer = dimmers.map(|c| json!({"interface_id": c.interface, "points": c.points}));
+    answer["dimmers"] = dimmer.collect();
     if let Some(mix) = &song.mix {
         // In the form that edit_mix takes, apart from the title.
         let layer = |l: &MixLayer| {
@@ -1395,6 +1450,30 @@ pub(crate) mod tests {
         assert!(call(&mut h, "remove_laser_cue", removed).is_err());
         assert!(h.undo(), "undo works for the assistant's edits, too");
         assert_eq!(h.project().songs[&song].cues.len(), 1);
+    }
+
+    #[test]
+    fn dimmer_is_set_and_read() {
+        let mut h = project();
+        let song = song_id(&h, "A");
+        let laser = *h.project().interfaces.keys().next().unwrap();
+        let mut set = |points: Value| {
+            let new = json!({"song_id": song, "interface_id": laser, "points": points});
+            call(&mut h, "set_dimmer", new)?;
+            call(&mut h, "get_song_analysis", json!({"song_id": song}))
+        };
+        let points = json!([{"beat": 8.0, "value": 1.0}, {"beat": 16.0, "value": 0.25}]);
+        let details = set(points.clone()).unwrap();
+        assert_eq!(details["dimmers"][0]["interface_id"], json!(laser));
+        assert_eq!(details["dimmers"][0]["points"], points);
+        assert!(set(json!([{"beat": 8, "value": 40}])).is_err());
+        assert_eq!(set(json!([])).unwrap()["dimmers"], json!([]));
+        let unknown = json!({"song_id": song, "interface_id": InterfaceId::new(), "points": []});
+        assert!(
+            call(&mut h, "set_dimmer", unknown)
+                .unwrap_err()
+                .contains("no interface")
+        );
     }
 
     #[test]
