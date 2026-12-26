@@ -13,7 +13,9 @@
 mod helper;
 mod listener;
 mod tools;
+mod venue;
 
 pub use helper::run_helper;
 pub use listener::{Call, Listener, ask};
 pub use tools::{Arrangement, MAX_LIGHT_S, MixSong, Step, plan};
+pub use venue::{Camera, Look, PICTURE, Picture, View};

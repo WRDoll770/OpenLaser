@@ -66,6 +66,21 @@ impl PlacedLaser {
         }
     }
 
+    /// Turns it so that the middle of its picture hits a place. Fails if it
+    /// stands right there.
+    pub fn aim_at(&mut self, place: Position) -> Result<(), ModelError> {
+        let from = self.position;
+        let (x, y, z) = (place.x - from.x, place.y - from.y, place.z - from.z);
+        let along = x.hypot(z);
+        ensure(along.hypot(y) > 1e-3, "laser", "aims at itself")?;
+        self.tilt = y.atan2(along).to_degrees();
+        // Straight up or down every pan is right, so it keeps the one it has.
+        if along > 1e-3 {
+            self.pan = x.atan2(z).to_degrees();
+        }
+        Ok(())
+    }
+
     pub fn validate(&self) -> Result<(), ModelError> {
         let check = |ok, why| ensure(ok, "laser", why);
         let Position { x, y, z } = self.position;

@@ -68,6 +68,10 @@ impl Session {
         while let Some((_, calls)) = &self.assistant.listening
             && let Ok(call) = calls.try_recv()
         {
+            // Otherwise it would undo what the user is just changing there.
+            if call.tool == "update_interface" && !self.lock().is_locked() && !self.show_mode() {
+                self.commit_draft();
+            }
             let result = plan(self.project(), &call.tool, call.arguments);
             let result = match result {
                 // Neither the answer nor the error may tell anything.
@@ -85,6 +89,11 @@ impl Session {
                         }
                         Err(reason) => Err(reason),
                     }
+                }
+                Ok(Step::Picture(order)) => {
+                    self.assistant.last = Some((call.tool, true));
+                    self.draw_scene(order, call.answer);
+                    continue;
                 }
                 result => result.and_then(|step| self.carry_out(step)),
             };
@@ -180,7 +189,9 @@ impl Session {
             Step::Arrange(order) => self.order_mix(order),
             Step::Import(files) => self.import_for_assistant(&files),
             Step::Progress => Ok(self.progress()),
-            Step::FindFiles { .. } => Err("this tool is answered elsewhere".into()),
+            Step::FindFiles { .. } | Step::Picture(_) => {
+                Err("this tool is answered elsewhere".into())
+            }
         }
     }
 }
@@ -217,7 +228,8 @@ impl App {
         }
         ui.label(
             "Ein Assistent wie Claude kann dann Songs und Cues lesen, Formen erstellen, Cues \
-             setzen und Mixe erstellen und ändern. Er kann auch nach Audiodateien auf diesem \
+             setzen und Mixe erstellen und ändern. Er kann Interfaces anlegen, Laser im Raum \
+             aufstellen und ausrichten und sich die 3D-Ansicht als Bild ansehen. Er kann auch nach Audiodateien auf diesem \
              Computer suchen und sie importieren. Alles lässt sich rückgängig machen. Laser \
              scharf schalten kann er nicht.",
         );
@@ -270,6 +282,8 @@ fn copyable(ui: &mut Ui, text: &str) {
 
 #[cfg(test)]
 mod tests {
+    use base64::Engine as _;
+    use base64::prelude::BASE64_STANDARD;
     use std::time::{Duration, Instant};
 
     use show_control::Trigger;
@@ -513,5 +527,121 @@ mod tests {
         session.set_show_mode(true);
         assert!(call(session, &file, "create_mix", new).is_err());
         assert!(call(session, &file, "get_progress", json!({})).is_ok());
+    }
+
+    /// `OPENLASER_SCENE=out cargo test -p app-ui assistant_builds` keeps the pictures.
+    #[test]
+    fn assistant_builds_a_scene_and_looks_at_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let file = address_file(&library);
+        let mut session = Session::open(&library);
+        session.execute(Command::AllowAssistant(true));
+        session.poll();
+        let session = &mut session;
+
+        // Two fans from the upper corners that cross, and a tunnel in the middle.
+        let fan = json!({"name": "Fächer 9", "paths": [{"color": {"r": 0, "g": 1, "b": 0},
+            "geometry": {"type": "beam_fan", "count": 9,
+                         "from": {"x": -1, "y": 0}, "to": {"x": 1, "y": 0}}}]});
+        let ring = json!({"name": "Ring", "paths": [{"color": {"r": 0, "g": 0.2, "b": 1},
+            "geometry": {"type": "circle", "center": {"x": 0, "y": 0}, "radius": 0.6}}]});
+        let fan = call(session, &file, "create_shape", fan).unwrap()["shape_id"].clone();
+        let ring = call(session, &file, "create_shape", ring).unwrap()["shape_id"].clone();
+        let mut interface = |name: &str| {
+            let new = call(session, &file, "add_interface", json!({"name": name}));
+            new.unwrap()["interface"]["id"].clone()
+        };
+        let (sides, middle) = (interface("Seiten"), interface("Mitte"));
+        let lasers = json!({"lasers": [
+            {"name": "Oben links", "interface_id": sides, "power_w": 10, "spread": 40,
+             "position": {"x": -8, "y": 6, "z": 0}, "aim_at": {"x": 4, "y": 3, "z": 14}},
+            {"name": "Oben rechts", "interface_id": sides, "power_w": 10, "spread": 40,
+             "position": {"x": 8, "y": 6, "z": 0}, "aim_at": {"x": -4, "y": 3, "z": 14}},
+            {"name": "Mitte", "interface_id": middle, "power_w": 5,
+             "position": {"x": 0, "y": 1, "z": -2}, "tilt": 20},
+        ]});
+        call(session, &file, "place_lasers", lasers).unwrap();
+
+        let looks = json!([{"shape_id": fan, "interface_ids": [sides]},
+                           {"shape_id": ring, "interface_ids": [middle]}]);
+        let mut look = |name: &str, order: Value| {
+            let mut answer = call(session, &file, "view_scene", order).unwrap();
+            let png = answer.as_object_mut().unwrap().remove(mcp_server::PICTURE);
+            let png = png.unwrap().as_str().unwrap().to_owned();
+            let png = BASE64_STANDARD.decode(png).unwrap();
+            if let Ok(folder) = std::env::var("OPENLASER_SCENE") {
+                std::fs::write(Path::new(&folder).join(format!("{name}.png")), &png).unwrap();
+            }
+            let mut reader = png::Decoder::new(std::io::Cursor::new(png))
+                .read_info()
+                .unwrap();
+            let mut pixels = vec![0; reader.output_buffer_size().unwrap()];
+            reader.next_frame(&mut pixels).unwrap();
+            let sum = |i| {
+                pixels
+                    .iter()
+                    .skip(i)
+                    .step_by(3)
+                    .map(|v| u64::from(*v))
+                    .sum::<u64>()
+            };
+            (answer, [sum(0), sum(1), sum(2)])
+        };
+        let camera = json!({"position": {"x": 0, "y": 1.7, "z": 22},
+                            "look_at": {"x": 0, "y": 5, "z": 0}, "field_of_view": 60});
+        let (answer, [red, green, blue]) = look(
+            "foto",
+            json!({"camera": camera, "looks": looks, "labels": false}),
+        );
+        assert!(
+            red < green && red < blue && green > 0,
+            "{red} {green} {blue}"
+        );
+        let lasers = answer["lasers"].as_array().unwrap();
+        assert!(lasers.iter().all(|l| l["lit"] == true));
+        let x = |name: &str| {
+            let laser = lasers.iter().find(|l| l["name"] == name).unwrap();
+            laser["pixel"]["x"].as_f64().unwrap()
+        };
+        assert!(x("Oben links") < x("Mitte") && x("Mitte") < x("Oben rechts"));
+        for view in ["angled", "audience", "side", "top"] {
+            look(view, json!({"view": view, "looks": looks}));
+        }
+        let (_, dark) = look("dunkel", json!({"looks": [], "labels": false}));
+        assert_eq!(dark, [0, 0, 0]);
+
+        // Nothing of it was sent, and looking is allowed in show mode.
+        assert!(!session.control().rig.engine.is_armed());
+        session.set_show_mode(true);
+        assert!(call(session, &file, "view_scene", json!({})).is_ok());
+        assert!(call(session, &file, "add_interface", json!({})).is_err());
+        session.set_show_mode(false);
+        session.undo();
+        assert!(session.project().lasers.is_empty(), "one undo step");
+        assert_eq!(session.error, None);
+    }
+
+    #[test]
+    fn assistant_keeps_what_the_user_is_changing_on_an_interface() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let file = address_file(&library);
+        let mut session = Session::open(&library);
+        session.execute(Command::AllowAssistant(true));
+        session.poll();
+        let mut config = session
+            .project()
+            .interfaces
+            .values()
+            .next()
+            .unwrap()
+            .clone();
+        config.safety.max_intensity = 0.2;
+        session.edit_interface(config.clone());
+        let change = json!({"interface_id": config.id, "name": "Links"});
+        call(&mut session, &file, "update_interface", change).unwrap();
+        let after = session.interface(config.id).unwrap();
+        assert_eq!((after.safety.max_intensity, &*after.name), (0.2, "Links"));
     }
 }

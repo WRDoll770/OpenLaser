@@ -1023,11 +1023,7 @@ impl Session {
     }
 
     pub fn add_interface(&mut self) -> InterfaceId {
-        let taken = |name: &str| self.project().interfaces.values().any(|i| i.name == name);
-        let name = (1..)
-            .map(|n| format!("Laser {n}"))
-            .find(|name| !taken(name))
-            .expect("an unused number always exists");
+        let name = self.project().free_interface_name();
         let config = InterfaceConfig::new(name);
         let id = config.id;
         self.execute(Command::PutInterface(config));

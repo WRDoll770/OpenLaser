@@ -14,11 +14,26 @@ use serde_json::Value;
 
 use crate::listener::ask;
 use crate::tools::tools;
+use crate::venue::PICTURE;
 
 const INSTRUCTIONS: &str = "Controls OpenLaser, an app for laser shows. Songs have laser cues on a \
     timeline that is counted in beats. Songs come from audio files on the user's computer, see \
-    find_audio_files and import_songs, and can be played into each other with create_mix. Every edit can be undone by the user in the app. The lasers \
+    find_audio_files and import_songs, and can be played into each other with create_mix. Every edit can be undone by the user in the app. \
+    To rebuild a scene from a picture, estimate where the camera and the lasers of the picture \
+    are, add_interface for every group of lasers that shows something of its own, place_lasers, \
+    find or create the shapes of the beams, and compare view_scene, with a camera like that of \
+    the picture and the shapes as looks, with the picture until both match. The lasers \
     can only be armed by the user, by hand; never ask for a way around that.";
+
+/// A picture goes to the assistant as an image, everything else as text.
+fn blocks(mut answer: Value) -> Vec<ContentBlock> {
+    let picture = answer.as_object_mut().and_then(|a| a.remove(PICTURE));
+    let mut blocks = vec![ContentBlock::text(answer.to_string())];
+    if let Some(Value::String(png)) = picture {
+        blocks.insert(0, ContentBlock::image(png, "image/png"));
+    }
+    blocks
+}
 
 struct Helper {
     file: PathBuf,
@@ -58,7 +73,7 @@ impl ServerHandler for Helper {
         let tool = request.name;
         let asked = tokio::task::spawn_blocking(move || ask(&file, &tool, arguments)).await;
         let result = match asked {
-            Ok(Ok(answer)) => CallToolResult::success(vec![ContentBlock::text(answer.to_string())]),
+            Ok(Ok(answer)) => CallToolResult::success(blocks(answer)),
             Ok(Err(reason)) => CallToolResult::error(vec![ContentBlock::text(reason)]),
             Err(error) => return Err(ErrorData::internal_error(error.to_string(), None)),
         };
@@ -139,6 +154,17 @@ mod tests {
         assert_eq!(call["isError"], true);
         let text = call["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("not running"), "{text}");
+    }
+
+    #[test]
+    fn pictures_are_sent_as_images() {
+        let sent = blocks(json!({PICTURE: "aGk=", "lasers": []}));
+        let sent = serde_json::to_value(sent).unwrap();
+        assert_eq!(sent[0]["type"], "image");
+        assert_eq!(sent[0]["data"], "aGk=");
+        assert_eq!(sent[0]["mimeType"], "image/png");
+        assert_eq!(sent[1]["text"], r#"{"lasers":[]}"#);
+        assert_eq!(blocks(json!({"x": 1})).len(), 1);
     }
 
     /// Most assistants still greet the server first.

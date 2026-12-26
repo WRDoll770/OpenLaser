@@ -20,6 +20,7 @@ mod paths;
 mod preview;
 mod safety;
 mod scene;
+mod still;
 mod worker;
 
 pub use device::{DeviceError, DriverRegistry, LaserDevice, LaserDriver};
@@ -28,4 +29,5 @@ pub use engine::{EngineError, LaserEngine};
 pub use frame::LaserPoint;
 pub use safety::SafeFrame;
 pub use scene::Show;
+pub use still::still_frame;
 pub use worker::{InterfaceStats, LIVE_SLOTS};
