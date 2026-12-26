@@ -503,12 +503,13 @@ mod tests {
             length_beats,
             overlap_beats,
             volume: 1.0,
+            speed: 1.0,
             by_stems: false,
         }
     }
 
     fn computed(songs: &[&Song], parts: Vec<MixPart>) -> Song {
-        let mix = Mix { parts };
+        let mix = Mix::new(parts);
         let map = |part: &MixPart| {
             let song = songs.iter().find(|s| s.id == part.song).unwrap();
             song.tempo_map.as_ref().unwrap()

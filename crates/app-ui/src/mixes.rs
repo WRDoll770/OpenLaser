@@ -17,7 +17,7 @@ pub(crate) const DEFAULT_OVERLAP: f64 = 8.0;
 const AUTO_HINT: &str = "Sucht nach Aufbau und Tonart der Songs, wo der neue Song einsetzt und der \
                          alte aufhört. Danach lässt sich alles von Hand ändern.";
 /// Width of the settings beside a track.
-const HEAD: f32 = 272.0;
+const HEAD: f32 = 304.0;
 
 pub struct MixWindow {
     open: bool,
@@ -29,6 +29,8 @@ pub struct MixWindow {
     pub(crate) held: Option<Held>,
     pub(crate) window: Window,
     pub(crate) snap: Snap,
+    /// [`Mix::keep_key`]
+    pub(crate) keep_key: bool,
     /// All transitions are to be chosen anew.
     join_all: bool,
     /// Where the playback is or will begin, in seconds.
@@ -56,6 +58,7 @@ impl Default for MixWindow {
             held: None,
             window: Window::default(),
             snap: Snap::default(),
+            keep_key: true,
             join_all: false,
             cursor_s: 0.0,
             jump: None,
@@ -77,6 +80,8 @@ pub(crate) struct Row {
     pub overlap: f64,
     /// In percent.
     pub volume: i64,
+    /// `1.0` = as fast as the song.
+    pub speed: f64,
     /// The stems change over one after the other.
     pub by_stems: bool,
 }
@@ -289,6 +294,7 @@ impl Row {
             to: whole_bars(song.duration_s, map),
             overlap: DEFAULT_OVERLAP * bar(map),
             volume: 100,
+            speed: 1.0,
             by_stems: false,
         }
     }
@@ -311,6 +317,7 @@ impl Row {
             to: place(part.from_beat + part.length_beats - origin),
             overlap: place(part.overlap_beats),
             volume: (part.volume * 100.0).round() as i64,
+            speed: part.speed,
             by_stems: part.by_stems,
         }
     }
@@ -328,6 +335,7 @@ impl Row {
             length_beats: origin + self.to - from_beat,
             overlap_beats: if is_first { 0.0 } else { self.overlap },
             volume: self.volume as f32 / 100.0,
+            speed: self.speed,
             by_stems: self.by_stems && !is_first,
         }
     }
@@ -337,6 +345,8 @@ enum Edit {
     /// Finds a good transition from the song before.
     Join(usize),
     Up(usize),
+    /// All songs get this tempo.
+    SameTempo(f64),
     Remove(usize),
 }
 
@@ -396,6 +406,17 @@ pub(crate) fn join(rows: &mut Vec<Row>, songs: impl Iterator<Item = usize>, lane
     }
 }
 
+/// How much faster a song of `bpm` has to be played.
+fn speed_for(wanted: f64, bpm: f64) -> f64 {
+    let speed = wanted / bpm;
+    // Its own tempo typed in again is no change.
+    if (wanted - bpm).abs() < 0.005 {
+        1.0
+    } else {
+        speed.clamp(*MixPart::SPEEDS.start(), *MixPart::SPEEDS.end())
+    }
+}
+
 /// `None` if one of them has no key.
 fn in_key(first: &Lane, second: &Lane) -> Option<bool> {
     let (first, second) = (first.loudness.profile.key?, second.loudness.profile.key?);
@@ -417,7 +438,27 @@ fn track_head(ui: &mut Ui, i: usize, row: &mut Row, lanes: &[Lane], snap: Snap) 
     ui.spacing_mut().item_spacing.y = 3.0;
     ui.horizontal(|ui| {
         let bpm = lane.map.bpm_at(lane.duration_s / 2.0);
-        ui.weak(format!("{bpm:.0} bpm"));
+        let mut wanted = bpm * row.speed;
+        let (least, most) = (MixPart::SPEEDS.start() * bpm, MixPart::SPEEDS.end() * bpm);
+        let field = DragValue::new(&mut wanted)
+            .range(least..=most)
+            .speed(0.1)
+            .max_decimals(2)
+            .suffix(" BPM");
+        let hint = format!(
+            "Tempo in diesem Mix. Der Song selbst hat {bpm:.2} BPM. Doppelklick zum Eintippen."
+        );
+        if ui.add(field).on_hover_text(hint).changed() {
+            row.speed = speed_for(wanted, bpm);
+        }
+        if lanes.len() > 1
+            && ui
+                .small_button("Alle")
+                .on_hover_text("Alle Songs auf dieses Tempo bringen")
+                .clicked()
+        {
+            edit = Some(Edit::SameTempo(wanted));
+        }
         if let Some(key) = lane.loudness.profile.key {
             let (number, mode) = key.camelot();
             let text = format!("{number}{mode}");
@@ -508,6 +549,22 @@ impl App {
         };
     }
 
+    /// A song at another tempo is a mix of this song alone.
+    pub(crate) fn change_tempo(&mut self, id: SongId) {
+        let song = self.session.project().songs.get(&id);
+        let Some((song, map)) = song.and_then(|s| Some((s, s.tempo_map.as_ref()?))) else {
+            let text = "Der Song braucht zuerst ein erkanntes Tempo.";
+            self.session.error = Some(text.into());
+            return;
+        };
+        self.mixes = MixWindow {
+            open: true,
+            title: format!("{} (anderes Tempo)", song.title),
+            rows: vec![Row::whole(song, map)],
+            ..MixWindow::default()
+        };
+    }
+
     pub(crate) fn edit_mix(&mut self, id: SongId) {
         let songs = &self.session.project().songs;
         let Some((song, mix)) = songs.get(&id).and_then(|s| Some((s, s.mix.as_ref()?))) else {
@@ -522,6 +579,7 @@ impl App {
         self.mixes = MixWindow {
             open: true,
             title: song.title.clone(),
+            keep_key: mix.keep_key,
             rows,
             edits: Some(id),
             ..MixWindow::default()
@@ -629,6 +687,12 @@ impl App {
             ui.selectable_value(snap, Snap::Off, "Aus");
             ui.selectable_value(snap, Snap::Beat, "Beats");
             ui.selectable_value(snap, Snap::Bar, "Takte");
+            ui.separator();
+            ui.checkbox(&mut self.mixes.keep_key, "Tonart halten")
+                .on_hover_text(
+                    "Songs behalten ihre Tonart, wenn sie schneller oder langsamer laufen. Ohne \
+                     das klingen sie höher oder tiefer, wie eine Schallplatte.",
+                );
         });
         ui.add_space(6.0);
         // Without song or tempo there is nothing to play.
@@ -753,8 +817,8 @@ impl App {
             ui.label(format!("Länge {}", clock(plan.duration_s())));
         });
         ui.weak(
-            "Jeder Song behält sein Tempo, im Übergang gleitet es zum nächsten. Laser-Cues werden \
-             übernommen, eigene Cues und neue Einsen im Mix bleiben.",
+            "Jeder Song läuft mit den BPM, die neben ihm stehen, im Übergang gleitet das Tempo zum \
+             nächsten. Laser-Cues werden übernommen, eigene Cues und neue Einsen im Mix bleiben.",
         );
     }
 
@@ -805,6 +869,11 @@ impl App {
         match edit {
             Some(Edit::Join(i)) => join(&mut self.mixes.rows, std::iter::once(i), &lanes),
             Some(Edit::Up(i)) => self.mixes.rows.swap(i, i - 1),
+            Some(Edit::SameTempo(wanted)) => {
+                for (row, lane) in self.mixes.rows.iter_mut().zip(&lanes) {
+                    row.speed = speed_for(wanted, lane.map.bpm_at(lane.duration_s / 2.0));
+                }
+            }
             Some(Edit::Remove(i)) => drop(self.mixes.rows.remove(i)),
             None => {}
         }
@@ -831,6 +900,7 @@ impl App {
         let parts = rows.iter().zip(&maps).enumerate();
         let mix = Mix {
             parts: parts.map(|(i, (row, map))| row.part(map, i == 0)).collect(),
+            keep_key: self.mixes.keep_key,
         };
         Ok(Plan {
             map: mix.tempo_map(&maps)?,
@@ -870,6 +940,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
 
     use super::*;
     use crate::session::Session;
@@ -892,6 +963,7 @@ mod tests {
             to: 200.0,
             overlap: 32.0,
             volume: 100,
+            speed: 1.0,
             by_stems: false,
         };
         let rows = [row; 3];
@@ -970,6 +1042,7 @@ mod tests {
             to: 192.0,
             overlap: 0.0,
             volume: 100,
+            speed: 1.0,
             by_stems: false,
         };
         let mut rows = vec![row; 3];
@@ -1031,6 +1104,7 @@ mod tests {
             to: 198.0,
             overlap: 16.0,
             volume: 100,
+            speed: 1.0,
             by_stems: false,
         };
         let held = |row_index, part, from: f64| {
@@ -1091,6 +1165,18 @@ mod tests {
             });
             h.run_steps(2);
         }
+        // Both songs get the tempo of the first one, and back.
+        let own = h.state().planned_mix().unwrap().duration_s();
+        h.state_mut().mixes.rows[0].speed = 1.25;
+        h.run_steps(2);
+        assert!(h.state().planned_mix().unwrap().duration_s() < own - 3.0);
+        h.get_all_by_label("Alle").next().unwrap().click();
+        h.run_steps(3);
+        let speeds: Vec<_> = h.state().mixes.rows.iter().map(|r| r.speed).collect();
+        assert!(speeds.iter().all(|s| (s - 1.25).abs() < 0.02), "{speeds:?}");
+        click(&mut h, "Schritt zurück");
+        h.state_mut().mixes.rows[0].speed = 1.0;
+        h.run_steps(2);
         // The second song is pulled one bar to the right and back again.
         let plan = h.state().planned_mix().unwrap();
         let area = h.state().mixes.area;

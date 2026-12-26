@@ -77,7 +77,7 @@ impl App {
         songs.sort();
         let status = self.player_status();
         let (mut remove, mut export, mut edit, mut separate) = (None, None, None, None);
-        let mut edit_song = None;
+        let (mut edit_song, mut tempo) = (None, None);
         for (title, id, is_mix) in songs {
             // From the right, so that the title gets exactly what is left.
             let row = Vec2::new(ui.available_width(), 28.0);
@@ -105,6 +105,9 @@ impl App {
                     if ui.add_enabled(!self.export.0.is_open(), button).clicked() {
                         export = Some((id, title.clone()));
                     }
+                    if !is_mix && ui.button("Mit anderem Tempo ausgeben").clicked() {
+                        tempo = Some(id);
+                    }
                     if is_mix && ui.button("Mix bearbeiten").clicked() {
                         edit = Some(id);
                     }
@@ -125,6 +128,9 @@ impl App {
         }
         if let Some(id) = edit_song {
             self.edit_song(id);
+        }
+        if let Some(id) = tempo {
+            self.change_tempo(id);
         }
         if let Some(id) = edit {
             self.edit_mix(id);

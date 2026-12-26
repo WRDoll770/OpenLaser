@@ -158,9 +158,7 @@ impl MixWindow {
             && let Some((row, part)) = hit(at)
         {
             self.selected = Some(row);
-            let earlier = Mix {
-                parts: plan.mix.parts[..row].to_vec(),
-            };
+            let earlier = Mix::new(plan.mix.parts[..row].to_vec());
             let maps: Vec<_> = lanes[..row].iter().map(|l| l.map).collect();
             // There is nothing before the first song, which does not move anyway.
             let map_before = earlier.tempo_map(&maps);
@@ -310,10 +308,6 @@ fn draw_song(
 /// Whether the songs fit together: transitions no longer than the songs.
 pub fn fits(rows: &[Row], maps: &[(&TempoMap, f64)]) -> bool {
     let parts = rows.iter().zip(maps).enumerate();
-    let mix = Mix {
-        parts: parts
-            .map(|(i, (row, (map, _)))| row.part(map, i == 0))
-            .collect(),
-    };
-    mix.validate().is_ok()
+    let parts = parts.map(|(i, (row, (map, _)))| row.part(map, i == 0));
+    Mix::new(parts.collect()).validate().is_ok()
 }

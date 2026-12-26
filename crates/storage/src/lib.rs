@@ -45,6 +45,8 @@ const MIGRATIONS: &[&str] = &[
     "
     CREATE TABLE login         (id INTEGER PRIMARY KEY CHECK (id = 1), data TEXT NOT NULL);
 ",
+    // Songs of a mix have a speed. Without it the mix would be another one.
+    "",
 ];
 
 const TABLES: [&str; 6] = [

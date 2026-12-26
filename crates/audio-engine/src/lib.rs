@@ -20,6 +20,7 @@ mod player;
 mod renderer;
 mod sinc;
 mod stems;
+mod stretch;
 mod track;
 
 pub use decode::{AudioError, AudioInfo, probe, read_mono, read_stereo};
