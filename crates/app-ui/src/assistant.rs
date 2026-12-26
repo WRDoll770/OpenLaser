@@ -623,7 +623,7 @@ mod tests {
             laser["pixel"]["x"].as_f64().unwrap()
         };
         assert!(x("Oben links") < x("Mitte") && x("Mitte") < x("Oben rechts"));
-        for view in ["angled", "audience", "side", "top"] {
+        for view in ["angled", "audience", "side", "top", "sky"] {
             look(view, json!({"view": view, "looks": looks}));
         }
         let (_, dark) = look("dunkel", json!({"looks": [], "labels": false}));
