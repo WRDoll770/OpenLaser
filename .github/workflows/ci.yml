@@ -85,3 +85,6 @@ jobs:
             target
           key: small-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
       - run: cargo test --workspace --locked
+      # Opens a real file dialog and presses keys, so nobody gets it unasked.
+      - if: runner.os == 'Windows'
+        run: cargo test --workspace --locked escape_counts_in_our_dialog_only -- --ignored
