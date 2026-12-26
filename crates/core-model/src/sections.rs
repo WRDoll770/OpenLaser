@@ -97,7 +97,8 @@ impl TempoMap {
             meters.insert(section + 1, meter);
         }
         let map = Self::new(self.markers().to_vec(), self.tail_bpm(), meters)?;
-        Self::join(map.sections()?)
+        let lengths: Vec<_> = map.section_lengths().map(Some).collect();
+        Self::join_with(map.sections()?, &lengths)
     }
 
     /// Goes on counting from the section before. The beats stay where they are.
@@ -121,10 +122,25 @@ impl TempoMap {
             return change(self);
         }
         let mut sections = self.sections()?;
+        let mut lengths: Vec<_> = self.section_lengths().map(Some).collect();
         if let Some(map) = sections.get_mut(section) {
+            let start_s = map.markers()[0].time_s;
             *map = change(map)?;
+            if let Some(length) = lengths.get_mut(section) {
+                *length = None;
+            }
+            // The section before only ends elsewhere if this one begins elsewhere.
+            if section > 0 && (map.markers()[0].time_s - start_s).abs() >= SAME {
+                lengths[section - 1] = None;
+            }
         }
-        Self::join(sections)
+        Self::join_with(sections, &lengths)
+    }
+
+    /// Beats in each section but the last, which has no end.
+    fn section_lengths(&self) -> impl Iterator<Item = f64> {
+        let pairs = self.meters().windows(2);
+        pairs.map(|pair| pair[1].beat - pair[0].beat)
     }
 
     /// Each section with its own tempo going on forever.
@@ -166,6 +182,13 @@ impl TempoMap {
     /// Puts sections in a row. Where one does not end on a beat, its last beat
     /// becomes longer or shorter.
     pub(crate) fn join(sections: Vec<Self>) -> Result<Self, ModelError> {
+        Self::join_with(sections, &[])
+    }
+
+    /// The same, but sections with a known length keep it. Their last beat may be so
+    /// long or short that another number of beats would fit better.
+    fn join_with(sections: Vec<Self>, lengths: &[Option<f64>]) -> Result<Self, ModelError> {
+        let mut lengths = lengths.iter().copied();
         let mut sections = sections.into_iter();
         let mut before = sections.next().ok_or(ModelError::NotFound("section"))?;
         let mut markers = Vec::new();
@@ -173,7 +196,10 @@ impl TempoMap {
         for section in sections {
             let start = section.markers()[0];
             let first = before.markers()[0].beat.max(before.meters()[0].beat);
-            let beat = before.beat_at(start.time_s).round().max(first + 1.0);
+            let beat = match lengths.next().flatten() {
+                Some(length) => before.meters()[0].beat + length,
+                None => before.beat_at(start.time_s).round().max(first + 1.0),
+            };
             let fits = (before.time_at(beat) - start.time_s).abs() < SAME;
             let last = if fits { beat } else { beat - 1.0 };
             let kept = before.markers().iter().filter(|m| m.beat < last - SAME);
@@ -302,5 +328,48 @@ mod tests {
         let last = old.with_section(2, |s| s.steady(Some(90.0))).unwrap();
         close(last.bpm_at(100.0), 90.0);
         close(last.time_at(20.0), 11.0);
+    }
+
+    /// The last beat of the first two sections lasts as long as 1.8 or 0.4 others.
+    fn uneven() -> TempoMap {
+        let at = |beat, time_s| WarpMarker { beat, time_s };
+        let markers = vec![
+            at(0.0, 0.0),
+            at(7.0, 3.5),
+            at(8.0, 4.4),
+            at(15.0, 7.9),
+            at(16.0, 8.1),
+            at(24.0, 12.1),
+        ];
+        let one = |beat| MeterChange {
+            beat,
+            numerator: 4,
+            denominator: 4,
+        };
+        TempoMap::new(markers, 120.0, [0.0, 8.0, 16.0, 24.0].map(one).to_vec()).unwrap()
+    }
+
+    #[test]
+    fn changes_leave_the_beats_of_all_earlier_sections_alone() {
+        let old = uneven();
+        let changed = [
+            old.with_new_one(14.1).unwrap(),
+            old.with_section(3, |s| s.steady(Some(90.0))).unwrap(),
+            old.with_section(3, |s| s.moved(0.1)).unwrap(),
+            old.with_section(2, |s| s.steady(Some(150.0))).unwrap(),
+        ];
+        for map in changed {
+            assert_eq!(map.meters()[..3], old.meters()[..3]);
+            for i in 0..=80 {
+                close(
+                    map.beat_at(f64::from(i) * 0.1),
+                    old.beat_at(f64::from(i) * 0.1),
+                );
+            }
+        }
+        // The number of beats after a change follows from it, but not further on.
+        let map = old.with_section(0, |s| s.steady(Some(150.0))).unwrap();
+        let starts: Vec<_> = map.meters().iter().map(|m| m.beat).collect();
+        assert_eq!(starts, [0.0, 11.0, 19.0, 27.0]);
     }
 }
