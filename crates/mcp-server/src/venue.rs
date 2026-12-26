@@ -284,14 +284,16 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool(
             "list_lasers",
             "The lasers as they stand at the venue, for the 3D view. Each shows what its interface \
-             sends; several can share one.",
+             sends; several can share one. Also the zones in the room that no beam may cross: boxes \
+             with position as the middle of their underside. Only the user can change those.",
             object(json!({}), &[]),
             true,
         ),
         tool(
             "place_laser",
             "Places a laser in the 3D view or moves, turns or changes one. Whatever is left out \
-             stays as it is. This does not change what the interfaces send.",
+             stays as it is. If there are room_zones, place, angles and spread also decide what the \
+             interface keeps dark; while the lasers are armed this is refused then.",
             laser_schema(),
             false,
         ),
@@ -394,7 +396,8 @@ pub(crate) fn plan(
         "remove_interface" => remove_interface(project, arguments),
         "list_lasers" => read(arguments).map(|Nothing {}| {
             let lasers: Vec<_> = project.lasers.values().collect();
-            Step::Answer(json!({"lasers": lasers}))
+            let zones: Vec<_> = project.room_zones.values().collect();
+            Step::Answer(json!({"lasers": lasers, "room_zones": zones}))
         }),
         "place_laser" => place_laser(project, arguments),
         "place_lasers" => place_lasers(project, arguments),
@@ -671,6 +674,16 @@ mod tests {
         }
         call(&mut h, "remove_laser", json!({"laser_id": id})).unwrap();
         assert!(h.project().lasers.is_empty());
+    }
+
+    #[test]
+    fn zones_in_the_room_can_be_seen_but_not_changed() {
+        let mut h = project();
+        let zone = core_model::RoomZone::new("Publikum");
+        h.execute(Command::PutRoomZone(zone)).unwrap();
+        let all = call(&mut h, "list_lasers", json!({})).unwrap();
+        assert_eq!(all["room_zones"][0]["name"], "Publikum");
+        assert!(tools().iter().all(|tool| !tool.name.contains("zone")));
     }
 
     #[test]

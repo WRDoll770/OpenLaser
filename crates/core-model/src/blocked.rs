@@ -51,8 +51,11 @@ impl BlockedArea {
     pub fn block(&mut self, row: usize, columns: (usize, usize)) {
         let (first, last) = (columns.0.saturating_sub(1), (columns.1 + 1).min(CELLS - 1));
         for row in row.saturating_sub(1)..=(row + 1).min(CELLS - 1) {
-            for column in first..=last {
-                self.rows[row][column / 64] |= 1 << (column % 64);
+            for (word, bits) in self.rows[row].iter_mut().enumerate() {
+                let (from, to) = (first.max(word * 64), last.min(word * 64 + 63));
+                if from <= to {
+                    *bits |= (u64::MAX >> (63 - (to - from))) << (from % 64);
+                }
             }
         }
     }
@@ -110,6 +113,21 @@ mod tests {
         // But not far beside it.
         let beside = place(row, 3.0);
         assert!(!area.crosses(Point::new(-1.0, beside), Point::new(1.0, beside)));
+    }
+
+    #[test]
+    fn exactly_the_columns_and_their_neighbours_are_blocked() {
+        for columns in [(1, 1), (3, 200), (62, 65), (64, 127), (128, 128), (1, 254)] {
+            let mut area = BlockedArea::default();
+            area.block(9, columns);
+            for row in 0..CELLS {
+                for column in 0..CELLS {
+                    let inside = (8..=10).contains(&row)
+                        && (columns.0 - 1..=columns.1 + 1).contains(&column);
+                    assert_eq!(area.is_blocked(row, column), inside, "{row} {column}");
+                }
+            }
+        }
     }
 
     #[test]

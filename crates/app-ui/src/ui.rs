@@ -26,6 +26,7 @@ use crate::stem_lanes::StemLanes;
 use crate::stems::StemWindow;
 use crate::timecode::TimecodeWindow;
 use crate::timeline::Timeline;
+use crate::zone_drawing::ZoneDrawing;
 
 const RED: Color32 = Color32::from_rgb(200, 40, 40);
 const GREEN: Color32 = Color32::from_rgb(40, 140, 70);
@@ -41,6 +42,7 @@ pub struct App {
     pub(crate) volume: f32,
     selected: Option<InterfaceId>,
     drawing: Option<Drawing>,
+    pub(crate) zone_drawing: ZoneDrawing,
     pub(crate) midi: MidiWindow,
     pub(crate) timeline: Timeline,
     pub(crate) cues: CueEditor,
@@ -66,6 +68,7 @@ impl App {
             volume: 1.0,
             selected,
             drawing: None,
+            zone_drawing: ZoneDrawing::default(),
             midi: MidiWindow::default(),
             timeline: Timeline::default(),
             cues: CueEditor::default(),
@@ -166,6 +169,7 @@ impl App {
         self.commit_grid();
         self.commit_stems();
         self.commit_laser();
+        self.commit_zone();
     }
 
     /// What the lasers show, flat or in 3D.
@@ -493,7 +497,12 @@ impl App {
     }
 
     fn previews(&mut self, ui: &mut Ui) {
-        let ids: Vec<_> = self.interfaces().into_iter().map(|(id, _)| id).collect();
+        let mut ids: Vec<_> = self.interfaces().into_iter().map(|(id, _)| id).collect();
+        if self.draws_zones() {
+            // As large as possible.
+            ids.retain(|id| Some(*id) == self.selected);
+            self.zone_drawing_line(ui);
+        }
         if ids.is_empty() {
             ui.centered_and_justified(|ui| ui.label("Noch kein Interface angelegt."));
             return;
@@ -525,11 +534,17 @@ impl App {
         } else {
             preview::State::Live
         };
+        let draws = self.draws_zones();
+        let sense = if draws {
+            Sense::click_and_drag()
+        } else {
+            Sense::click()
+        };
         ui.vertical(|ui| {
             ui.set_width(side);
             let title = format!("{}  ({:+.0} ms)", config.name, config.sync_offset_ms);
             ui.label(RichText::new(title).strong());
-            let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), Sense::click());
+            let (rect, response) = ui.allocate_exact_size(Vec2::splat(side), sense);
             let mut control = self.session.control();
             let points = if connected {
                 control.rig.engine.preview(id)
@@ -542,11 +557,14 @@ impl App {
                 rect,
                 points,
                 &config.safety.zones,
+                self.session.blocked(id),
                 selected,
                 state,
             );
             drop(control);
-            if response.clicked() {
+            if draws {
+                self.draw_zones(ui, &response, config);
+            } else if response.clicked() {
                 self.selected = Some(id);
             }
         });
@@ -555,6 +573,8 @@ impl App {
     fn settings(&mut self, ui: &mut Ui) {
         if self.space.open {
             self.laser_settings(ui);
+            ui.separator();
+            self.zone_settings(ui);
             ui.separator();
         }
         ui.horizontal(|ui| {
@@ -581,7 +601,16 @@ impl App {
         // Each interface has its own widget ids, so that focus and drags never
         // carry over to another one.
         let mut config = before.clone();
-        ui.push_id(id, |ui| self.interface_form(ui, &mut config));
+        let drew = self.draws_zones();
+        let mut draw = drew;
+        ui.push_id(id, |ui| self.interface_form(ui, &mut config, &mut draw));
+        if draw != drew {
+            self.zone_drawing.on = draw;
+            if draw {
+                // There the pictures are flat.
+                self.space.open = false;
+            }
+        }
         if config != before {
             self.session.edit_interface(config);
         }
@@ -594,7 +623,7 @@ impl App {
         }
     }
 
-    fn interface_form(&self, ui: &mut Ui, config: &mut InterfaceConfig) {
+    fn interface_form(&self, ui: &mut Ui, config: &mut InterfaceConfig, draw: &mut bool) {
         ui.horizontal(|ui| {
             let label = ui.label("Name");
             ui.text_edit_singleline(&mut config.name)
@@ -683,14 +712,19 @@ impl App {
         if let Some(i) = remove {
             config.safety.zones.remove(i);
         }
-        if ui.button("+ Sperrzone").clicked() {
-            config.safety.zones.push(SafetyZone {
-                name: format!("Zone {}", config.safety.zones.len() + 1),
-                outline: rectangle(-1.0, 1.0, -1.0, -0.4),
-                max_intensity: 0.0,
-                margin: 0.02,
-            });
-        }
+        ui.horizontal(|ui| {
+            if ui.button("+ Sperrzone").clicked() {
+                let outline = rectangle(-1.0, 1.0, -1.0, -0.4);
+                config
+                    .safety
+                    .zones
+                    .push(new_zone(&config.safety.zones, outline));
+            }
+            ui.toggle_value(draw, "Zonen im Bild zeichnen");
+        });
+        ui.weak(
+            "Diese Zonen gelten nur für dieses Interface. Zonen im Raum gibt es in der 3D-Ansicht.",
+        );
     }
 
     fn status(&self, ui: &mut Ui, id: InterfaceId) {
@@ -754,7 +788,19 @@ fn percent(ui: &mut Ui, value: &mut f32, label: &str) {
     }
 }
 
-fn rectangle(left: f32, right: f32, bottom: f32, top: f32) -> Vec<Point> {
+/// Completely dark, until somebody sets it otherwise.
+pub(crate) fn new_zone(zones: &[SafetyZone], outline: Vec<Point>) -> SafetyZone {
+    let mut names = (1..).map(|n| format!("Zone {n}"));
+    let free = names.find(|name| !zones.iter().any(|z| z.name == *name));
+    SafetyZone {
+        name: free.expect("an unused number always exists"),
+        outline,
+        max_intensity: 0.0,
+        margin: 0.02,
+    }
+}
+
+pub(crate) fn rectangle(left: f32, right: f32, bottom: f32, top: f32) -> Vec<Point> {
     vec![
         Point::new(left, bottom),
         Point::new(right, bottom),

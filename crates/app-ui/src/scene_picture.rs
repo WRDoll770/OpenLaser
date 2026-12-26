@@ -6,7 +6,7 @@ use std::sync::mpsc::Sender;
 
 use base64::Engine as _;
 use base64::prelude::BASE64_STANDARD;
-use core_model::{BlockedArea, InterfaceId, PlacedLaser};
+use core_model::{InterfaceId, PlacedLaser, RoomZone};
 use eframe::egui::{Rect, Vec2};
 use laser_engine::{LaserPoint, still_frame};
 use mcp_server::{PICTURE, Picture, View};
@@ -39,7 +39,7 @@ impl Session {
                     });
                     still_frame(
                         config,
-                        &BlockedArea::default(),
+                        &project.blocked_area(id),
                         &shapes.collect::<Vec<_>>(),
                         order.beat,
                     )
@@ -47,9 +47,10 @@ impl Session {
             };
             frames.insert(id, points);
         }
+        let zones: Vec<_> = project.room_zones.values().cloned().collect();
         std::thread::spawn(move || {
             // It may have given up waiting.
-            let _ = answer.send(draw(&order, &lasers, &frames));
+            let _ = answer.send(draw(&order, &lasers, &frames, &zones));
         });
     }
 }
@@ -58,6 +59,7 @@ fn draw(
     order: &Picture,
     lasers: &[PlacedLaser],
     frames: &BTreeMap<InterfaceId, Vec<LaserPoint>>,
+    zones: &[RoomZone],
 ) -> Result<Value, String> {
     let size = Vec2::new(order.width as f32, order.height as f32);
     let rect = Rect::from_min_size(Default::default(), size);
@@ -83,11 +85,13 @@ fn draw(
         lasers,
         frames,
         dimmed: false,
+        zones,
         labels: order.labels,
     };
     let pixels = raster::paint(order.width, order.height, |painter| {
         if order.labels {
             venue.draw_floor(painter, &lens);
+            venue.draw_zones(painter, &lens, |_| false);
         }
         venue.draw_light(painter, &lens);
         if order.labels {

@@ -20,6 +20,9 @@ pub const PACKAGE_EXTENSION: &str = "olsong";
 /// Extension of a whole library.
 pub const BACKUP_EXTENSION: &str = "olbackup";
 const VERSION: u32 = 1;
+/// Of a library with zones in the room. Programs that do not know them must not
+/// open it, because they would send light into them.
+const WITH_ROOM_ZONES: u32 = 2;
 const LIBRARY: &str = "library.json";
 const CONTENT: &str = "song.json";
 /// More than any song needs. Keeps a broken file from filling the memory.
@@ -78,7 +81,10 @@ struct Library {
 /// while, so not for the main thread.
 pub fn write_backup(project: Project, path: &Path) -> Result<Vec<String>, PackageError> {
     let library = Library {
-        version: VERSION,
+        version: match project.room_zones.is_empty() {
+            true => VERSION,
+            false => WITH_ROOM_ZONES,
+        },
         project,
     };
     let mut missing = Vec::new();
@@ -105,7 +111,7 @@ pub fn write_backup(project: Project, path: &Path) -> Result<Vec<String>, Packag
 /// `audio_dir`. Takes a while, so not for the main thread.
 pub fn read_backup(path: &Path, audio_dir: &Path) -> Result<Project, PackageError> {
     let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
-    let library: Library = read_content(&mut zip, LIBRARY)?;
+    let library: Library = read_content(&mut zip, LIBRARY, WITH_ROOM_ZONES)?;
     // The same checks as for every edit.
     let mut history = History::default();
     history
@@ -158,12 +164,13 @@ fn stored(size: u64) -> SimpleFileOptions {
 fn read_content<T: DeserializeOwned>(
     zip: &mut ZipArchive<BufReader<File>>,
     name: &str,
+    newest: u32,
 ) -> Result<T, PackageError> {
     let mut content = Vec::new();
     zip.by_name(name)?
         .take(MAX_CONTENT)
         .read_to_end(&mut content)?;
-    if serde_json::from_slice::<Version>(&content)?.version > VERSION {
+    if serde_json::from_slice::<Version>(&content)?.version > newest {
         return Err(PackageError::TooNew);
     }
     Ok(serde_json::from_slice(&content)?)
@@ -214,7 +221,7 @@ impl SongPackage {
     /// for the main thread.
     pub fn read(path: &Path, audio_dir: &Path) -> Result<Self, PackageError> {
         let mut zip = ZipArchive::new(BufReader::new(File::open(path)?))?;
-        let mut package: Self = read_content(&mut zip, CONTENT)?;
+        let mut package: Self = read_content(&mut zip, CONTENT, VERSION)?;
         package
             .song
             .validate()
@@ -498,5 +505,23 @@ mod tests {
             .write(&song)
             .unwrap();
         assert!(read_backup(&song, &songs).is_err());
+    }
+
+    #[test]
+    fn older_programs_refuse_a_backup_with_zones_they_do_not_know() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut project, _) = sample(dir.path());
+        let file = dir.path().join("alles.olbackup");
+        let version = |project: &Project| {
+            write_backup(project.clone(), &file).unwrap();
+            assert_eq!(&read_backup(&file, dir.path()).unwrap(), project);
+            let mut zip = ZipArchive::new(BufReader::new(File::open(&file).unwrap())).unwrap();
+            let old = read_content::<Version>(&mut zip, LIBRARY, 1);
+            old.map(|v| v.version)
+        };
+        assert_eq!(version(&project).unwrap(), 1, "still open to them");
+        let zone = core_model::RoomZone::new("Publikum");
+        project.room_zones.insert(zone.id, zone);
+        assert!(matches!(version(&project), Err(PackageError::TooNew)));
     }
 }

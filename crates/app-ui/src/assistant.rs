@@ -153,6 +153,18 @@ impl Session {
         match step {
             Step::Answer(answer) => Ok(answer),
             Step::Edit(command, answer) => {
+                // Where the lasers stand decides what is dark. While there is light
+                // only somebody who can see it may change that.
+                if moves_lasers(&command)
+                    && !self.project().room_zones.is_empty()
+                    && self.control().rig.engine.is_armed()
+                {
+                    return Err(
+                        "The lasers are armed and there are zones in the room that no beam \
+                                may cross. Lasers can only be moved while it is dark."
+                            .into(),
+                    );
+                }
                 self.commit_draft();
                 self.try_run(command).map_err(|e| e.to_string())?;
                 Ok(answer)
@@ -193,6 +205,14 @@ impl Session {
                 Err("this tool is answered elsewhere".into())
             }
         }
+    }
+}
+
+fn moves_lasers(command: &Command) -> bool {
+    match command {
+        Command::PutLaser(_) | Command::RemoveLaser(_) => true,
+        Command::Batch(commands) => commands.iter().any(moves_lasers),
+        _ => false,
     }
 }
 
@@ -360,6 +380,35 @@ mod tests {
         assert!(!file.exists());
         assert!(call(&mut session, &file, "create_shape", new).is_err());
         assert!(!named(&session));
+    }
+
+    #[test]
+    fn assistant_cannot_move_lasers_past_a_zone_while_they_are_armed() {
+        let dir = tempfile::tempdir().unwrap();
+        let library = dir.path().join("library.sqlite");
+        let file = address_file(&library);
+        let mut session = Session::open(&library);
+        session.execute(Command::AllowAssistant(true));
+        session.poll();
+        let place = json!({"lasers": [{"name": "A"}]});
+        session.control().rig.engine.arm();
+        call(&mut session, &file, "place_lasers", place.clone()).unwrap();
+        let laser = *session.project().lasers.keys().next().unwrap();
+        let zone = core_model::RoomZone::new("Publikum");
+        session.execute(Command::PutRoomZone(zone));
+        for (tool, arguments) in [
+            ("place_lasers", place),
+            ("place_laser", json!({"laser_id": laser, "tilt": 10})),
+            ("remove_laser", json!({"laser_id": laser})),
+        ] {
+            let refused = call(&mut session, &file, tool, arguments.clone());
+            assert!(refused.unwrap_err().contains("armed"), "{tool}");
+        }
+        assert!(session.control().rig.engine.is_armed(), "the show goes on");
+        session.control().rig.engine.blackout();
+        let remove = json!({"laser_id": laser});
+        call(&mut session, &file, "remove_laser", remove).unwrap();
+        assert!(session.project().lasers.is_empty());
     }
 
     #[test]

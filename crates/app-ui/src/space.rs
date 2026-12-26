@@ -1,10 +1,14 @@
 //! The venue in 3D: where the lasers stand, what they hang on, and their beams in
 //! the air. Shows the same frames as the flat previews and never sends anything.
 
+pub(crate) mod room_zones;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::{Add, Mul, RangeInclusive, Sub};
 
-use core_model::{Command, InterfaceId, LaserId, PlacedLaser, Point, Position, ScannerProfile};
+use core_model::{
+    Command, InterfaceId, LaserId, PlacedLaser, Point, Position, RoomZone, ScannerProfile,
+};
 use eframe::egui::epaint::{Mesh, Vertex, WHITE_UV};
 use eframe::egui::{
     self, Align2, Button, Color32, ComboBox, CursorIcon, DragValue, FontId, Key, Modifiers,
@@ -323,18 +327,10 @@ fn add_line(mesh: &mut Mesh, lens: &Lens, ends: [Corner; 2], width: f32, color: 
     }
 }
 
-/// Where a laser sends the light for a point of the picture. The mirrors turn by
-/// an angle, so the edge of the picture is half the spread away from its middle.
+/// Where a laser sends the light for a point of the picture.
 fn direction(laser: &PlacedLaser, p: Point) -> V3 {
-    let half = (laser.spread / 2.0).to_radians();
-    // Right in the picture is right for the laser, and left for who faces it.
-    let (x, y, z) = (-(p.x * half).tan(), (p.y * half).tan(), 1.0);
-    let (sin, cos) = laser.roll.to_radians().sin_cos();
-    let (x, y) = (x * cos - y * sin, x * sin + y * cos);
-    let (sin, cos) = laser.tilt.to_radians().sin_cos();
-    let (y, z) = (y * cos + z * sin, z * cos - y * sin);
-    let (sin, cos) = laser.pan.to_radians().sin_cos();
-    v3(x * cos + z * sin, y, z * cos - x * sin).normalized()
+    let [x, y, z] = laser.direction(p);
+    v3(x, y, z).normalized()
 }
 
 /// Where a beam ends: on the floor, or where it is too faint to be seen.
@@ -420,6 +416,8 @@ pub(crate) struct Venue<'a> {
     pub dimmed: bool,
     /// Names of the lasers and where the audience is.
     pub labels: bool,
+    /// Those that are to be seen. The others count nevertheless.
+    pub zones: &'a [RoomZone],
 }
 
 impl Venue<'_> {
@@ -463,6 +461,7 @@ pub struct Space {
     pub(crate) open: bool,
     /// Whether anything is written in the picture.
     pub(crate) labels: bool,
+    pub(crate) zones: room_zones::ZoneView,
     camera: Camera,
     /// Where the picture is in the window.
     shown: Rect,
@@ -488,6 +487,7 @@ impl Default for Space {
         Self {
             open: false,
             labels: true,
+            zones: Default::default(),
             camera: VIEWS[0].1,
             shown: Rect::NOTHING,
             selected: BTreeSet::new(),
@@ -522,12 +522,12 @@ fn selects_more(ui: &Ui) -> bool {
     ui.input(|i| i.modifiers.shift || i.modifiers.command)
 }
 
-/// Where a laser goes that is dragged with the mouse: over the floor at its
+/// Where something goes that is dragged with the mouse: over the floor at its
 /// height, or up and down.
-fn dragged(lens: &Lens, held: &Held, to: Pos2, upwards: bool) -> Position {
-    let start = V3::from(held.laser.position);
+fn dragged(lens: &Lens, start: Position, from: Pos2, to: Pos2, upwards: bool) -> Position {
+    let start = V3::from(start);
     let depth = (start - lens.eye).dot(lens.forward).max(1.0);
-    let (from, to) = (lens.ray(held.from), lens.ray(to));
+    let (from, to) = (lens.ray(from), lens.ray(to));
     // At the depth of the laser, for looks from the side.
     let beside = |ray: V3| ray * (depth / ray.dot(lens.forward));
     let shift = beside(to) - beside(from);
@@ -663,6 +663,7 @@ impl App {
                 ui.separator();
                 ui.toggle_value(&mut self.space.labels, "Beschriftungen")
                     .on_hover_text("Namen der Laser und Hinweise im Bild zeigen");
+                self.zones_switch(ui);
             }
         });
     }
@@ -676,6 +677,7 @@ impl App {
         let locked = self.session.show_mode();
         self.move_things(ui, &response, if locked { &[] } else { &lasers });
         let lasers = self.lasers();
+        let zones = self.shown_zones();
         let lens = self.space.camera.lens(rect);
 
         let mut armed = true;
@@ -700,8 +702,12 @@ impl App {
             frames: &frames,
             dimmed: !armed,
             labels: self.space.labels,
+            zones: &zones,
         };
         venue.draw_floor(&painter, &lens);
+        venue.draw_zones(&painter, &lens, |id| {
+            !locked && self.space.zones.is_selected(id)
+        });
         venue.draw_light(&painter, &lens);
         venue.draw_housings(&painter, &lens, |id| {
             !locked && self.space.selected.contains(&id)
@@ -762,6 +768,9 @@ impl App {
     fn move_things(&mut self, ui: &Ui, response: &Response, lasers: &[PlacedLaser]) {
         let rect = response.rect;
         let lens = self.space.camera.lens(rect);
+        if self.move_zones(ui, response, &lens, lasers) {
+            return;
+        }
         let near = |p: Pos2| {
             let away = |l: &PlacedLaser| Some(lens.point(l.position.into())?.distance(p));
             let all = lasers.iter().filter_map(|l| Some((away(l)?, l)));
@@ -814,7 +823,8 @@ impl App {
         if response.dragged_by(PointerButton::Primary) {
             if let Some(held) = &self.space.held {
                 if let Some(to) = response.interact_pointer_pos() {
-                    let moved = held.moved(dragged(&lens, held, to, shift));
+                    let moved =
+                        held.moved(dragged(&lens, held.laser.position, held.from, to, shift));
                     self.edit_lasers(moved);
                 }
             } else if self.space.frame_from.is_none() {
@@ -1040,7 +1050,10 @@ fn laser_form(ui: &mut Ui, lasers: &mut [PlacedLaser], interfaces: &[(InterfaceI
             });
         });
     }
-    ui.weak("Aus Sicht des Publikums. Das ändert nur die 3D-Ansicht, nicht die Ausgabe.");
+    ui.weak(
+        "Aus Sicht des Publikums. Gibt es Sperrzonen im Raum, bestimmen Platz und Winkel \
+         auch, wo der Laser dunkel bleibt.",
+    );
 }
 
 /// A control for one value of all lasers. It shows the middle between the
@@ -1179,7 +1192,7 @@ fn draw_name(painter: &Painter, lens: &Lens, laser: &PlacedLaser, selected: bool
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
 
     use super::*;
@@ -1399,7 +1412,7 @@ mod tests {
         assert!(camera.lens(rect).forward.y > 0.99);
     }
 
-    fn drag(h: &mut Harness<'_, App>, from: Pos2, to: Pos2, modifiers: Modifiers) {
+    pub(crate) fn drag(h: &mut Harness<'_, App>, from: Pos2, to: Pos2, modifiers: Modifiers) {
         h.event(egui::Event::ModifiersChanged(modifiers));
         h.drag_at(from);
         h.step();

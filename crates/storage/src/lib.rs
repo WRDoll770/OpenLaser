@@ -51,13 +51,18 @@ const MIGRATIONS: &[&str] = &[
     "",
     // Songs have dimmer curves. Without them the lasers would be brighter.
     "",
+    // A program that does not know these zones would send light into them.
+    "
+    CREATE TABLE room_zones    (id TEXT PRIMARY KEY, name TEXT NOT NULL, data TEXT NOT NULL);
+",
 ];
 
-const TABLES: [&str; 6] = [
+const TABLES: [&str; 7] = [
     "songs",
     "shapes",
     "interfaces",
     "lasers",
+    "room_zones",
     "midi_bindings",
     "settings",
 ];
@@ -230,6 +235,7 @@ fn parse(rows: &Rows) -> Result<Project, StorageError> {
         "songs",
         "interfaces",
         "lasers",
+        "room_zones",
         "midi_bindings",
         "settings",
     ] {
@@ -240,6 +246,7 @@ fn parse(rows: &Rows) -> Result<Project, StorageError> {
                     "songs" => Command::PutSong(serde_json::from_str(data)?),
                     "interfaces" => Command::PutInterface(serde_json::from_str(data)?),
                     "lasers" => Command::PutLaser(serde_json::from_str(data)?),
+                    "room_zones" => Command::PutRoomZone(serde_json::from_str(data)?),
                     "settings" if id == "midi" => {
                         Command::PutMidiSettings(serde_json::from_str(data)?)
                     }
@@ -281,6 +288,13 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
             (laser.name.clone(), data),
         );
     }
+    for zone in project.room_zones.values() {
+        let data = serde_json::to_string(zone)?;
+        rows.insert(
+            ("room_zones", zone.id.0.to_string()),
+            (zone.name.clone(), data),
+        );
+    }
     for binding in &project.midi_bindings {
         // Zero-padded, so that they load in the order of channel and note.
         let id = format!("{:02}-{:03}", binding.channel, binding.note);
@@ -300,7 +314,7 @@ fn rows(project: &Project) -> Result<Rows, StorageError> {
 mod tests {
     use core_model::{
         Color, CurvePoint, Geometry, InterfaceConfig, LaserCue, MidiBinding, MidiSettings,
-        PlacedLaser, Point, SafetyZone, Shape, ShowAction, Song, TempoMap, VectorPath,
+        PlacedLaser, Point, RoomZone, SafetyZone, Shape, ShowAction, Song, TempoMap, VectorPath,
     };
     use tempfile::TempDir;
 
@@ -346,6 +360,7 @@ mod tests {
                 Command::PutSong(Box::new(song)),
                 Command::PutLaser(PlacedLaser::new("Turm links", Some(interface.id))),
                 Command::PutInterface(interface),
+                Command::PutRoomZone(RoomZone::new("Publikum")),
                 Command::PutMidiBinding(MidiBinding {
                     channel: 0,
                     note: 9,
@@ -391,9 +406,13 @@ mod tests {
         let (_dir, path, mut project) = saved_library();
         Connection::open(&path)
             .unwrap()
-            .execute_batch("DROP TABLE lasers; DROP TABLE login; PRAGMA user_version = 2;")
+            .execute_batch(
+                "DROP TABLE lasers; DROP TABLE login; DROP TABLE room_zones;
+                 PRAGMA user_version = 2;",
+            )
             .unwrap();
         project.lasers.clear();
+        project.room_zones.clear();
         assert_eq!(load(&path), project);
         // And from then on it can hold them.
         project = sample();
@@ -413,10 +432,12 @@ mod tests {
             .execute_batch(
                 "UPDATE songs SET data = json_remove(data, '$.mix_grid');
                  DROP TABLE login;
+                 DROP TABLE room_zones;
                  PRAGMA user_version = 3;",
             )
             .unwrap();
         project.songs.values_mut().next().unwrap().mix_grid = None;
+        project.room_zones.clear();
         assert_eq!(load(&path), project);
         // Now older versions of the program refuse it.
         let version =
@@ -428,11 +449,12 @@ mod tests {
 
     #[test]
     fn login_stays_until_it_is_removed() {
-        let (_dir, path, project) = saved_library();
+        let (_dir, path, mut project) = saved_library();
+        project.room_zones.clear();
         // From before there was a login.
         Connection::open(&path)
             .unwrap()
-            .execute_batch("DROP TABLE login; PRAGMA user_version = 4;")
+            .execute_batch("DROP TABLE login; DROP TABLE room_zones; PRAGMA user_version = 4;")
             .unwrap();
         let mut store = Store::open(&path).unwrap().0;
         assert_eq!(store.login().unwrap(), None);
