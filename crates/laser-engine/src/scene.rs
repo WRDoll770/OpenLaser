@@ -77,12 +77,14 @@ impl Scene {
     }
 
     /// How bright the interface is at `now_s` according to the song, from 0 to 1.
-    /// Without a running song nothing is dimmed. Allocation-free.
+    /// While the song is paused, the value where it stands holds, so that live shapes
+    /// do not suddenly get bright. Without a song nothing is dimmed. Allocation-free.
     pub fn dimmer(&self, now_s: f64, id: InterfaceId) -> f32 {
-        let time_s = self.transport.song_time(now_s);
+        let transport = &self.transport;
+        let time_s = transport.song_time(now_s).unwrap_or(transport.song_s);
         let mut dimmers = self.show.dimmers.iter();
         let curve = dimmers.find(|(interface, _)| *interface == id);
-        let value = time_s.zip(curve).and_then(|(s, (_, c))| curve_at(c, s));
+        let value = curve.and_then(|(_, c)| curve_at(c, time_s));
         value.unwrap_or(1.0)
     }
 

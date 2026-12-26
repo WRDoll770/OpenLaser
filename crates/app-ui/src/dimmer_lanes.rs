@@ -58,7 +58,7 @@ impl App {
         };
         ui.toggle_value(&mut self.dimmers.open, text).on_hover_text(
             "Zeigt für jedes Interface eine Kurve, wie hell es im Lauf des Songs ist. Sie gilt \
-             für alles, was es zeigt, solange der Song läuft.",
+             für alles, was es zeigt. Bei Pause gilt der Wert an der Abspielposition.",
         );
         if open {
             ui.weak("Doppelklick: Punkt setzen. Rechtsklick: Punkt löschen.");

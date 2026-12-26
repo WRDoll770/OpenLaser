@@ -352,7 +352,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         tool(
             "set_dimmer",
             "Sets how bright one interface is in the course of a song, or of a finished mix. It \
-             applies to all that the interface shows while the song runs. points is the whole \
+             applies to all that the interface shows, and holds while the song is paused. points is the whole \
              curve and replaces the old one, which get_song_analysis tells under dimmers.",
             object(
                 json!({

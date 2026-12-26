@@ -421,6 +421,40 @@ mod tests {
     }
 
     #[test]
+    fn dimmer_holds_while_the_song_is_paused() {
+        let config = InterfaceConfig::new("i");
+        // From dark to full between 1 s and 2 s.
+        let points = [(2.0, 0.0), (4.0, 1.0)].map(|(beat, value)| CurvePoint { beat, value });
+        let dimmed = |song: Song| song.with_dimmer(config.id, points.into());
+        let level = |show: Arc<Show>, song_s: f64| {
+            let mut rig = Rig::new(config.clone());
+            rig.tx.push(Message::Show(show)).unwrap();
+            let paused = Transport {
+                song_s,
+                ..Transport::default()
+            };
+            rig.tx.push(Message::Transport(paused)).unwrap();
+            let live = LiveShape {
+                shape: Arc::new(circle()),
+                effects: core_model::Effects::default(),
+                on_s: 0.0,
+                off_s: None,
+            };
+            rig.tx.push(Message::LiveOn(0, live)).unwrap();
+            rig.run_until(0.3);
+            let frames = rig.device.frames();
+            let levels = frames.last().unwrap().points.iter();
+            levels.map(|p| p.color.level()).fold(0.0, f32::max)
+        };
+        let full = level(show(Targets::All), 1.25);
+        assert!(full > 0.0);
+        for (song_s, share) in [(0.0, 0.0), (1.25, 0.25), (3.0, 1.0)] {
+            let part = level(show_with(Targets::All, dimmed), song_s) / full;
+            assert!((part - share).abs() < 0.01, "{song_s}: {part}");
+        }
+    }
+
+    #[test]
     fn pause_and_blackout_go_dark() {
         let show = show(Targets::All);
         let mut rig = Rig::new(InterfaceConfig::new("i"));

@@ -6,7 +6,7 @@ use crate::{
 
 /// How bright one interface is in the course of a song, from 0 to 1, with straight
 /// lines between the points. In front of the first and behind the last it stands
-/// still. Applies to all that the interface shows while the song runs.
+/// still. Applies to all that the interface shows while the song is loaded.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DimmerCurve {
     pub interface: InterfaceId,
