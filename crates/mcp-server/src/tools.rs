@@ -179,7 +179,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         "items": {
             "type": "object",
             "properties": {
-                "song_id": id("From list_songs, not a mix."),
+                "song_id": id("From list_songs. It can be a mix as well."),
                 "at_beat": {
                     "type": "number",
                     "description": "Where it begins, in beats of the song it lies over.",
@@ -220,7 +220,7 @@ pub(crate) fn tools() -> Vec<Tool> {
         "items": {
             "type": "object",
             "properties": {
-                "song_id": id("From list_songs. A mix cannot be part of another mix."),
+                "song_id": id("From list_songs. It can be a mix as well, but not one that contains this mix."),
                 "from_beat": {
                     "type": "number",
                     "description": "Where the song is cut at its beginning, in beats of the song. Without this: at its first bar.",
@@ -277,7 +277,8 @@ pub(crate) fn tools() -> Vec<Tool> {
     let mut all = vec![
         tool(
             "list_songs",
-            "All songs and mixes of the library.",
+            "All songs and mixes of the library. listed_under tells where the user sees them. Only \
+             those with is_mix can be given to edit_mix.",
             object(json!({}), &[]),
             true,
         ),
@@ -813,7 +814,7 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
     Ok(match tool {
         "list_songs" => {
             let Nothing {} = read(arguments)?;
-            let songs = project.songs.values().map(song_line);
+            let songs = project.songs.values().map(|s| song_line(project, s));
             Step::Answer(json!({"songs": songs.collect::<Vec<_>>()}))
         }
         "get_song_analysis" => {
@@ -1010,6 +1011,10 @@ fn clean_title(given: &str) -> Result<String, String> {
     }
 }
 
+fn contains_itself(song: &Song) -> String {
+    format!("{} is this mix or contains it", song.title)
+}
+
 fn arrange(
     project: &Project,
     edits: Option<SongId>,
@@ -1022,8 +1027,8 @@ fn arrange(
     }
     for part in &songs {
         let song = song(project, part.song_id)?;
-        if song.mix.is_some() {
-            return Err(format!("{} is a mix and cannot be part of one", song.title));
+        if edits.is_some_and(|mix| project.plays(song.id, mix)) {
+            return Err(contains_itself(song));
         }
         if !(0.0..=MixPart::MAX_VOLUME).contains(&part.volume) {
             return Err(format!(
@@ -1039,11 +1044,8 @@ fn arrange(
         }
         for layer in &part.layers {
             let above = self::song(project, layer.song_id)?;
-            if above.mix.is_some() {
-                return Err(format!(
-                    "{} is a mix and cannot lie over a song",
-                    above.title
-                ));
+            if edits.is_some_and(|mix| project.plays(above.id, mix)) {
+                return Err(contains_itself(above));
             }
         }
     }
@@ -1218,7 +1220,7 @@ fn bar_lines(map: &TempoMap) -> Value {
     map.meters().iter().map(line).collect()
 }
 
-fn song_line(song: &Song) -> Value {
+fn song_line(project: &Project, song: &Song) -> Value {
     json!({
         "id": song.id,
         "title": song.title,
@@ -1227,6 +1229,7 @@ fn song_line(song: &Song) -> Value {
         "bpm_at_start": song.tempo_map.as_ref().map(|m| m.bpm_at(0.0)),
         "cues": song.cues.len(),
         "is_mix": song.mix.is_some(),
+        "listed_under": project.shelf_of(song),
         "analysis": song.analysis,
     })
 }
@@ -1248,7 +1251,7 @@ fn cue_line(cue: &LaserCue) -> Value {
 }
 
 fn song_details(project: &Project, song: &Song) -> Value {
-    let mut answer = song_line(song);
+    let mut answer = song_line(project, song);
     if let Some(map) = &song.tempo_map {
         // The tempo between two markers is constant.
         let markers = map.markers().iter();
@@ -1454,9 +1457,15 @@ pub(crate) mod tests {
                 "title",
             ),
             (
-                "create_mix",
-                json!({"title": "x", "songs": [{"song_id": mix}]}),
-                "is a mix",
+                "edit_mix",
+                json!({"song_id": mix, "songs": [{"song_id": song}, {"song_id": mix}]}),
+                "contains it",
+            ),
+            (
+                "edit_mix",
+                json!({"song_id": mix, "songs": [{"song_id": song, "layers": [
+                    {"song_id": mix, "at_beat": 0, "from_beat": 0, "length_beats": 4}]}]}),
+                "contains it",
             ),
             (
                 "create_mix",
@@ -1639,8 +1648,10 @@ pub(crate) mod tests {
         assert_eq!((layer.song_id, layer.at_beat, layer.pace), (b, 8.0, 0.5));
         assert!(layer.stems.iter().eq([core_model::Stem::Other]));
         let within = json!([{"song_id": m, "at_beat": 0, "from_beat": 0, "length_beats": 4}]);
-        let wrong = json!({"title": "X", "songs": [{"song_id": a, "layers": within}]});
-        assert!(plan(h.project(), "create_mix", wrong).is_err());
+        // Another mix may play this one, also over a song.
+        let new =
+            json!({"title": "X", "songs": [{"song_id": m}, {"song_id": a, "layers": within}]});
+        assert!(plan(h.project(), "create_mix", new).is_ok());
 
         // Another tempo, once with the key and once like a record.
         let slower = json!([{"song_id": a, "speed": 0.8}]);

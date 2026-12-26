@@ -3,7 +3,8 @@
 use analysis_offline::Transition;
 use audio_engine::{DeckState, PlayerStatus, StemPlay};
 use core_model::{
-    Command, Mix, MixLayer, MixPart, ModelError, ShowAction, Song, SongId, Stem, StemSet, TempoMap,
+    Command, Mix, MixLayer, MixPart, ModelError, Shelf, ShowAction, Song, SongId, Stem, StemSet,
+    TempoMap,
 };
 use eframe::egui::{
     self, Button, ComboBox, DragValue, ProgressBar, Rect, RichText, ScrollArea, Sense, TextEdit,
@@ -12,7 +13,7 @@ use eframe::egui::{
 
 use crate::mix_cuts::{Copied, Cut, Piece, Places, percent, remove, tracks};
 use crate::mix_lanes::{LANE, Lane, Plan, RULER, Tracks, Window, fits, lane_rect};
-use crate::player::clock;
+use crate::player::{clock, shelf_name};
 use crate::ui::App;
 
 /// In bars.
@@ -696,8 +697,15 @@ impl App {
             return;
         };
         let row = |part: &MixPart| {
-            let map = songs.get(&part.song)?.tempo_map.as_ref()?;
-            Some(Row::from_part(part, map))
+            let source = songs.get(&part.song)?;
+            let map = source.tempo_map.as_ref()?;
+            let mut row = Row::from_part(part, map);
+            // A mix in it may have become shorter.
+            let end = song_end(source.duration_s, map);
+            if source.mix.is_some() && row.from + 1.0 <= end {
+                row.to = row.to.min(end);
+            }
+            Some(row)
         };
         let mut rows: Vec<_> = mix.parts.iter().filter_map(row).collect();
         for row in &mut rows {
@@ -1090,31 +1098,47 @@ impl App {
         })
     }
 
+    /// What the mix in the window can be made of, with its tempo: everything but itself
+    /// and the mixes that contain it.
+    pub(crate) fn mixable(&self) -> impl Iterator<Item = (Shelf, Vec<(&Song, &TempoMap)>)> {
+        let project = self.session.project();
+        let fits = |song: &Song| {
+            self.mixes
+                .edits
+                .is_none_or(|mix| !project.plays(song.id, mix))
+        };
+        let shelves = Shelf::ALL.map(|shelf| {
+            let songs = project.on_shelf(shelf).into_iter().filter(|s| fits(s));
+            let songs = songs.filter_map(|s| Some((s, s.tempo_map.as_ref()?)));
+            (shelf, songs.collect::<Vec<_>>())
+        });
+        shelves.into_iter().filter(|(_, songs)| !songs.is_empty())
+    }
+
     fn add_song(&mut self, ui: &mut Ui) {
-        let songs = self.session.project().songs.values();
-        // A mix within a mix would follow no change of its songs.
-        let mut songs: Vec<_> = songs
-            .filter(|s| s.mix.is_none())
-            .filter_map(|s| Some((s, s.tempo_map.as_ref()?)))
-            .collect();
-        songs.sort_by(|a, b| a.0.title.cmp(&b.0.title));
+        let mut chosen = None;
         ComboBox::from_id_salt("add to mix")
-            .selected_text("+ Song hinzufügen")
+            .selected_text("+ Song oder Mix hinzufügen")
             .width(200.0)
             .show_ui(ui, |ui| {
-                for (song, map) in songs {
-                    if ui.selectable_label(false, &song.title).clicked() {
-                        let mut row = Row::whole(song, map);
-                        // Short songs get by with a shorter transition.
-                        let before = self.mixes.rows.last().map_or(row.to, |r| r.to - r.from);
-                        row.overlap = row.overlap.min(half(before.min(row.to)));
-                        let before = self.mixes.rows.clone();
-                        self.mixes.rows.push(row);
-                        self.mixes.remember(before);
-                        self.mixes.window.show_all();
+                for (shelf, songs) in self.mixable() {
+                    ui.weak(shelf_name(shelf));
+                    for (song, map) in songs {
+                        if ui.selectable_label(false, &song.title).clicked() {
+                            chosen = Some(Row::whole(song, map));
+                        }
                     }
                 }
             });
+        if let Some(mut row) = chosen {
+            // Short songs get by with a shorter transition.
+            let before = self.mixes.rows.last().map_or(row.to, |r| r.to - r.from);
+            row.overlap = row.overlap.min(half(before.min(row.to)));
+            let before = self.mixes.rows.clone();
+            self.mixes.rows.push(row);
+            self.mixes.remember(before);
+            self.mixes.window.show_all();
+        }
     }
 }
 
@@ -1615,5 +1639,90 @@ mod tests {
         assert!(old.exists());
         h.state_mut().session = Session::open(&dir.path().join("library.sqlite"));
         assert!(!old.exists() && new.exists());
+    }
+
+    #[test]
+    fn mixes_have_their_own_place_and_can_be_mixed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut h = harness();
+        h.state_mut().session = Session::open(&dir.path().join("library.sqlite"));
+        let files: Vec<_> = ["A.wav", "B.wav", "Fertig.wav"]
+            .map(|n| dir.path().join(n))
+            .into();
+        files.iter().for_each(|f| write_clicks(f));
+        h.state_mut().session.import(files);
+        wait(&mut h, |app| {
+            let songs = &app.session.project().songs;
+            songs.len() == 3 && app.session.analyses_left() == 0
+        });
+        h.run_steps(2);
+        assert!(h.query_by_label("Songs (3)").is_some());
+        assert!(h.query_by_label("Noch keine Mixe").is_some());
+        // A finished mix that was imported as a file.
+        let role = egui::accesskit::Role::Button;
+        h.get_by_role_and_label(role, "Fertig").click_secondary();
+        h.run_steps(3);
+        click(&mut h, "Zu den Mixen verschieben");
+        assert!(h.query_by_label("Songs (2)").is_some());
+        assert!(h.query_by_label("Mixe (1)").is_some());
+
+        let make = |h: &mut Harness<'_, App>, titles: [&str; 2], button| {
+            for title in titles {
+                h.get_by_value("+ Song oder Mix hinzufügen").click();
+                h.run_steps(3);
+                // The list lies over the window and comes last.
+                let entries = h.get_all_by_role_and_label(role, title);
+                entries.last().unwrap().click();
+                h.run_steps(3);
+            }
+            click(h, button);
+            wait(h, |app| app.session.mix_progress().is_none());
+            assert_eq!(h.state().session.error, None);
+        };
+        click(&mut h, "+ Mix erstellen");
+        make(&mut h, ["A", "B"], "Mix erstellen");
+        h.state_mut().mixes.title = "Großer Mix".into();
+        h.state_mut().mixes.edits = None;
+        h.state_mut().mixes.rows.clear();
+        h.run_steps(2);
+        make(&mut h, ["Mix 1", "A"], "Mix erstellen");
+        h.run_steps(2);
+        assert!(h.query_by_label("Mixe (3)").is_some());
+        let (inner, outer) = (song(&h, "Mix 1").clone(), song(&h, "Großer Mix").clone());
+        assert!(outer.duration_s > inner.duration_s + 5.0);
+        assert!(h.state().session.project().plays(outer.id, inner.id));
+
+        // The inner mix is not offered what contains it.
+        h.state_mut().edit_mix(inner.id);
+        let offered = |h: &Harness<'_, App>| -> Vec<String> {
+            let songs = h.state().mixable().flat_map(|(_, songs)| songs);
+            songs.map(|(song, _)| song.title.clone()).collect()
+        };
+        assert_eq!(offered(&h), ["A", "B", "Fertig"]);
+        // It gets shorter. The one around it follows as soon as it is changed.
+        h.state_mut().mixes.rows[1].to = 16.0;
+        h.run_steps(2);
+        click(&mut h, "Mix neu rechnen");
+        wait(&mut h, |app| app.session.mix_progress().is_none());
+        assert_eq!(h.state().session.error, None);
+        h.state_mut().edit_mix(outer.id);
+        h.run_steps(2);
+        click(&mut h, "Mix neu rechnen");
+        wait(&mut h, |app| app.session.mix_progress().is_none());
+        assert_eq!(h.state().session.error, None);
+        let lost = inner.duration_s - song(&h, "Mix 1").duration_s;
+        let less = outer.duration_s - song(&h, "Großer Mix").duration_s;
+        assert!(lost > 5.0 && (lost - less).abs() < 2.1, "{lost} {less}");
+
+        // Moved by hand, it stays there when it is computed again.
+        let mut moved = song(&h, "Mix 1").clone();
+        moved.shelf = Some(Shelf::Songs);
+        let put = Command::PutSong(Box::new(moved));
+        h.state_mut().session.execute(put);
+        h.state_mut().edit_mix(inner.id);
+        h.run_steps(2);
+        click(&mut h, "Mix neu rechnen");
+        wait(&mut h, |app| app.session.mix_progress().is_none());
+        assert_eq!(song(&h, "Mix 1").shelf, Some(Shelf::Songs));
     }
 }

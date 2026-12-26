@@ -97,6 +97,11 @@ impl Project {
                     self.require_shape(cue.shape)?;
                 }
                 let id = song.id;
+                crate::ensure(
+                    !song.sources().any(|source| self.plays(source, id)),
+                    "mix",
+                    "it would contain itself",
+                )?;
                 match self.songs.insert(id, *song) {
                     Some(old) => Command::PutSong(Box::new(old)),
                     None => Command::RemoveSong(id),

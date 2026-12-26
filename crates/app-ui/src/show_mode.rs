@@ -2,11 +2,12 @@
 //! so that nobody changes it by accident.
 
 use audio_engine::DeckState;
-use core_model::ShowAction;
+use core_model::{Shelf, ShowAction, SongId};
 use eframe::egui::{
     self, Align, Button, Color32, Layout, Panel, RichText, ScrollArea, Sense, Ui, Vec2, pos2,
 };
 
+use crate::player::shelf_name;
 use crate::ui::App;
 
 /// How long the button has to be held to unlock, so that a stray click does not.
@@ -74,13 +75,21 @@ impl App {
     }
 
     fn show_songs(&mut self, ui: &mut Ui) {
-        ui.heading("Songs");
-        let songs = self.session.project().songs.values();
-        let mut songs: Vec<_> = songs.map(|s| (s.title.clone(), s.id)).collect();
-        songs.sort();
+        for shelf in Shelf::ALL {
+            let songs = self.titles(shelf);
+            if songs.is_empty() {
+                continue;
+            }
+            ui.heading(shelf_name(shelf));
+            self.show_shelf(ui, songs);
+            ui.add_space(12.0);
+        }
+    }
+
+    fn show_shelf(&mut self, ui: &mut Ui, songs: Vec<(SongId, String)>) {
         let status = self.player_status();
         let playing = status.state == DeckState::Playing;
-        for (title, id) in songs {
+        for (id, title) in songs {
             let row = Vec2::new(ui.available_width(), 44.0);
             ui.allocate_ui_with_layout(row, Layout::right_to_left(Align::Center), |ui| {
                 self.preload_button(ui, id, &status, 44.0);

@@ -1,8 +1,10 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    CueId, CueOrigin, LaserCue, MeterChange, ModelError, Project, Song, SongId, Stem, StemSet,
-    TempoMap, WarpMarker, ensure,
+    CueId, CueOrigin, LaserCue, MeterChange, ModelError, Project, Shelf, Song, SongId, Stem,
+    StemSet, TempoMap, WarpMarker, ensure,
 };
 
 /// Several songs played into each other. The result is a [`Song`] of its own,
@@ -482,7 +484,63 @@ impl MixPart {
     }
 }
 
+impl Song {
+    /// The songs that a mix is made of, also those that lie over others. The same one
+    /// can come several times.
+    pub fn sources(&self) -> impl Iterator<Item = SongId> {
+        let mixes = self.mix.iter();
+        mixes.flat_map(|mix| {
+            let parts = mix.parts.iter().map(|part| part.song);
+            parts.chain(mix.layers().map(|layer| layer.song))
+        })
+    }
+}
+
 impl Project {
+    /// If `song` is heard in `mix`, also as part of a mix in it, or is the same.
+    pub fn plays(&self, mix: SongId, song: SongId) -> bool {
+        let mut seen = BTreeSet::new();
+        let mut open = vec![mix];
+        while let Some(id) = open.pop() {
+            if id == song {
+                return true;
+            }
+            if seen.insert(id) {
+                open.extend(self.songs.get(&id).into_iter().flat_map(Song::sources));
+            }
+        }
+        false
+    }
+
+    /// The part of the library to which a song belongs. A single piece of a song, such
+    /// as the same song at another tempo, stays beside that song.
+    pub fn shelf_of(&self, song: &Song) -> Shelf {
+        let mut song = song;
+        loop {
+            if let Some(shelf) = song.shelf {
+                return shelf;
+            }
+            let Some(mix) = &song.mix else {
+                return Shelf::Songs;
+            };
+            match mix.parts.as_slice() {
+                [part] if part.layers.is_empty() => match self.songs.get(&part.song) {
+                    Some(source) => song = source,
+                    None => return Shelf::Songs,
+                },
+                _ => return Shelf::Mixes,
+            }
+        }
+    }
+
+    /// Everything in one part of the library, by title.
+    pub fn on_shelf(&self, shelf: Shelf) -> Vec<&Song> {
+        let songs = self.songs.values();
+        let mut songs: Vec<_> = songs.filter(|s| self.shelf_of(s) == shelf).collect();
+        songs.sort_by(|a, b| (&a.title, a.id).cmp(&(&b.title, b.id)));
+        songs
+    }
+
     /// Mixes that contain a song.
     pub fn mixes_with(&self, song: SongId) -> impl Iterator<Item = &Song> {
         let contains = move |mix: &Mix| mix.parts.iter().any(|p| p.song == song);
@@ -520,12 +578,41 @@ impl Project {
             };
             new = cues.with_grid(edited.clone(), true).cues;
         }
+        keep_ids(&mut new, result.cues.iter().map(|c| (c, c.start_beat)));
         result
             .cues
             .retain(|c| c.origin.is_none_or(|o| o.song != song.id));
         result.cues.extend(new);
         result.removed_cues.retain(|c| c.origin.song != song.id);
         Ok(result)
+    }
+}
+
+/// Cues that were computed anew from the same cue of a song keep the id they had in the
+/// `old` mix, given with their present place. Mixes that contain this one know them by it.
+pub(crate) fn keep_ids<'a>(
+    new: &mut [LaserCue],
+    old: impl IntoIterator<Item = (&'a LaserCue, f64)>,
+) {
+    let mut waiting: BTreeMap<_, Vec<usize>> = BTreeMap::new();
+    for (i, cue) in new.iter().enumerate() {
+        if let Some(origin) = cue.origin.filter(|o| !o.edited) {
+            let same = waiting.entry((origin.song, origin.cue)).or_default();
+            same.push(i);
+        }
+    }
+    for (cue, beat) in old {
+        let same = cue
+            .origin
+            .and_then(|o| waiting.get_mut(&(o.song, o.cue)))
+            .filter(|same| !same.is_empty());
+        let Some(same) = same else { continue };
+        // There are several if the mix plays the song more than once.
+        let away = |i: &usize| (new[*i].start_beat - beat).abs();
+        let nearest = (0..same.len()).min_by(|a, b| away(&same[*a]).total_cmp(&away(&same[*b])));
+        if let Some(at) = nearest {
+            new[same.swap_remove(at)].id = cue.id;
+        }
     }
 }
 
@@ -574,7 +661,7 @@ fn fade(position: f64, length: f64) -> PartGain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ShapeId;
+    use crate::{Command, History, ShapeId};
 
     /// 100 s with a "one" at 0.5 s.
     fn song(bpm: f64) -> Song {
@@ -1001,5 +1088,120 @@ mod tests {
         none.tempo_map = None;
         assert!(Mix::of_whole_songs(&[&none], 4).is_err());
         assert!(Mix::new(Vec::new()).validate().is_err());
+    }
+
+    fn mix_of(title: &str, songs: &[&Song]) -> Song {
+        let mix = Mix::of_whole_songs(songs, 4).unwrap();
+        Song {
+            mix: Some(mix),
+            ..Song {
+                title: title.into(),
+                ..song(120.0)
+            }
+        }
+    }
+
+    fn put(history: &mut History, song: &Song) -> Result<(), ModelError> {
+        history.execute(Command::PutSong(Box::new(song.clone())))
+    }
+
+    #[test]
+    fn mixes_can_be_mixed_but_never_contain_themselves() {
+        let (a, b, c) = (song(120.0), song(125.0), song(130.0));
+        let inner = mix_of("Inner", &[&a, &b]);
+        let outer = mix_of("Outer", &[&inner, &c]);
+        let mut h = History::default();
+        // Also in this order, as in a library file.
+        for song in [&outer, &inner, &a, &b, &c] {
+            put(&mut h, song).unwrap();
+        }
+        let project = h.project();
+        assert!(project.plays(outer.id, a.id) && project.plays(outer.id, outer.id));
+        assert!(!project.plays(inner.id, c.id));
+
+        let itself = Song {
+            mix: mix_of("", &[&a, &inner]).mix,
+            ..inner.clone()
+        };
+        assert!(put(&mut h, &itself).is_err());
+        let around = Song {
+            mix: mix_of("", &[&a, &outer]).mix,
+            ..inner.clone()
+        };
+        assert!(put(&mut h, &around).is_err());
+        let mut above = inner.clone();
+        above.mix.as_mut().unwrap().parts[0].layers = vec![MixLayer {
+            song: outer.id,
+            at_beat: 0.0,
+            from_beat: 0.0,
+            length_beats: 4.0,
+            pace: 1.0,
+            volume: 1.0,
+            stems: StemSet::ALL,
+            fade_beats: 0.0,
+        }];
+        assert!(put(&mut h, &above).is_err());
+        assert_eq!(h.project().songs[&inner.id], inner);
+    }
+
+    #[test]
+    fn library_is_split_into_songs_and_mixes() {
+        let (a, b) = (song(120.0), song(125.0));
+        let mix = mix_of("Mix", &[&a, &b]);
+        let faster = mix_of("Faster", &[&a]);
+        let faster_mix = mix_of("Faster mix", &[&mix]);
+        // A finished mix that was imported as a file.
+        let mut file = song(128.0);
+        let mut h = History::default();
+        for song in [&a, &b, &mix, &faster, &faster_mix, &file] {
+            put(&mut h, song).unwrap();
+        }
+        let titles = |h: &History, shelf| -> Vec<String> {
+            let songs = h.project().on_shelf(shelf).into_iter();
+            songs.map(|s| s.title.clone()).collect()
+        };
+        assert_eq!(titles(&h, Shelf::Songs), ["120", "125", "128", "Faster"]);
+        assert_eq!(titles(&h, Shelf::Mixes), ["Faster mix", "Mix"]);
+        file.shelf = Some(Shelf::Mixes);
+        put(&mut h, &file).unwrap();
+        assert_eq!(titles(&h, Shelf::Mixes), ["128", "Faster mix", "Mix"]);
+        h.undo();
+        assert_eq!(titles(&h, Shelf::Mixes), ["Faster mix", "Mix"]);
+    }
+
+    #[test]
+    fn cues_keep_their_ids_when_a_mix_is_computed_again() {
+        let mut a = song(120.0);
+        a.cues = [8.0, 40.0]
+            .map(|beat| LaserCue::new(ShapeId::new(), beat, 4.0))
+            .into();
+        let b = song(120.0);
+        // The first song is heard twice.
+        let songs = [&a, &b, &a];
+        let computed = || {
+            let mut mix = mix_of("Mix", &songs);
+            let recipe = mix.mix.as_ref().unwrap();
+            mix.tempo_map = Some(recipe.tempo_map(&maps(&songs)).unwrap());
+            mix.mix_grid = mix.tempo_map.clone();
+            mix.cues = recipe.cues(&songs);
+            mix
+        };
+        let ids = |song: &Song| -> Vec<_> {
+            let mut cues: Vec<_> = song.cues.iter().map(|c| (c.start_beat, c.id)).collect();
+            cues.sort_by(|a, b| a.0.total_cmp(&b.0));
+            cues.into_iter().map(|c| c.1).collect()
+        };
+        let (old, new) = (computed(), computed());
+        assert_eq!(old.cues.len(), 4);
+        assert_ne!(ids(&old), ids(&new));
+        assert_eq!(ids(&new.with_edits_of(&old, None)), ids(&old));
+
+        let songs = [&a, &b, &old].map(|song| (song.id, song.clone()));
+        let project = Project {
+            songs: songs.into(),
+            ..Project::default()
+        };
+        let passed_on = project.mix_with_cues_of(old.id, a.id).unwrap();
+        assert_eq!(ids(&passed_on), ids(&old));
     }
 }

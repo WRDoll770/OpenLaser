@@ -3,7 +3,7 @@
 
 use crate::{
     CueOrigin, LaserCue, MeterChange, Mix, MixPart, ModelError, RemovedCue, Song, SongId, TempoMap,
-    WarpMarker,
+    WarpMarker, mix::keep_ids,
 };
 
 /// Beats closer than this are the same, or lie on the grid.
@@ -166,6 +166,9 @@ impl Song {
                 self.drop_nearest(origin, cue.start_beat);
             }
         }
+        let computed = old.cues.iter();
+        let computed = computed.filter(|cue| cue.origin.is_some_and(|o| !o.edited));
+        keep_ids(&mut self.cues, computed.map(|c| (c, place(c.start_beat))));
         self.cues.extend(by_hand);
         self
     }

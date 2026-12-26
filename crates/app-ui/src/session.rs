@@ -632,6 +632,7 @@ impl Session {
                 // What was entered for the mix is not part of its recipe.
                 if let Some(old) = self.project().songs.get(&song.id) {
                     song.artist.clone_from(&old.artist);
+                    song.shelf = old.shelf;
                     song.timecode_start_s = old.timecode_start_s;
                 }
                 // Reads the new sound for the timeline.
