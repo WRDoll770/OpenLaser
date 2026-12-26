@@ -204,8 +204,9 @@ pub(crate) fn tools() -> Vec<Tool> {
                     "type": "number",
                     "minimum": MixLayer::PACES.start(),
                     "maximum": MixLayer::PACES.end(),
-                    "description": "Beats of its song per beat of the mix, usually 1. With 0.5 a song of \
-                        180 bpm goes along as if it had 90.",
+                    "description": "Beats of its song per beat of the mix, usually 1. With 2 a song of 180 \
+                        bpm goes along as if it had 90, with 0.5 one of 90 as if it had 180. The \
+                        closer that is to the tempo of the mix, the less the song is stretched.",
                 },
             },
             "required": ["song_id", "at_beat", "from_beat", "length_beats"],

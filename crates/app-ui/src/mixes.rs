@@ -608,8 +608,9 @@ fn layer_head(ui: &mut Ui, piece: Piece, layer: &mut MixLayer, lane: &Lane) -> O
         let bpm = lane.map.bpm_at(lane.duration_s / 2.0);
         for (text, pace) in [("½", 0.5), ("1", 1.0), ("2", 2.0)] {
             let hint = format!(
-                "Der Song hat {bpm:.0} BPM und folgt dem Tempo des Mixes. Mit ½ oder 2 zählt er \
-                 halb oder doppelt so schnell, zum Beispiel bei 90 und 180 BPM."
+                "Der Song hat {bpm:.0} BPM und zählt hiermit wie einer mit {:.0} BPM. Je näher \
+                 das am Tempo des Mixes liegt, desto weniger wird er gedehnt.",
+                bpm / pace
             );
             ui.selectable_value(&mut layer.pace, pace, text)
                 .on_hover_text(hint);
