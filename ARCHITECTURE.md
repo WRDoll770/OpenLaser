@@ -125,7 +125,7 @@ Die Oberfläche zeigt genau die Bilder, die den Safety-Guard verlassen haben. Be
 - **Im Bild eines Interfaces** (`SafetyZone`): Umriss und Helligkeit, gelten nur für dieses Interface. Sie lassen sich in der Vorschau zeichnen (`zone_drawing.rs`).
 - **Im Raum** (`RoomZone`): Quader mit Sicherheitsabstand. `Project::blocked_area` rechnet für jeden Laser aus, in welche Richtungen ein Strahl den Quader träfe, auch weit dahinter, und trägt das in das Raster (`BlockedArea`) seines Interfaces ein. Hängen mehrere Laser daran, gilt alles zusammen. Steht ein Laser selbst in einer Zone, bleibt sein Interface ganz dunkel.
 - `Session` rechnet neu, sobald sich Laser oder Zonen ändern. Kommt das bei einem Interface nicht an, werden alle Laser dunkel, bis es klappt.
-- Ausblenden in der 3D-Ansicht ändert nur das Bild, nicht den Schutz.
+- Der Schalter „Sperrzonen“ gilt für Vorschau und 3D-Ansicht zusammen. Er ändert nur das Bild, nicht den Schutz. Beim Zeichnen von Zonen sind sie immer zu sehen.
 - Library und Backup mit Raumzonen haben eine neue Version, damit kein älteres Programm sie übergeht.
 - **Grenzen:** Die Zonen stimmen nur so genau, wie Platz, Winkel und Ablenkwinkel der Laser eingetragen sind. Der Ablenkwinkel gilt für beide Achsen, und links und rechts im angesteuerten Bild müssen auch am Projektor links und rechts sein. Reflexionen und die Aufweitung des Strahls sind nicht berücksichtigt. Ein Interface ohne Laser im Raum kennt keine Raumzonen. Vor dem ersten Einsatz mit echter Hardware muss jede Zone nachgemessen werden. Eine Laserschutz-Abnahme ersetzt das nicht.
 

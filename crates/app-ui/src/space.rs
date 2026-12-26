@@ -664,6 +664,9 @@ impl App {
                 ui.toggle_value(&mut self.space.labels, "Beschriftungen")
                     .on_hover_text("Namen der Laser und Hinweise im Bild zeigen");
                 self.zones_switch(ui);
+            } else if !self.draws_zones() {
+                ui.separator();
+                self.zones_switch(ui);
             }
         });
     }
