@@ -35,8 +35,10 @@ fn has_extension(path: &Path, extensions: &[&str]) -> bool {
     extensions.iter().any(|e| extension.eq_ignore_ascii_case(e))
 }
 
-/// macOS writes "ü" as "u" and dots, others as one letter.
+/// macOS writes "ü" as "u" and dots, others as one letter. Windows takes both `/`
+/// and `\` between folders.
 pub fn same_letters(path: &Path) -> String {
+    let path: PathBuf = path.components().collect();
     path.to_string_lossy().nfc().collect()
 }
 
