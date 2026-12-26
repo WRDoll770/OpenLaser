@@ -1,8 +1,8 @@
 //! Draws what an interface sends to its laser, or would send if it were armed.
 
-use core_model::{Color, Geometry, Point, SafetyZone, VectorPath};
+use core_model::{BlockedArea, Color, Geometry, Point, SafetyZone, VectorPath};
 use eframe::egui::{
-    self, Align2, Color32, FontId, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
+    self, Align2, Color32, FontId, Mesh, Painter, Pos2, Rect, Shape, Stroke, StrokeKind, Vec2,
 };
 use laser_engine::LaserPoint;
 
@@ -20,6 +20,7 @@ pub fn draw(
     rect: Rect,
     points: &[LaserPoint],
     zones: &[SafetyZone],
+    blocked: Option<&BlockedArea>,
     selected: bool,
     state: State,
 ) {
@@ -32,6 +33,9 @@ pub fn draw(
         )
     };
 
+    if let Some(area) = blocked {
+        painter.add(Shape::mesh(blocked_mesh(area, rect)));
+    }
     for zone in zones {
         let mut outline: Vec<_> = zone.outline.iter().map(|p| place(*p)).collect();
         outline.extend(outline.first().copied());
@@ -77,6 +81,44 @@ pub fn draw(
         Stroke::new(1.0, Color32::from_gray(70))
     };
     painter.rect_stroke(rect, 4.0, border, StrokeKind::Inside);
+}
+
+/// What the zones in the room keep dark.
+fn blocked_mesh(area: &BlockedArea, rect: Rect) -> Mesh {
+    const CELLS: usize = BlockedArea::CELLS;
+    let mut mesh = Mesh::default();
+    let size = rect.size() / CELLS as f32;
+    let spans = |row: usize| {
+        let mut spans = Vec::new();
+        let mut column = 0;
+        while column < CELLS {
+            let from = column;
+            let blocked = area.is_blocked(row, from);
+            while column < CELLS && area.is_blocked(row, column) == blocked {
+                column += 1;
+            }
+            if blocked {
+                spans.push((from, column));
+            }
+        }
+        spans
+    };
+    let mut row = 0;
+    while row < CELLS {
+        // Equal rows become one piece.
+        let (first, here) = (row, spans(row));
+        row += 1;
+        while row < CELLS && spans(row) == here {
+            row += 1;
+        }
+        for (from, to) in here {
+            let left_top = rect.left_bottom() + Vec2::new(from as f32, -(row as f32)) * size;
+            let right_bottom = rect.left_bottom() + Vec2::new(to as f32, -(first as f32)) * size;
+            let color = Color32::from_rgb(70, 18, 18);
+            mesh.add_colored_rect(Rect::from_min_max(left_top, right_bottom), color);
+        }
+    }
+    mesh
 }
 
 /// Says that the lasers are dark, whatever the picture in `rect` shows.

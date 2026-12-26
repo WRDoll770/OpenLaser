@@ -14,8 +14,9 @@ pub struct Position {
 }
 
 /// A laser as it stands at the venue. Any number of them can hang on the same
-/// interface and then show the same. This only describes the venue for the
-/// picture of it: nothing here changes what an interface sends.
+/// interface and then show the same. What an interface sends only depends on this
+/// if there is a [`crate::RoomZone`]: then place, angles and spread decide where it
+/// stays dark.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PlacedLaser {
     pub id: LaserId,

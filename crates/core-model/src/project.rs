@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AnalysisState, CueId, InterfaceConfig, InterfaceId, LaserCue, LaserId, MidiBinding,
-    MidiSettings, ModelError, PlacedLaser, Shape, ShapeId, Song, SongId, TempoMap,
+    AnalysisState, BlockedArea, CueId, InterfaceConfig, InterfaceId, LaserCue, LaserId,
+    MidiBinding, MidiSettings, ModelError, PlacedLaser, RoomZone, RoomZoneId, Shape, ShapeId, Song,
+    SongId, TempoMap,
 };
 
 /// The complete editable state. Changed only through [`History::execute`].
@@ -16,6 +17,8 @@ pub struct Project {
     pub interfaces: BTreeMap<InterfaceId, InterfaceConfig>,
     /// The lasers at the venue and what they hang on.
     pub lasers: BTreeMap<LaserId, PlacedLaser>,
+    /// Where no beam may go, whichever interface it comes from.
+    pub room_zones: BTreeMap<RoomZoneId, RoomZone>,
     pub midi_bindings: Vec<MidiBinding>,
     pub midi: MidiSettings,
     /// AI assistants on this computer may look at everything and edit it.
@@ -54,6 +57,8 @@ pub enum Command {
     RemoveInterface(InterfaceId),
     PutLaser(PlacedLaser),
     RemoveLaser(LaserId),
+    PutRoomZone(RoomZone),
+    RemoveRoomZone(RoomZoneId),
     PutMidiBinding(MidiBinding),
     RemoveMidiBinding {
         channel: u8,
@@ -182,6 +187,17 @@ impl Project {
             Command::RemoveLaser(id) => {
                 Command::PutLaser(self.lasers.remove(&id).ok_or(missing("laser"))?)
             }
+            Command::PutRoomZone(zone) => {
+                zone.validate()?;
+                let id = zone.id;
+                match self.room_zones.insert(id, zone) {
+                    Some(old) => Command::PutRoomZone(old),
+                    None => Command::RemoveRoomZone(id),
+                }
+            }
+            Command::RemoveRoomZone(id) => {
+                Command::PutRoomZone(self.room_zones.remove(&id).ok_or(missing("room zone"))?)
+            }
             Command::PutMidiBinding(binding) => {
                 binding.validate()?;
                 match &binding.action {
@@ -240,6 +256,20 @@ impl Project {
         })
     }
 
+    /// What an interface must keep dark because of the zones in the room. Several
+    /// lasers on it get the same picture, so what one of them must not show is dark
+    /// for all. Without a laser in the room nothing is known, and nothing blocked.
+    pub fn blocked_area(&self, interface: InterfaceId) -> BlockedArea {
+        let mut area = BlockedArea::default();
+        let lasers = self.lasers.values();
+        for laser in lasers.filter(|l| l.interface == Some(interface)) {
+            for zone in self.room_zones.values() {
+                zone.block_for(laser, &mut area);
+            }
+        }
+        area
+    }
+
     /// For a new interface.
     pub fn free_interface_name(&self) -> String {
         let taken = |name: &str| self.interfaces.values().any(|i| i.name == name);
@@ -256,11 +286,13 @@ impl Project {
         let songs = songs.map(|s| Command::PutSong(Box::new(s)));
         let interfaces = self.interfaces.into_values().map(Command::PutInterface);
         let lasers = self.lasers.into_values().map(Command::PutLaser);
+        let zones = self.room_zones.into_values().map(Command::PutRoomZone);
         let bindings = self.midi_bindings.into_iter().map(Command::PutMidiBinding);
         shapes
             .chain(songs)
             .chain(interfaces)
             .chain(lasers)
+            .chain(zones)
             .chain(bindings)
             .chain([Command::PutMidiSettings(self.midi)])
             .collect()
@@ -280,6 +312,8 @@ impl Project {
         let interfaces = self.interfaces.keys();
         commands.extend(interfaces.map(|id| Command::RemoveInterface(*id)));
         commands.extend(self.lasers.keys().map(|id| Command::RemoveLaser(*id)));
+        let zones = self.room_zones.keys();
+        commands.extend(zones.map(|id| Command::RemoveRoomZone(*id)));
         commands.extend(new.into_commands());
         Command::Batch(commands)
     }
@@ -427,6 +461,10 @@ mod tests {
         let laser_id = laser.id;
         h.execute(Command::PutLaser(laser)).unwrap();
         h.execute(Command::RemoveLaser(laser_id)).unwrap();
+        let zone = RoomZone::new("Publikum");
+        let zone_id = zone.id;
+        h.execute(Command::PutRoomZone(zone)).unwrap();
+        h.execute(Command::RemoveRoomZone(zone_id)).unwrap();
         h.execute(Command::Batch(vec![
             Command::RemoveCue { song, cue },
             Command::RemoveShape(shape),
@@ -437,7 +475,7 @@ mod tests {
         while h.undo() {
             steps += 1;
         }
-        assert_eq!(steps, 8);
+        assert_eq!(steps, 10);
         assert_eq!(h.project(), &Project::default());
         while h.redo() {}
         assert_eq!(h.project(), &end);
@@ -577,12 +615,44 @@ mod tests {
         let (other, ..) = sample();
         h.execute(Command::PutLaser(PlacedLaser::new("Alt", None)))
             .unwrap();
+        h.execute(Command::PutRoomZone(RoomZone::new("Alt")))
+            .unwrap();
         let before = h.project().clone();
-        let new = other.project().clone();
+        let mut new = other.project().clone();
+        let zone = RoomZone::new("Neu");
+        new.room_zones.insert(zone.id, zone);
         h.execute(before.replaced_by(new.clone())).unwrap();
         assert_eq!(h.project(), &new);
         assert!(h.undo());
         assert_eq!(h.project(), &before);
+    }
+
+    #[test]
+    fn all_lasers_of_an_interface_share_what_is_blocked() {
+        let ids = [InterfaceId::new(), InterfaceId::new(), InterfaceId::new()];
+        let mut project = Project::default();
+        let mut zone = RoomZone::new("Publikum");
+        (zone.position.z, zone.width, zone.depth) = (10.0, 2.0, 2.0);
+        // From these two places it is on different sides of the picture.
+        let mut add = |x: f32, interface| {
+            let mut laser = PlacedLaser::new("x", Some(interface));
+            (laser.position.x, laser.tilt) = (x, 0.0);
+            project.lasers.insert(laser.id, laser);
+        };
+        add(-4.0, ids[0]);
+        add(4.0, ids[1]);
+        let share = |project: &Project, i: usize| project.blocked_area(ids[i]).share();
+        assert_eq!(share(&project, 0), 0.0);
+        project.room_zones.insert(zone.id, zone);
+        let alone = [share(&project, 0), share(&project, 1)];
+        assert!(alone[0] > 0.01 && (alone[0] - alone[1]).abs() < 0.002);
+        for laser in project.lasers.values_mut() {
+            laser.interface = Some(ids[0]);
+        }
+        let both = share(&project, 0);
+        assert!((both - alone[0] - alone[1]).abs() < 0.002, "{both}");
+        assert_eq!(share(&project, 1), 0.0, "no laser there any more");
+        assert_eq!(share(&project, 2), 0.0);
     }
 
     #[test]

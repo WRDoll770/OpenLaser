@@ -15,6 +15,7 @@ mod mix;
 mod mix_edits;
 mod placed;
 mod project;
+mod room_zone;
 mod sections;
 mod song;
 mod stems;
@@ -28,7 +29,7 @@ pub use control::{MidiBinding, MidiSettings, SendTimecode, ShowAction};
 pub use cue::{CueNote, CueOrigin, LaserCue, RemovedCue, Targets};
 pub use effects::{Effects, Lfo, Param, ResolvedEffects, Strobe, Waveform};
 pub use geometry::{Color, Geometry, Point, Shape, VectorPath};
-pub use ids::{CueId, InterfaceId, LaserId, ShapeId, SongId};
+pub use ids::{CueId, InterfaceId, LaserId, RoomZoneId, ShapeId, SongId};
 pub use interface::{
     DriverSettings, GeometricCorrection, InterfaceConfig, MAX_SYNC_OFFSET_MS, SafetyConfig,
     SafetyZone, ScannerProfile,
@@ -36,6 +37,7 @@ pub use interface::{
 pub use mix::{Mix, MixLayer, MixPart, PartGain, PlacedLayer};
 pub use placed::{PlacedLaser, Position};
 pub use project::{AtTimecode, Command, History, Project};
+pub use room_zone::RoomZone;
 pub use song::{AnalysisState, Shelf, Song};
 pub use stems::{CurvePoint, Stem, StemCurve, StemLevel, StemMix, StemParam, StemSet, curve_at};
 pub use stroke::StrokeSmoothing;

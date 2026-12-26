@@ -31,6 +31,7 @@ mod sticks;
 mod timecode;
 mod timeline;
 mod ui;
+mod zone_drawing;
 
 use std::path::PathBuf;
 

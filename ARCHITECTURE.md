@@ -75,7 +75,7 @@ Alle Teile benutzen dieselbe monotone Uhr (`LaserEngine::epoch`). Die Songpositi
 - **Audiodateien:** `find_audio_files` sucht nur auf diesem Computer und nennt nur Dateien, die sich importieren lassen. Die Suche läuft in einem eigenen Thread, weil langsame Platten oder eine Rückfrage von macOS sonst das Fenster anhalten würden. Heruntergeladen wird nichts.
 - **Mixe:** `create_mix` und `edit_mix` ergeben ein `Arrangement`. `mix_orders.rs` wartet, bis alle Songs analysiert sind, ergänzt offene Schnitte und Übergänge wie der Mix-Editor und rechnet den Mix im Hintergrund. `get_progress` zeigt den Stand und was fehlgeschlagen ist.
 - **Beatgrid:** `edit_beat_grid` ändert einen Abschnitt wie die Leiste „Song bearbeiten“: neue Eins, Eins, Tempo, Taktart, Raster genau auf eine Zeit. `set_beat_grid` ersetzt das ganze Raster als Liste aus Beat und Zeit, auch für Tempo, das nach und nach steigt.
-- **Szenen:** Der Assistent legt Interfaces an (immer simuliert), stellt Laser auf, dreht sie oder richtet sie auf einen Punkt, mit `place_lasers` viele in einem Undo-Schritt. Treiber und Sicherheitseinstellungen kann er nicht ändern. `view_scene` gibt ihm die 3D-Ansicht als PNG zurück, auch mit frei gewählter Kamera, damit er sein Ergebnis mit einem Foto vergleichen kann. Formen, die er dafür angibt (`looks`), rechnet `still_frame` samt Safety-Guard aus, ohne dass etwas an ein Gerät geht. `raster.rs` zeichnet das Bild in einem eigenen Thread ohne Grafikkarte, also auch bei minimiertem Fenster.
+- **Szenen:** Der Assistent legt Interfaces an (immer simuliert), stellt Laser auf, dreht sie oder richtet sie auf einen Punkt, mit `place_lasers` viele in einem Undo-Schritt. Treiber, Sicherheitseinstellungen und Sperrzonen kann er nicht ändern. Gibt es Sperrzonen im Raum, darf er Laser nur bewegen, solange nicht scharf geschaltet ist. `view_scene` gibt ihm die 3D-Ansicht als PNG zurück, auch mit frei gewählter Kamera, damit er sein Ergebnis mit einem Foto vergleichen kann. Formen, die er dafür angibt (`looks`), rechnet `still_frame` samt Safety-Guard aus, ohne dass etwas an ein Gerät geht. `raster.rs` zeichnet das Bild in einem eigenen Thread ohne Grafikkarte, also auch bei minimiertem Fenster.
 - Es gibt kein Werkzeug zum Scharfschalten. Ein Backup kann den Zugang nicht einschalten.
 
 ### Bedienungshilfen
@@ -117,8 +117,17 @@ Die Oberfläche zeigt genau die Bilder, die den Safety-Guard verlassen haben. Be
 - Mehrere ausgewählte Laser ändern sich gemeinsam um denselben Betrag und behalten so ihre Unterschiede. Am Ende eines Bereichs hält die ganze Gruppe an.
 - Die Kamera kreist um einen Punkt. Am Boden bleibt sie stehen und neigt sich dort weiter nach oben, bis fast senkrecht in den Himmel.
 - „Beschriftungen“ blendet alles Geschriebene im Bild aus. Nur der Hinweis auf den Blackout bleibt immer stehen.
-- Nichts davon ändert die Ausgabe. Die Ansicht ist auch keine Berechnung von Schutzabständen.
+- Die Ausgabe ändert sich dadurch nur, wenn es Sperrzonen im Raum gibt. Die Ansicht ist keine Berechnung von Schutzabständen.
 - Koordinaten aus Sicht des Publikums: x nach rechts, y nach oben, z zum Publikum hin. Rechts im Bild des Lasers ist deshalb links für das Publikum.
+
+### Sperrzonen
+
+- **Im Bild eines Interfaces** (`SafetyZone`): Umriss und Helligkeit, gelten nur für dieses Interface. Sie lassen sich in der Vorschau zeichnen (`zone_drawing.rs`).
+- **Im Raum** (`RoomZone`): Quader mit Sicherheitsabstand. `Project::blocked_area` rechnet für jeden Laser aus, in welche Richtungen ein Strahl den Quader träfe, auch weit dahinter, und trägt das in das Raster (`BlockedArea`) seines Interfaces ein. Hängen mehrere Laser daran, gilt alles zusammen. Steht ein Laser selbst in einer Zone, bleibt sein Interface ganz dunkel.
+- `Session` rechnet neu, sobald sich Laser oder Zonen ändern. Kommt das bei einem Interface nicht an, werden alle Laser dunkel, bis es klappt.
+- Ausblenden in der 3D-Ansicht ändert nur das Bild, nicht den Schutz.
+- Library und Backup mit Raumzonen haben eine neue Version, damit kein älteres Programm sie übergeht.
+- **Grenzen:** Die Zonen stimmen nur so genau, wie Platz, Winkel und Ablenkwinkel der Laser eingetragen sind. Der Ablenkwinkel gilt für beide Achsen, und links und rechts im angesteuerten Bild müssen auch am Projektor links und rechts sein. Reflexionen und die Aufweitung des Strahls sind nicht berücksichtigt. Ein Interface ohne Laser im Raum kennt keine Raumzonen. Vor dem ersten Einsatz mit echter Hardware muss jede Zone nachgemessen werden. Eine Laserschutz-Abnahme ersetzt das nicht.
 
 ### Treiber
 
@@ -179,7 +188,7 @@ Leertaste und Esc schalten dunkel und werden vor allen Bedienelementen ausgewert
 
 ### Speicherung
 
-SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `lasers`, `midi_bindings`, dazu `login`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Jede Änderung wird sofort im Hintergrund gespeichert, nur die Unterschiede und in einer Transaktion. Nach einem Absturz gilt der alte oder der neue Stand, nie eine Mischung. Beim Laden läuft alles durch dieselben Prüfungen wie eine Bearbeitung.
+SQLite mit einer Tabelle je Art (`songs`, `shapes`, `interfaces`, `lasers`, `room_zones`, `midi_bindings`, dazu `login`): `id`, ein paar Suchspalten und das Objekt als JSON. Audio und Stems bleiben Dateien. Jede Änderung wird sofort im Hintergrund gespeichert, nur die Unterschiede und in einer Transaktion. Nach einem Absturz gilt der alte oder der neue Stand, nie eine Mischung. Beim Laden läuft alles durch dieselben Prüfungen wie eine Bearbeitung.
 
 Eine beschädigte, fremde oder zu neue Datei wird nicht angefasst: Das Programm startet dann ohne Speichern und zeigt den Grund an. Ein zweites Fenster kann dieselbe Library nicht öffnen. `MIGRATIONS` bringt ältere Dateien auf den neuen Stand.
 

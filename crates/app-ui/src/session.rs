@@ -12,8 +12,9 @@ use audio_engine::{
 };
 use core_model::{
     AnalysisState, BlockedArea, Color, Command, Effects, Geometry, History, InterfaceConfig,
-    InterfaceId, Lfo, Mix, ModelError, Param, Point, Project, Shape, ShapeId, ShowAction, Song,
-    SongId, Strobe, Targets, TempoMap, VectorPath, Waveform,
+    InterfaceId, LaserId, Lfo, Mix, ModelError, Param, PlacedLaser, Point, Project, RoomZone,
+    RoomZoneId, Shape, ShapeId, ShowAction, Song, SongId, Strobe, Targets, TempoMap, VectorPath,
+    Waveform,
 };
 use laser_engine::{DriverRegistry, EngineError};
 use show_control::Trigger;
@@ -117,6 +118,15 @@ pub struct Session {
     pub drivers: DriverRegistry,
     /// Settings each running interface was last given.
     running: BTreeMap<InterfaceId, InterfaceConfig>,
+    /// The zones in the room and the lasers they were worked out for.
+    room: (
+        BTreeMap<LaserId, PlacedLaser>,
+        BTreeMap<RoomZoneId, RoomZone>,
+    ),
+    /// What each interface has to keep dark because of them.
+    wanted_dark: BTreeMap<InterfaceId, BlockedArea>,
+    /// What each running interface was last told of it.
+    blocked: BTreeMap<InterfaceId, BlockedArea>,
     /// Interface being edited. Already active on the laser, but not yet an undo step.
     draft: Option<InterfaceConfig>,
     /// Unfinished drawing that is already shown on the lasers.
@@ -248,6 +258,9 @@ impl Session {
             control: SharedControl::new(),
             drivers: DriverRegistry::with_builtin(),
             running: BTreeMap::new(),
+            room: Default::default(),
+            wanted_dark: BTreeMap::new(),
+            blocked: BTreeMap::new(),
             draft: None,
             drawing: None,
             look: LiveLook {
@@ -744,6 +757,7 @@ impl Session {
         }
         self.poll_analysis();
         self.poll_assistant();
+        self.block_zones();
         let mut control = self.control.lock();
         control.rig.poll();
         if let Some(error) = control.rig.error.take() {
@@ -1134,10 +1148,15 @@ impl Session {
             .collect();
         for id in outdated {
             self.running.remove(&id);
+            self.blocked.remove(&id);
             let result = self.control().rig.engine.remove_interface(id);
             self.report(result);
         }
+        self.find_dark(wanted.keys());
+        // Before anything else is told to them.
+        self.block_zones();
         for (id, config) in wanted {
+            let dark = self.wanted_dark[&id].clone();
             let result = match self.running.get(&id) {
                 Some(now) if *now == config => continue,
                 Some(_) => self.control().rig.engine.update_interface(config.clone()),
@@ -1148,16 +1167,53 @@ impl Session {
                     .and_then(|device| {
                         self.control().rig.engine.add_interface(
                             config.clone(),
-                            BlockedArea::default(),
+                            dark.clone(),
                             device,
                         )
                     }),
             };
             if result.is_ok() {
                 self.running.insert(id, config);
+                self.blocked.entry(id).or_insert(dark);
             }
             self.report(result);
         }
+    }
+
+    /// Works out anew what is to stay dark, if lasers or zones have changed.
+    fn find_dark<'a>(&mut self, interfaces: impl Iterator<Item = &'a InterfaceId>) {
+        let project = self.history.project();
+        if self.room.0 != project.lasers || self.room.1 != project.room_zones {
+            self.room = (project.lasers.clone(), project.room_zones.clone());
+            self.wanted_dark.clear();
+        }
+        for id in interfaces {
+            let dark = self.wanted_dark.entry(*id);
+            dark.or_insert_with(|| project.blocked_area(*id));
+        }
+    }
+
+    /// As long as an interface cannot be told what to keep dark, all lasers are.
+    fn block_zones(&mut self) {
+        let mut control = self.control.lock();
+        let engine = &mut control.rig.engine;
+        for (id, now) in &mut self.blocked {
+            let Some(wanted) = self.wanted_dark.get(id).filter(|wanted| *wanted != now) else {
+                continue;
+            };
+            match engine.block(*id, wanted.clone()) {
+                Ok(()) => now.clone_from(wanted),
+                Err(error) => {
+                    engine.blackout();
+                    self.error = Some(format!("Sperrzonen: {error}"));
+                }
+            }
+        }
+    }
+
+    /// What an interface keeps dark because of the zones in the room.
+    pub fn blocked(&self, id: InterfaceId) -> Option<&BlockedArea> {
+        self.wanted_dark.get(&id)
     }
 
     fn report(&mut self, result: Result<(), EngineError>) {
@@ -1350,6 +1406,50 @@ mod tests {
         s.add_interface();
         drop(s);
         assert_eq!(std::fs::read_to_string(&library).unwrap(), content);
+    }
+
+    #[test]
+    fn zones_in_the_room_reach_the_lasers() {
+        let mut s = Session::unsaved("test");
+        let id = only_interface(&s).id;
+        let lit = |s: &Session| {
+            // The preview keeps a few frames, so older ones have to go first.
+            for _ in 0..30 {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                s.control().rig.engine.preview(id);
+            }
+            let mut control = s.control();
+            let frame = control.rig.engine.preview(id);
+            frame.iter().any(|p| p.color.is_lit())
+        };
+        let shapes = &s.project().shapes;
+        let shape = shapes.values().find(|s| s.name == "Tunnel").unwrap().id;
+        s.toggle_live(shape);
+        assert!(lit(&s));
+        let laser = PlacedLaser::new("A", Some(id));
+        // Around the laser, so everything has to be dark.
+        let mut zone = RoomZone::new("Bühne");
+        zone.position.z = 0.0;
+        s.execute(Command::PutRoomZone(zone));
+        assert!(lit(&s), "no laser known");
+        s.execute(Command::PutLaser(laser.clone()));
+        assert_eq!(s.blocked(id).unwrap().share(), 1.0);
+        assert!(!lit(&s));
+        // It also counts for an interface that is started later.
+        s.execute(Command::RemoveInterface(id));
+        s.undo();
+        assert!(!lit(&s));
+        // Away from the zone, looking up.
+        s.execute(Command::PutLaser(PlacedLaser {
+            position: core_model::Position {
+                x: 100.0,
+                ..laser.position
+            },
+            tilt: 90.0,
+            ..laser
+        }));
+        assert!(lit(&s));
+        assert_eq!(s.error, None);
     }
 
     fn only_running(s: &Session) -> InterfaceId {
