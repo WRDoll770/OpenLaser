@@ -88,6 +88,12 @@ impl App {
         }
         self.keyboard(ui);
         let top = Panel::top("top").show(ui, |ui| self.top_bar(ui));
+        let mut bottom = top.response.rect.bottom();
+        // In a line of its own: in the top bar there is no room for long texts.
+        if let Some(error) = self.session.error.clone() {
+            let line = Panel::top("error").show(ui, |ui| self.error_line(ui, &error));
+            bottom = line.response.rect.bottom();
+        }
         if let Some(problem) = self.session.save_problem() {
             let text = format!("Änderungen werden nicht gespeichert. {problem}");
             Panel::top("unsaved").show(ui, |ui| {
@@ -108,6 +114,7 @@ impl App {
                 self.shapes(ui);
             });
         });
+        let lasers = self.space.selected.clone();
         Panel::right("settings").default_size(330.0).show(ui, |ui| {
             ScrollArea::vertical().show(ui, |ui| self.settings(ui));
         });
@@ -118,11 +125,15 @@ impl App {
                 .show(ui, |ui| self.draw_panel(ui));
         }
         egui::CentralPanel::default().show(ui, |ui| self.stage_view(ui));
-        self.midi_window(ui, top.response.rect.bottom());
-        self.mix_window(ui, top.response.rect.bottom());
-        self.stem_window(ui, top.response.rect.bottom());
-        self.timecode_window(ui, top.response.rect.bottom());
-        self.assistant_window(ui, top.response.rect.bottom());
+        // Otherwise the delete key would still remove the cue selected before.
+        if self.space.selected != lasers && !self.space.selected.is_empty() {
+            self.cues.deselect();
+        }
+        self.midi_window(ui, bottom);
+        self.mix_window(ui, bottom);
+        self.stem_window(ui, bottom);
+        self.timecode_window(ui, bottom);
+        self.assistant_window(ui, bottom);
 
         // An edit ends when mouse and keyboard let go of the control.
         let ctx = ui.ctx();
@@ -199,7 +210,7 @@ impl App {
 
     fn top_bar(&mut self, ui: &mut Ui) {
         ui.add_space(4.0);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let armed = self.session.control().rig.engine.is_armed();
             let button = |text: &str, fill| {
                 Button::new(
@@ -247,15 +258,19 @@ impl App {
                 self.library_menu(ui);
                 self.assistant_button(ui);
             }
-            if let Some(error) = self.session.error.clone() {
-                ui.separator();
-                ui.colored_label(ui.visuals().error_fg_color, error);
-                if ui.button("Verstanden").clicked() {
-                    self.session.error = None;
-                }
-            }
         });
         ui.add_space(4.0);
+    }
+
+    fn error_line(&mut self, ui: &mut Ui, error: &str) {
+        ui.horizontal(|ui| {
+            // First, so that it is always there to be clicked.
+            if ui.button("Verstanden").clicked() {
+                self.session.error = None;
+            }
+            let text = RichText::new(error).color(ui.visuals().error_fg_color);
+            ui.add(egui::Label::new(text).wrap());
+        });
     }
 
     fn library_menu(&mut self, ui: &mut Ui) {
@@ -832,6 +847,20 @@ pub(crate) mod tests {
         assert_eq!(lit(&mut h), [true, true]);
         click(&mut h, "Tunnel");
         assert_eq!(lit(&mut h), [false, false]);
+    }
+
+    #[test]
+    fn long_errors_and_small_windows_leave_every_button_in_reach() {
+        let mut h = harness();
+        h.set_size(Vec2::new(900.0, 560.0));
+        h.state_mut().session.error = Some("Ein langer Fehler. ".repeat(20));
+        h.run_steps(3);
+        for label in ["Verstanden", "KI-Zugang", "Library"] {
+            let place = h.get_by_label(label).rect();
+            assert!(place.right() <= 900.0, "{label}: {place}");
+        }
+        click(&mut h, "Verstanden");
+        assert_eq!(h.state().session.error, None);
     }
 
     #[test]

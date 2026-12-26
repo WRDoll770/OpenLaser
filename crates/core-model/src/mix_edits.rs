@@ -1,7 +1,10 @@
 //! What was changed by hand in the grid of a finished mix, when it is computed anew.
 //! Such changes belong to a place in one of the songs, not to a time in the mix.
 
-use crate::{MeterChange, Mix, ModelError, Song, SongId, TempoMap, WarpMarker};
+use crate::{
+    CueOrigin, LaserCue, MeterChange, Mix, ModelError, RemovedCue, Song, SongId, TempoMap,
+    WarpMarker,
+};
 
 /// Beats closer than this are the same, or lie on the grid.
 const SAME: f64 = 1e-4;
@@ -100,28 +103,24 @@ impl<'a> Computed<'a> {
 
 impl Song {
     /// `self` is a mix that was just computed, `old` the same mix from before. Takes
-    /// over the cues made in the old mix itself and all that was changed by hand in
-    /// its grid. Changes in what is no longer played are dropped.
+    /// over the cues made or changed in the old mix itself and all that was changed
+    /// by hand in its grid. Changes in what is no longer played are dropped.
     ///
     /// `guess` is what the old recipe gives today. Mixes from before
     /// [`Song::mix_grid`] existed need it.
     pub fn with_edits_of(&self, old: &Song, guess: Option<TempoMap>) -> Self {
-        let own = old.cues.iter().filter(|cue| cue.origin.is_none());
         let grids = self.tempo_map.as_ref().zip(old.tempo_map.as_ref());
         let recipes = self.mix.as_ref().zip(old.mix.as_ref());
         let (Some((grid, edited)), Some((mix, old_mix))) = (grids, recipes) else {
-            let mut song = self.clone();
-            song.cues.extend(own.cloned());
-            return song;
+            return self.clone().with_cues_of(old, |beat| beat);
         };
         let known = old.mix_grid.is_some();
         let old_grid = old.rendered_grid(guess).unwrap_or_else(|| edited.clone());
         let old_mix = Computed::new(old_mix, &old_grid);
         let new = Computed::new(mix, grid);
         if known && new.is_like(&old_mix) {
-            let mut song = self.with_grid(edited.clone(), true);
-            song.cues.extend(own.cloned());
-            return song;
+            let song = self.with_grid(edited.clone(), true);
+            return song.with_cues_of(old, |beat| beat);
         }
         let change = Change {
             old: old_mix,
@@ -131,17 +130,57 @@ impl Song {
         };
         // Impossible grids do not come up, but the mix is worth more than its bars.
         let result = change.grid().unwrap_or_else(|_| grid.clone());
-        let mut song = self.with_grid(result.clone(), true);
-        song.cues.extend(own.map(|cue| {
-            let from_s = edited.time_at(cue.start_beat);
+        let song = self.with_grid(result.clone(), true);
+        song.with_cues_of(old, |beat| {
+            let from_s = edited.time_at(beat);
             let beat = result.beat_at(change.time(from_s).unwrap_or(from_s));
             let tidy = (beat * 4.0).round() / 4.0;
             let is_tidy = (beat - tidy).abs() < 1e-6;
-            let mut cue = cue.clone();
-            cue.start_beat = if is_tidy { tidy } else { beat };
-            cue
-        }));
-        song
+            if is_tidy { tidy } else { beat }
+        })
+    }
+
+    /// Takes over all that was done to the cues of the old mix by hand. `place` tells
+    /// where a beat of it is now.
+    fn with_cues_of(mut self, old: &Song, place: impl Fn(f64) -> f64) -> Self {
+        let parts = self.mix.iter().flat_map(|mix| &mix.parts);
+        let songs: Vec<_> = parts.map(|p| p.song).collect();
+        let is_played = |origin: &CueOrigin| songs.contains(&origin.song);
+        for removed in &old.removed_cues {
+            let beat = place(removed.beat);
+            if is_played(&removed.origin) {
+                self.drop_nearest(removed.origin, beat);
+            }
+            self.removed_cues.push(RemovedCue { beat, ..*removed });
+        }
+        let by_hand = |cue: &&LaserCue| cue.origin.is_none_or(|o| o.edited && is_played(&o));
+        let by_hand = old.cues.iter().filter(by_hand).map(|cue| LaserCue {
+            start_beat: place(cue.start_beat),
+            ..cue.clone()
+        });
+        let by_hand: Vec<_> = by_hand.collect();
+        for cue in &by_hand {
+            if let Some(origin) = cue.origin {
+                self.drop_nearest(origin, cue.start_beat);
+            }
+        }
+        self.cues.extend(by_hand);
+        self
+    }
+
+    /// Takes out the computed cue with this origin. There are several if the mix
+    /// plays the song more than once.
+    fn drop_nearest(&mut self, origin: CueOrigin, beat: f64) {
+        let same = |cue: &LaserCue| {
+            let its = cue.origin.filter(|its| !its.edited);
+            its.is_some_and(|its| (its.song, its.cue) == (origin.song, origin.cue))
+        };
+        let away = |cue: &LaserCue| (cue.start_beat - beat).abs();
+        let cues = self.cues.iter().enumerate().filter(|(_, cue)| same(cue));
+        let nearest = cues.min_by(|a, b| away(a.1).total_cmp(&away(b.1)));
+        if let Some((at, _)) = nearest {
+            self.cues.remove(at);
+        }
     }
 
     /// The grid that a mix was rendered with. `guess` is what its recipe gives today,
@@ -551,6 +590,91 @@ mod tests {
                 assert_eq!(map(&again).markers(), map(&new).markers());
             }
         }
+    }
+
+    #[test]
+    fn cues_of_the_songs_stay_as_they_were_changed_in_the_mix() {
+        let (mut a, mut b) = (song(120.0, 4), song(132.0, 4));
+        let cue = |beat| LaserCue::new(ShapeId::new(), beat, 4.0);
+        a.cues = vec![cue(8.0), cue(16.0)];
+        b.cues = vec![cue(40.0)];
+        // The first song is played twice.
+        let mix = |overlap| {
+            let parts = vec![
+                part(&a, 0.0, 64.0, 0.0),
+                part(&b, 0.0, 96.0, overlap),
+                part(&a, 0.0, 64.0, 0.0),
+            ];
+            let mut song = computed(&[&a, &b], parts);
+            let recipe = song.mix.clone().unwrap();
+            song.cues = recipe.cues(&[&a, &b, &a]);
+            song
+        };
+        let places = |song: &Song| {
+            let mut places: Vec<_> = song.cues.iter().map(|c| c.start_beat).collect();
+            places.sort_by(f64::total_cmp);
+            places
+        };
+        let mut old = mix(16.0);
+        assert_eq!(places(&old), [8.0, 16.0, 88.0, 152.0, 160.0]);
+        let at = |song: &Song, beat| {
+            let mut cues = song.cues.iter();
+            cues.find(|c| c.start_beat == beat).unwrap().clone()
+        };
+        // One is moved, one gets another length, one is deleted.
+        let moved = LaserCue {
+            start_beat: 10.0,
+            ..at(&old, 8.0).edited()
+        };
+        let longer = LaserCue {
+            length_beats: 7.0,
+            ..at(&old, 88.0).edited()
+        };
+        let deleted = at(&old, 160.0).id;
+        for cue in [&moved, &longer] {
+            let slot = old.cues.iter_mut().find(|c| c.id == cue.id).unwrap();
+            slot.clone_from(cue);
+        }
+        let mut history = crate::History::new(crate::Project::default());
+        let shapes = old.cues.iter().map(|c| crate::Shape {
+            id: c.shape,
+            ..crate::Shape::new(
+                "Strahl",
+                vec![crate::VectorPath {
+                    color: crate::Color::new(1.0, 1.0, 1.0),
+                    geometry: crate::Geometry::Circle {
+                        center: crate::Point::default(),
+                        radius: 0.5,
+                    },
+                }],
+            )
+        });
+        for shape in shapes.collect::<Vec<_>>() {
+            history.execute(crate::Command::PutShape(shape)).unwrap();
+        }
+        let put = crate::Command::PutSong(Box::new(old.clone()));
+        history.execute(put).unwrap();
+        history.execute(old.command_without_cue(deleted)).unwrap();
+        let old = history.project().songs[&old.id].clone();
+
+        let again = mix(16.0).with_edits_of(&old, None);
+        assert_eq!(places(&again), [10.0, 16.0, 88.0, 152.0]);
+        assert_eq!(at(&again, 88.0).length_beats, 7.0);
+        // Also a second time, with another transition.
+        let again = mix(8.0).with_edits_of(&again, None);
+        assert_eq!(places(&again), [10.0, 16.0, 96.0, 160.0]);
+        assert_eq!(
+            at(&again, 96.0),
+            LaserCue {
+                start_beat: 96.0,
+                ..longer
+            }
+        );
+        // Without the song its cues are gone as well.
+        let parts = vec![part(&a, 0.0, 64.0, 0.0)];
+        let mut alone = computed(&[&a], parts);
+        alone.cues = alone.mix.clone().unwrap().cues(&[&a]);
+        assert_eq!(places(&alone.with_edits_of(&again, None)), [10.0]);
     }
 
     #[test]

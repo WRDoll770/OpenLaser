@@ -688,7 +688,7 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
         }
         "add_laser_cue" => {
             let new: NewCue = read(arguments)?;
-            song(project, new.song_id)?;
+            let song = song(project, new.song_id)?;
             shape(project, new.shape_id)?;
             let cue = LaserCue {
                 effects: new.effects,
@@ -696,7 +696,7 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
                 note: new.midi_note,
                 ..LaserCue::new(new.shape_id, new.start_beat, new.length_beats)
             };
-            put_cue(new.song_id, cue)
+            put_cue(song, cue)?
         }
         "update_laser_cue" => {
             let change: ChangedCue = read(arguments)?;
@@ -711,12 +711,12 @@ pub fn plan(project: &Project, tool: &str, arguments: Value) -> Result<Step, Str
             if let Some(targets) = targets(project, change.interface_ids)? {
                 cue.targets = targets;
             }
-            put_cue(change.song_id, cue)
+            put_cue(song(project, change.song_id)?, cue.edited())?
         }
         "remove_laser_cue" => {
             let OfCue { song_id, cue_id } = read(arguments)?;
             let cue = cue(project, song_id, cue_id)?.id;
-            let command = Command::RemoveCue { song: song_id, cue };
+            let command = song(project, song_id)?.command_without_cue(cue);
             Step::Edit(command, json!({"removed": cue_id}))
         }
         "find_audio_files" => {
@@ -850,9 +850,20 @@ fn place_laser(project: &Project, change: ChangedLaser) -> Result<Step, String> 
     Ok(Step::Edit(Command::PutLaser(placed), answer))
 }
 
-fn put_cue(song: SongId, cue: LaserCue) -> Step {
+fn put_cue(song: &Song, cue: LaserCue) -> Result<Step, String> {
+    if let Some(map) = &song.tempo_map {
+        // The user would never see it, and could not remove it either.
+        let (first, last) = (map.beat_at(0.0), map.beat_at(song.duration_s));
+        let end = cue.start_beat + cue.length_beats;
+        if cue.length_beats > 0.0 && (cue.start_beat >= last || end <= first) {
+            return Err(format!(
+                "the cue lies outside of the song, which goes from beat {first:.2} to {last:.2}"
+            ));
+        }
+    }
     let answer = json!({"cue": cue_line(&cue)});
-    Step::Edit(Command::PutCue { song, cue }, answer)
+    let song = song.id;
+    Ok(Step::Edit(Command::PutCue { song, cue }, answer))
 }
 
 fn clean_title(given: &str) -> Result<String, String> {

@@ -25,6 +25,17 @@ impl Targets {
 pub struct CueOrigin {
     pub song: SongId,
     pub cue: CueId,
+    /// It was changed in the mix, which then keeps it when it is computed again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub edited: bool,
+}
+
+/// A cue that was taken from a song and then deleted in the mix.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct RemovedCue {
+    pub origin: CueOrigin,
+    /// Where it began in the mix.
+    pub beat: f64,
 }
 
 /// MIDI note that other devices get while a cue lasts.
@@ -66,6 +77,14 @@ impl LaserCue {
             origin: None,
             note: None,
         }
+    }
+
+    /// Notes down that a cue from a song was changed by hand in a mix.
+    pub fn edited(mut self) -> Self {
+        if let Some(origin) = &mut self.origin {
+            origin.edited = true;
+        }
+        self
     }
 
     pub fn is_active_at(&self, beat: f64) -> bool {

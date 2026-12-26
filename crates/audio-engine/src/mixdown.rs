@@ -63,7 +63,7 @@ fn render(
     let mut wav = WavFile::create(file)?;
     while let Some(block) = mixer.next()? {
         wav.write(&block)?;
-        if mixer.block % 1024 == 0 && !progress(mixer.block as f64 / mixer.blocks as f64) {
+        if mixer.block.is_multiple_of(1024) && !progress(mixer.block as f64 / mixer.blocks as f64) {
             return Ok(None);
         }
     }

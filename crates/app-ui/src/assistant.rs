@@ -119,7 +119,7 @@ impl Session {
             let mut songs = self.project().songs.values();
             match songs.find(|s| audio_files::same_letters(&s.audio_file) == name) {
                 Some(song) => known.push(json!({"file": file, "song_id": song.id})),
-                None if new.contains(&path) => {}
+                None if new.contains(&path) || self.is_importing(&path) => {}
                 None => new.push(path),
             }
         }
@@ -378,6 +378,14 @@ mod tests {
         let paths: Vec<_> = files.iter().map(|f| f["path"].clone()).collect();
         let import = json!({"files": paths});
         call(session, &file, "import_songs", import.clone()).unwrap();
+        // Asked twice at once, for example after an answer that took too long.
+        let paths = import["files"].as_array().unwrap().iter();
+        let paths = paths.map(|p| p.as_str().unwrap().to_owned());
+        let twice: Vec<_> = paths.collect();
+        session.import_for_assistant(&twice).unwrap();
+        session.import_for_assistant(&twice).unwrap();
+        assert_eq!(finish(session, &file), json!([]));
+        assert_eq!(session.project().songs.len(), 2);
         assert_eq!(finish(session, &file), json!([]));
         let again = call(session, &file, "import_songs", import).unwrap();
         assert_eq!(again["importing"], json!([]));
@@ -417,6 +425,22 @@ mod tests {
         let auto = id(session, "Auto");
         let auto = session.project().songs[&auto].mix.clone().unwrap();
         assert!(auto.parts[1].overlap_beats > 0.0);
+
+        // What is done in the mix while it is rendered again is not lost.
+        let shape = *session.project().shapes.keys().next().unwrap();
+        let longer = json!({"song_id": mix, "transition": 1, "overlap_beats": 8});
+        call(session, &file, "modify_transition", longer).unwrap();
+        let cue = json!({"song_id": mix, "shape_id": shape, "start_beat": 4, "length_beats": 2});
+        call(session, &file, "add_laser_cue", cue).unwrap();
+        assert_eq!(finish(session, &file), json!([]));
+        assert_eq!(recipe(session)[1].overlap_beats, 8.0);
+        assert_eq!(session.project().songs[&mix].cues.len(), 1);
+        let outside =
+            json!({"song_id": mix, "shape_id": shape, "start_beat": 1e9, "length_beats": 1});
+        let error = call(session, &file, "add_laser_cue", outside).unwrap_err();
+        assert!(error.contains("outside"), "{error}");
+        session.undo();
+        session.undo();
 
         // The other way round, cut, and three songs.
         let edit = json!({"song_id": mix, "songs": [

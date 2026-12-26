@@ -348,6 +348,10 @@ impl MixWindow {
         }
     }
 
+    pub(crate) fn is_open(&self) -> bool {
+        self.open
+    }
+
     /// `false` if there is nothing to undo here.
     pub(crate) fn undo(&mut self) -> bool {
         let before = if self.open { self.undo.pop() } else { None };
@@ -584,7 +588,7 @@ impl App {
     }
 
     fn mix_form(&mut self, ui: &mut Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let label = ui.label("Titel");
             let title = TextEdit::singleline(&mut self.mixes.title).desired_width(220.0);
             ui.add(title).labelled_by(label.id);

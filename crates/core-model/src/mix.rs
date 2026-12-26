@@ -332,6 +332,7 @@ impl MixPart {
                 origin: Some(CueOrigin {
                     song: song.id,
                     cue: cue.id,
+                    edited: false,
                 }),
                 ..cue.clone()
             })
@@ -349,8 +350,9 @@ impl Project {
             .filter(move |s| s.mix.as_ref().is_some_and(contains))
     }
 
-    /// The mix with the present cues of one of its songs. Cues from other songs
-    /// and those made in the mix itself stay as they are.
+    /// The mix with the present cues of one of its songs, also in place of those
+    /// that were changed or deleted in the mix. Cues from other songs and those made
+    /// in the mix itself stay as they are.
     pub fn mix_with_cues_of(&self, mix: SongId, song: SongId) -> Result<Song, ModelError> {
         const MISSING: ModelError = ModelError::NotFound("song");
         let mut result = self.songs.get(&mix).ok_or(MISSING)?.clone();
@@ -381,6 +383,7 @@ impl Project {
             .cues
             .retain(|c| c.origin.is_none_or(|o| o.song != song.id));
         result.cues.extend(new);
+        result.removed_cues.retain(|c| c.origin.song != song.id);
         Ok(result)
     }
 }
